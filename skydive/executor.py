@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,9 +16,9 @@ from .vfs import TaskVFS
 
 @dataclass
 class ExecutorSettings:
-    cursor_speed: str = "fast"          # "deliberate" | "balanced" | "fast" | "instant"
+    cursor_speed: str = "fast"          # "deliberate" (2600) | "balanced" (5200) | "fast" | "instant"
     press_ms: float = 12.0              # key/button down->up hold duration
-    text_event_ms: float = 2.0          # inter-character delay for direct key typing
+    text_event_ms: float = 0.25         # Skydive default: 0.25ms per char
     instant_paste_threshold: int = 24   # use clipboard paste for strings >= N chars or non-ASCII
     collapse_sleep_max_ms: float = 400.0
     coord_space: str = "normalized"     # "normalized" (0..1000) | "screen" (logical pixels)
@@ -101,25 +102,34 @@ class DesktopExecutor:
 
     async def move_pointer(self, tx: int, ty: int, speed: str | None = None) -> None:
         sp = speed or self.settings.cursor_speed
-        steps = {"instant": 1, "fast": 1, "balanced": 5, "deliberate": 12}.get(sp, 1)
-        if steps <= 1:
+        speed_px = {"deliberate": 2600.0, "balanced": 5200.0}.get(sp)
+        if speed_px is None:
             await self.client.move_abs(tx, ty)
             self.cursor_x, self.cursor_y = tx, ty
             self.guard.mark_synthetic_cursor(tx, ty)
             return
 
         ox, oy = self.cursor_x, self.cursor_y
-        step_sleep = 0.004 if sp == "balanced" else 0.008
+        dist = math.hypot(tx - ox, ty - oy)
+        if dist < 2.0:
+            await self.client.move_abs(tx, ty)
+            self.cursor_x, self.cursor_y = tx, ty
+            self.guard.mark_synthetic_cursor(tx, ty)
+            return
+
+        # Skydive exact local move duration & critically-damped spring easing curve
+        dur_s = (math.log1p(dist / 100.0) * 600.0 / 1.980028280789744) / speed_px
+        steps = max(2, min(20, int(dur_s / 0.006)))
+        step_sleep = dur_s / steps
         for i in range(1, steps + 1):
             t = i / steps
-            # smoothstep easing (3t^2 - 2t^3)
-            e = t * t * (3.0 - 2.0 * t)
+            e = (1.0 - (1.0 + 7.0 * t) * math.exp(-7.0 * t)) / 0.9927049442755639
             nx = int(round(ox + (tx - ox) * e))
             ny = int(round(oy + (ty - oy) * e))
             await self.client.move_abs(nx, ny)
             self.cursor_x, self.cursor_y = nx, ny
             self.guard.mark_synthetic_cursor(nx, ny)
-            if i < steps:
+            if i < steps and step_sleep > 0.0005:
                 await asyncio.sleep(step_sleep)
 
     async def type_text(self, text: str, instant_paste: bool | None = None) -> None:
