@@ -264,6 +264,38 @@ class DesktopExecutor:
                 await self._guard_check("keyboard")
                 await self.type_text(str(cmd.get("text", "")), cmd.get("instant_paste"))
 
+        elif kind == "paste":
+            await self._guard_check("keyboard")
+            await self.type_text(str(cmd.get("text", "")), instant_paste=True)
+
+        elif kind == "clipboard_read":
+            clip = self.client.clipboard_get()
+            self.timing.record("execution", monotonic_ms() - t0)
+            self.timing.record_action()
+            return {"ok": True, "type": "clipboard_read", "text": clip or ""}
+
+        elif kind == "focus_window":
+            res = self.client.hypr.focus_window(
+                address=cmd.get("address"),
+                window_class=cmd.get("window_class") or cmd.get("class"),
+                title=cmd.get("title"),
+            )
+            self.timing.record("execution", monotonic_ms() - t0)
+            self.timing.record_action()
+            return res
+
+        elif kind == "switch_workspace":
+            res = self.client.hypr.switch_workspace(cmd.get("workspace", 1))
+            self.timing.record("execution", monotonic_ms() - t0)
+            self.timing.record_action()
+            return res
+
+        elif kind == "launch":
+            res = self.client.hypr.launch(str(cmd.get("command", "")))
+            self.timing.record("execution", monotonic_ms() - t0)
+            self.timing.record_action()
+            return res
+
         elif kind == "text_append":
             await self._guard_check("keyboard")
             await self.type_text(str(cmd.get("text", "")), instant_paste=False)

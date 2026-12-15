@@ -424,6 +424,104 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
     tjFree(jpeg_buf);
 }
 
+/* ---------- Native 1:1 Region Crop + TurboJPEG ---------- */
+static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh, int quality, int cur_x, int cur_y, int overlay_cursor) {
+    if (!st->screencopy_mgr || !st->output) {
+        printf("{\"ok\":false,\"error\":\"no_screencopy\"}\n");
+        fflush(stdout);
+        return;
+    }
+    if (quality < 10 || quality > 100) quality = 85;
+
+    uint64_t t0 = now_us();
+    uint64_t cap_epoch = epoch_ms();
+    st->cap_done = false;
+    st->cap_failed = false;
+    st->cap_pending_copy = false;
+    st->cap_flags = 0;
+
+    struct zwlr_screencopy_frame_v1 *frame =
+        zwlr_screencopy_manager_v1_capture_output(st->screencopy_mgr, overlay_cursor ? 1 : 0, st->output);
+    zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
+
+    while (!st->cap_done && !st->cap_failed) {
+        if (wl_display_dispatch(st->display) < 0) {
+            st->cap_failed = true;
+            break;
+        }
+    }
+    zwlr_screencopy_frame_v1_destroy(frame);
+    uint64_t t1 = now_us();
+
+    if (st->cap_failed || !st->shm_data) {
+        printf("{\"ok\":false,\"error\":\"capture_failed\"}\n");
+        fflush(stdout);
+        return;
+    }
+
+    uint32_t sw = st->buf_w;
+    uint32_t sh = st->buf_h;
+    uint32_t stride = st->buf_stride;
+    bool y_inv = (st->cap_flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0;
+    bool is_bgrx = (st->buf_format == WL_SHM_FORMAT_XRGB8888 || st->buf_format == WL_SHM_FORMAT_ARGB8888);
+    int tj_pf = is_bgrx ? TJPF_BGRX : TJPF_RGBX;
+
+    if (rx < 0) rx = 0;
+    if (ry < 0) ry = 0;
+    if ((uint32_t)rx >= sw) rx = (int)sw - 1;
+    if ((uint32_t)ry >= sh) ry = (int)sh - 1;
+    if (rw < 16) rw = 16;
+    if (rh < 16) rh = 16;
+    if ((uint32_t)(rx + rw) > sw) rw = (int)sw - rx;
+    if ((uint32_t)(ry + rh) > sh) rh = (int)sh - ry;
+
+    uint32_t dw = (uint32_t)rw;
+    uint32_t dh = (uint32_t)rh;
+    size_t need = (size_t)dw * (size_t)dh * 4;
+    if (need > st->work_buf_cap) {
+        uint8_t *nb = (uint8_t *)realloc(st->work_buf, need);
+        if (!nb) {
+            printf("{\"ok\":false,\"error\":\"oom\"}\n");
+            fflush(stdout);
+            return;
+        }
+        st->work_buf = nb;
+        st->work_buf_cap = need;
+    }
+
+    const uint8_t *src = (const uint8_t *)st->shm_data;
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t sy = (uint32_t)ry + y;
+        if (y_inv) sy = sh - 1 - sy;
+        memcpy(st->work_buf + (size_t)y * dw * 4, src + (size_t)sy * stride + (size_t)rx * 4, (size_t)dw * 4);
+    }
+
+    uint64_t fhash = fast_frame_hash(st->work_buf, need);
+    if (cur_x >= rx && cur_x < rx + (int)dw && cur_y >= ry && cur_y < ry + (int)dh) {
+        composite_cursor(st->work_buf, dw, dh, cur_x - rx, cur_y - ry, is_bgrx);
+    }
+
+    unsigned char *jpeg_buf = NULL;
+    unsigned long jpeg_size = 0;
+    int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
+                         &jpeg_buf, &jpeg_size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+    uint64_t t2 = now_us();
+
+    if (rc != 0 || !jpeg_buf) {
+        printf("{\"ok\":false,\"error\":\"jpeg_failed\"}\n");
+        fflush(stdout);
+        return;
+    }
+
+    printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"rx\":%d,\"ry\":%d,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
+           "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
+           dw, dh, rx, ry, sw, sh, st->out_w, st->out_h,
+           cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, jpeg_size);
+    fwrite(jpeg_buf, 1, jpeg_size, stdout);
+    fflush(stdout);
+    tjFree(jpeg_buf);
+}
+
 int main(void) {
     AppState st;
     memset(&st, 0, sizeof(st));
@@ -461,6 +559,10 @@ int main(void) {
                    st.vptr ? "true" : "false",
                    st.vkbd ? "true" : "false");
             fflush(stdout);
+        } else if (strncmp(line, "CAP_REGION ", 11) == 0) {
+            int rx = 0, ry = 0, rw = 640, rh = 360, quality = 85, cx = -1, cy = -1, ov = 0;
+            sscanf(line + 11, "%d %d %d %d %d %d %d %d", &rx, &ry, &rw, &rh, &quality, &cx, &cy, &ov);
+            handle_capture_region(&st, rx, ry, rw, rh, quality, cx, cy, ov);
         } else if (strncmp(line, "CAP", 3) == 0) {
             double scale = 0.6667;
             int quality = 75;

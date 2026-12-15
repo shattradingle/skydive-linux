@@ -1,4 +1,6 @@
-"""Ultra-fast stdio MCP server exposing Skydive-Linux primitives to any AI agent."""
+"""Ultra-fast stdio MCP server exposing Skydive-Linux primitives to any AI agent
+(Gemini Neon in T3 Code, DeepSeek V4.1 Flash in pi, Codex, Claude, etc.).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -7,23 +9,32 @@ import json
 import sys
 from typing import Any
 
+from .agent import AgentConfig, SkydiveAgent
 from .ax_tree import AXTreeDiffer
 from .executor import DesktopExecutor, ExecutorSettings
 from .input_guard import ClickPacing, InputGuard
 from .native_client import NativeWaylandClient
-from .timing import AVASTiming, FrameSubmissionFence
+from .timing import AVASTiming, FrameSubmissionFence, monotonic_ms
 from .vfs import TaskVFS
 
 
 TOOLS = [
     {
         "name": "skydive_snapshot",
-        "description": "Capture the screen in ~10ms via native Wayland screencopy + TurboJPEG, with optional in-band cursor overlay and incremental AT-SPI2 AX diff.",
+        "description": "Capture the desktop in ~7ms via native Wayland screencopy + TurboJPEG, or a 1:1 native-sharpness crop region (`crop: [x,y,w,h]` in normalized 0..1000 coords) for reading small text, with in-band cursor crosshair, active window metadata, and incremental AT-SPI2 AX diff.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "scale": {"type": "number", "default": 0.6667},
-                "quality": {"type": "integer", "default": 75},
+                "quality": {"type": "integer", "default": 82},
+                "crop": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional [x, y, w, h] region in 0..1000 normalized coords (or screen px if coord_space='screen') captured at 1:1 native pixel sharpness.",
+                },
+                "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "include_ax": {"type": "boolean", "default": True},
                 "disable_diff": {"type": "boolean", "default": False},
             },
@@ -31,23 +42,41 @@ TOOLS = [
     },
     {
         "name": "skydive_batch",
-        "description": "Execute a batch of Skydive desktop actions (move, click, double_click, right_click, drag, scroll, text, press, hotkey, hold, release, sleep, vfs) at sub-millisecond Wayland virtual-input speed, with optional post-action snapshot.",
+        "description": "Execute an ordered batch of Skydive actions at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot + AX diff. Supported action types: move, click, double_click, right_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "actions": {
-                    "type": "array",
-                    "items": {"type": "object"},
-                },
-                "snapshot_after": {"type": "boolean", "default": True},
+                "actions": {"type": "array", "items": {"type": "object"}},
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
+                "cursor_speed": {"type": "string", "enum": ["fast", "balanced", "deliberate", "instant"], "default": "fast"},
+                "settle_ms": {"type": "number", "default": 160, "description": "Max ms for ActionSettler to wait for screen change before post-snapshot (0 disables)."},
+                "snapshot_after": {"type": "boolean", "default": True},
+                "include_ax": {"type": "boolean", "default": False},
             },
             "required": ["actions"],
         },
     },
     {
-        "name": "skydive_ax_state",
-        "description": "Get compact AT-SPI2 accessibility tree with stable element IDs and structural diffing plus Hyprland active window info.",
+        "name": "skydive_windows",
+        "description": "Instant (<0.2ms) Hyprland inventory of open windows, workspaces, active window, cursor position, and monitors.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "skydive_focus",
+        "description": "Instant (<0.5ms) deterministic window or workspace focus via Hyprland IPC (by window_class, title substring, address, or workspace).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "window_class": {"type": "string"},
+                "title": {"type": "string"},
+                "address": {"type": "string"},
+                "workspace": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "skydive_ax",
+        "description": "Get compact AT-SPI2 accessibility tree with stable decimal element_id targets and structural diffing (+ ADDED / ~ CHANGED / - REMOVED).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -57,8 +86,22 @@ TOOLS = [
         },
     },
     {
+        "name": "skydive_run_subtask",
+        "description": "Delegate a fast visual-motor desktop subtask to the local SSE token-streaming Skydive agent (defaults to deepseek/deepseek-v4.1-flash-1214 via or-pin :8795) and return the result + AVASTiming telemetry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string"},
+                "model": {"type": "string", "default": "deepseek/deepseek-v4.1-flash-1214"},
+                "api_base": {"type": "string", "default": ""},
+                "max_turns": {"type": "integer", "default": 15},
+            },
+            "required": ["goal"],
+        },
+    },
+    {
         "name": "skydive_timing",
-        "description": "Return AVASTiming latency telemetry (capture, encode, execution, actions/min).",
+        "description": "Return AVASTiming multi-stage latency telemetry (capture, TurboJPEG encode, execution, actions/min).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -83,27 +126,73 @@ class SkydiveMCPServer:
             settings=ExecutorSettings(),
         )
         self._started = False
+        self._last_hash = ""
 
     async def _ensure_started(self) -> None:
         if not self._started:
             await self.client.start()
+            pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
+            if pos:
+                self.executor.cursor_x, self.executor.cursor_y = pos
+                self.guard.mark_synthetic_cursor(*pos)
+                self.executor._synced_cursor = True
             self._started = True
 
-    async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        await self._ensure_started()
-        if name == "skydive_snapshot":
-            fid = self.fence.next_frame_id()
-            frame = await self.client.capture(
+    async def _capture(self, scale: float = 0.6667, quality: int = 82, crop: list[float] | None = None, coord_space: str = "normalized"):
+        fid = self.fence.next_frame_id()
+        if crop and len(crop) == 4:
+            x, y, w, h = [float(v) for v in crop]
+            if coord_space == "normalized":
+                rx = int(round(x / 1000.0 * self.client.width))
+                ry = int(round(y / 1000.0 * self.client.height))
+                rw = int(round(w / 1000.0 * self.client.width))
+                rh = int(round(h / 1000.0 * self.client.height))
+            else:
+                rx, ry, rw, rh = int(round(x)), int(round(y)), int(round(w)), int(round(h))
+            frame = await self.client.capture_region(
                 frame_id=fid,
                 generation=self.fence.generation,
-                scale=float(args.get("scale", 0.6667)),
-                quality=int(args.get("quality", 75)),
+                rx=rx, ry=ry, rw=rw, rh=rh,
+                quality=quality,
                 cursor_x=self.executor.cursor_x,
                 cursor_y=self.executor.cursor_y,
                 overlay_cursor=False,
             )
-            self.timing.record("captureNative", frame.cap_ms)
-            self.timing.record("encodeTurboJPEG", frame.enc_ms)
+        else:
+            frame = await self.client.capture(
+                frame_id=fid,
+                generation=self.fence.generation,
+                scale=scale,
+                quality=quality,
+                cursor_x=self.executor.cursor_x,
+                cursor_y=self.executor.cursor_y,
+                overlay_cursor=False,
+            )
+        self.timing.record("captureNative", frame.cap_ms)
+        self.timing.record("encodeTurboJPEG", frame.enc_ms)
+        self._last_hash = frame.frame_hash
+        return frame
+
+    async def _settle_capture(self, prev_hash: str, max_ms: float) -> Any:
+        if max_ms <= 0:
+            return await self._capture()
+        deadline = monotonic_ms() + max_ms
+        while True:
+            await asyncio.sleep(0.020)
+            frame = await self._capture()
+            if (prev_hash and frame.frame_hash != prev_hash) or monotonic_ms() >= deadline:
+                return frame
+
+    async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        await self._ensure_started()
+
+        if name == "skydive_snapshot":
+            frame = await self._capture(
+                scale=float(args.get("scale", 0.6667)),
+                quality=int(args.get("quality", 82)),
+                crop=args.get("crop"),
+                coord_space=str(args.get("coord_space", "normalized")),
+            )
             win = self.client.hypr.active_window() if self.client.hypr.available else {}
             ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", True) else {}
             meta = {
@@ -111,10 +200,11 @@ class SkydiveMCPServer:
                 "generation": frame.generation,
                 "display": [frame.src_width, frame.src_height],
                 "image": [frame.width, frame.height],
+                "cursor": [self.executor.cursor_x, self.executor.cursor_y],
                 "cap_ms": frame.cap_ms,
                 "enc_ms": frame.enc_ms,
                 "hash": frame.frame_hash,
-                "active_window": {"class": win.get("class"), "title": win.get("title")} if win else None,
+                "active_window": {"class": win.get("class"), "title": win.get("title"), "address": win.get("address")} if win else None,
                 "ax": ax_res,
             }
             return {
@@ -127,32 +217,82 @@ class SkydiveMCPServer:
         if name == "skydive_batch":
             if "coord_space" in args:
                 self.executor.settings.coord_space = str(args["coord_space"])
+            if "cursor_speed" in args:
+                self.executor.settings.cursor_speed = str(args["cursor_speed"])
+            prev_hash = self._last_hash
             results = []
             for act in args.get("actions", []):
                 results.append(await self.executor.execute(act))
-            content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps({"results": results})}]
+            payload: dict[str, Any] = {"results": results}
+            content: list[dict[str, Any]] = []
             if args.get("snapshot_after", True):
-                fid = self.fence.next_frame_id()
-                frame = await self.client.capture(
-                    frame_id=fid,
-                    generation=self.fence.generation,
-                    scale=0.6667,
-                    quality=75,
-                    cursor_x=self.executor.cursor_x,
-                    cursor_y=self.executor.cursor_y,
-                    overlay_cursor=False,
-                )
+                frame = await self._settle_capture(prev_hash, float(args.get("settle_ms", 160)))
+                payload["frame"] = {
+                    "frame_id": frame.frame_id,
+                    "cap_ms": frame.cap_ms,
+                    "enc_ms": frame.enc_ms,
+                    "hash": frame.frame_hash,
+                    "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
+                }
+                if args.get("include_ax", False):
+                    payload["ax"] = self.ax.snapshot_atspi(disable_diff=False)
+                content.append({"type": "text", "text": json.dumps(payload)})
                 content.append({
                     "type": "image",
                     "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
                     "mimeType": "image/jpeg",
                 })
+            else:
+                content.append({"type": "text", "text": json.dumps(payload)})
             return {"content": content}
 
-        if name == "skydive_ax_state":
+        if name == "skydive_windows":
+            clients = [
+                {
+                    "address": c.get("address"),
+                    "class": c.get("class"),
+                    "title": c.get("title"),
+                    "workspace": (c.get("workspace") or {}).get("name"),
+                    "at": c.get("at"),
+                    "size": c.get("size"),
+                    "pid": c.get("pid"),
+                    "focused": c.get("focusHistoryID") == 0,
+                }
+                for c in (self.client.hypr.clients() if self.client.hypr.available else [])
+            ]
+            active = self.client.hypr.active_window() if self.client.hypr.available else {}
+            pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
+            return {"content": [{"type": "text", "text": json.dumps({
+                "display": [self.client.width, self.client.height],
+                "cursor": list(pos) if pos else [self.executor.cursor_x, self.executor.cursor_y],
+                "active_window": {"address": active.get("address"), "class": active.get("class"), "title": active.get("title")} if active else None,
+                "windows": clients,
+            })}]}
+
+        if name == "skydive_focus":
+            if args.get("workspace"):
+                res = self.client.hypr.switch_workspace(args["workspace"])
+            else:
+                res = self.client.hypr.focus_window(
+                    address=args.get("address"),
+                    window_class=args.get("window_class"),
+                    title=args.get("title"),
+                )
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name in ("skydive_ax", "skydive_ax_state"):
             win = self.client.hypr.active_window() if self.client.hypr.available else {}
             ax_res = self.ax.snapshot_atspi(app_filter=args.get("app"), disable_diff=bool(args.get("disable_diff", False)))
             return {"content": [{"type": "text", "text": json.dumps({"active_window": win, "ax": ax_res})}]}
+
+        if name == "skydive_run_subtask":
+            sub = SkydiveAgent(config=AgentConfig(
+                api_base=str(args.get("api_base") or ""),
+                model=str(args.get("model") or "deepseek/deepseek-v4.1-flash-1214"),
+                max_turns=int(args.get("max_turns", 15)),
+            ))
+            res = await sub.run(str(args["goal"]))
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_timing":
             return {"content": [{"type": "text", "text": json.dumps(self.timing.summary())}]}
@@ -188,7 +328,7 @@ class SkydiveMCPServer:
                         "result": {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "skydive-linux", "version": "0.1.0"},
+                            "serverInfo": {"name": "skydive-linux", "version": "0.2.0"},
                         },
                     })
                 elif method == "notifications/initialized":

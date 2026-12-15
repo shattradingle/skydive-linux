@@ -69,6 +69,29 @@ class HyprIPC:
     def dispatch(self, dispatcher: str, arg: str = "") -> str:
         return self.query(f"dispatch {dispatcher} {arg}".strip())
 
+    def focus_window(self, address: str | None = None, window_class: str | None = None, title: str | None = None) -> dict[str, Any]:
+        if address:
+            out = self.dispatch("focuswindow", f"address:{address}")
+            return {"ok": out.strip() == "ok", "reply": out.strip(), "address": address}
+        for c in self.clients():
+            cls = str(c.get("class") or "")
+            ttl = str(c.get("title") or "")
+            if window_class and window_class.lower() in cls.lower():
+                out = self.dispatch("focuswindow", f"address:{c['address']}")
+                return {"ok": out.strip() == "ok", "reply": out.strip(), "window": {"address": c["address"], "class": cls, "title": ttl}}
+            if title and title.lower() in ttl.lower():
+                out = self.dispatch("focuswindow", f"address:{c['address']}")
+                return {"ok": out.strip() == "ok", "reply": out.strip(), "window": {"address": c["address"], "class": cls, "title": ttl}}
+        return {"ok": False, "error": "window_not_found"}
+
+    def switch_workspace(self, workspace: str | int) -> dict[str, Any]:
+        out = self.dispatch("workspace", str(workspace))
+        return {"ok": out.strip() == "ok", "reply": out.strip(), "workspace": str(workspace)}
+
+    def launch(self, command: str) -> dict[str, Any]:
+        out = self.dispatch("exec", command)
+        return {"ok": out.strip() == "ok", "reply": out.strip(), "command": command}
+
 
 class NativeWaylandClient:
     """Persistent async bridge to the native C `skydive_wl` process."""
@@ -158,6 +181,51 @@ class NativeWaylandClient:
                 raise RuntimeError(f"skydive_wl capture error: {hdr.get('error')}")
             nbytes = int(hdr["bytes"])
             jpg = await self.proc.stdout.readexactly(nbytes)
+            return FrameMeta(
+                frame_id=frame_id,
+                generation=generation,
+                capture_epoch_ms=int(hdr["ts_ms"]),
+                capture_mono_ms=t_mono,
+                width=int(hdr["w"]),
+                height=int(hdr["h"]),
+                src_width=int(hdr.get("out_w") or hdr["src_w"]),
+                src_height=int(hdr.get("out_h") or hdr["src_h"]),
+                cap_ms=float(hdr["cap_ms"]),
+                enc_ms=float(hdr["enc_ms"]),
+                frame_hash=str(hdr["hash"]),
+                jpeg_bytes=jpg,
+                cursor_x=cursor_x,
+                cursor_y=cursor_y,
+            )
+
+    async def capture_region(
+        self,
+        frame_id: int,
+        generation: int,
+        rx: int,
+        ry: int,
+        rw: int,
+        rh: int,
+        quality: int = 85,
+        cursor_x: int = -1,
+        cursor_y: int = -1,
+        overlay_cursor: bool = False,
+    ) -> FrameMeta:
+        async with self._lock:
+            if not self.proc or self.proc.returncode is not None:
+                raise RuntimeError("skydive_wl process is not running")
+            assert self.proc.stdin and self.proc.stdout
+            cmd = f"CAP_REGION {int(rx)} {int(ry)} {int(rw)} {int(rh)} {int(quality)} {int(cursor_x)} {int(cursor_y)} {1 if overlay_cursor else 0}\n"
+            t_mono = monotonic_ms()
+            self.proc.stdin.write(cmd.encode("utf-8"))
+            await self.proc.stdin.drain()
+            raw_hdr = await self.proc.stdout.readline()
+            if not raw_hdr:
+                raise RuntimeError("skydive_wl closed stdout during region capture")
+            hdr = json.loads(raw_hdr.decode("utf-8"))
+            if not hdr.get("ok"):
+                raise RuntimeError(f"skydive_wl region capture error: {hdr.get('error')}")
+            jpg = await self.proc.stdout.readexactly(int(hdr["bytes"]))
             return FrameMeta(
                 frame_id=frame_id,
                 generation=generation,

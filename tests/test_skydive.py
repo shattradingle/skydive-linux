@@ -204,10 +204,14 @@ async def test_live_wayland_capture_and_mcp_handshake():
         f = await client.capture(1, 1, scale=0.5, quality=75, cursor_x=500, cursor_y=400)
         assert f.jpeg_bytes[:2] == b"\xff\xd8" and f.jpeg_bytes[-2:] == b"\xff\xd9"
         assert f.width > 0 and f.height > 0
+        # 1:1 native pixel crop region
+        r = await client.capture_region(2, 1, 100, 100, 640, 360, quality=85, cursor_x=200, cursor_y=200)
+        assert r.jpeg_bytes[:2] == b"\xff\xd8" and r.jpeg_bytes[-2:] == b"\xff\xd9"
+        assert r.width == 640 and r.height == 360
     finally:
         await client.close()
 
-    # Live stdio MCP handshake + snapshot tool call
+    # Live stdio MCP handshake + 7-tool surface + snapshot + crop + windows
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "skydive.cli", "mcp",
         cwd=str(ROOT),
@@ -221,6 +225,8 @@ async def test_live_wayland_capture_and_mcp_handshake():
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "skydive_snapshot", "arguments": {"include_ax": False}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "skydive_snapshot", "arguments": {"crop": [100, 100, 300, 300], "include_ax": False}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "skydive_windows", "arguments": {}}},
         ]:
             proc.stdin.write((json.dumps(req) + "\n").encode())
             await proc.stdin.drain()
@@ -228,12 +234,15 @@ async def test_live_wayland_capture_and_mcp_handshake():
             if req["id"] == 1:
                 assert resp["result"]["serverInfo"]["name"] == "skydive-linux"
             elif req["id"] == 2:
-                names = [t["name"] for t in resp["result"]["tools"]]
-                assert "skydive_snapshot" in names and "skydive_batch" in names
-            elif req["id"] == 3:
+                names = {t["name"] for t in resp["result"]["tools"]}
+                assert {"skydive_snapshot", "skydive_batch", "skydive_windows", "skydive_focus", "skydive_ax", "skydive_run_subtask", "skydive_timing"} <= names
+            elif req["id"] in (3, 4):
                 content = resp["result"]["content"]
                 assert content[1]["mimeType"] == "image/jpeg"
                 assert len(content[1]["data"]) > 1000
+            elif req["id"] == 5:
+                data = json.loads(resp["result"]["content"][0]["text"])
+                assert data["display"] == [1920, 1080] and isinstance(data["windows"], list)
     finally:
         proc.terminate()
         await proc.wait()
