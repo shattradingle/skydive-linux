@@ -1,0 +1,125 @@
+"""Human-input conflict guard (Skydive DesktopInput.InputGuard + HeldInputRelease)
+and ClickPacing review gate.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+
+from .timing import monotonic_ms
+
+
+class UserInputConflict(RuntimeError):
+    """Raised when human mouse/keyboard activity conflicts with an in-flight AI action."""
+
+
+@dataclass
+class QuietPeriods:
+    pointer_ms: float = 450.0
+    click_ms: float = 600.0
+    keyboard_ms: float = 600.0
+    drift_px: int = 18
+
+
+@dataclass
+class InputGuard:
+    """Tracks synthetic pointer/key state and detects human takeover mid-action.
+
+    - Records every synthetic button/key currently held so `release_all()` never leaves
+      stuck modifier keys or mouse buttons on cancel/conflict.
+    - Compares actual OS cursor position against expected synthetic cursor position
+      before sensitive actions; if drifted beyond `drift_px`, marks a human conflict
+      and enforces quiet period before resuming.
+    """
+
+    quiet: QuietPeriods = field(default_factory=QuietPeriods)
+    expected_cursor: tuple[int, int] | None = None
+    held_buttons: set[str] = field(default_factory=set)
+    held_keys: set[int] = field(default_factory=set)
+    held_mods: int = 0
+    last_human_event_ms: float = 0.0
+    enabled: bool = True
+
+    def mark_synthetic_cursor(self, x: int, y: int) -> None:
+        self.expected_cursor = (int(x), int(y))
+
+    def mark_human_activity(self) -> None:
+        self.last_human_event_ms = monotonic_ms()
+
+    def check_cursor_drift(self, actual_pos: tuple[int, int] | None) -> bool:
+        """Returns True if human moved the cursor away from expected synthetic position."""
+        if not self.enabled or actual_pos is None or self.expected_cursor is None:
+            return False
+        dx = abs(actual_pos[0] - self.expected_cursor[0])
+        dy = abs(actual_pos[1] - self.expected_cursor[1])
+        if dx > self.quiet.drift_px or dy > self.quiet.drift_px:
+            self.mark_human_activity()
+            return True
+        return False
+
+    def is_in_quiet_period(self, kind: str = "pointer") -> bool:
+        if not self.enabled or self.last_human_event_ms <= 0:
+            return False
+        window = {
+            "pointer": self.quiet.pointer_ms,
+            "click": self.quiet.click_ms,
+            "keyboard": self.quiet.keyboard_ms,
+        }.get(kind, self.quiet.pointer_ms)
+        return (monotonic_ms() - self.last_human_event_ms) < window
+
+    def check_or_raise(self, actual_pos: tuple[int, int] | None, kind: str = "pointer") -> None:
+        if self.check_cursor_drift(actual_pos):
+            raise UserInputConflict("Human moved pointer; yielding control")
+        if self.is_in_quiet_period(kind):
+            raise UserInputConflict(f"Human input quiet period active ({kind})")
+
+    async def release_all(
+        self,
+        release_btn: Callable[[str], Awaitable[None]],
+        release_key: Callable[[int], Awaitable[None]],
+        clear_mods: Callable[[], Awaitable[None]],
+    ) -> dict[str, int]:
+        """Safely release all held synthetic mouse buttons, keys, and modifiers."""
+        btns = list(self.held_buttons)
+        keys = list(self.held_keys)
+        self.held_buttons.clear()
+        self.held_keys.clear()
+        self.held_mods = 0
+        for b in btns:
+            try:
+                await release_btn(b)
+            except Exception:
+                pass
+        for k in keys:
+            try:
+                await release_key(k)
+            except Exception:
+                pass
+        try:
+            await clear_mods()
+        except Exception:
+            pass
+        return {"buttons_released": len(btns), "keys_released": len(keys)}
+
+
+@dataclass
+class ClickPacing:
+    """Skydive ClickPacing parity (.present / .review / .monitor).
+
+    When `mode == "review"`, risky actions pause up to `deadline_ms` and invoke `reviewer`
+    (which returns True to allow or False to cancel). In `"monitor"` / `"fast"` mode,
+    actions execute immediately without blocking.
+    """
+
+    mode: str = "monitor"  # "monitor" | "review"
+    deadline_ms: float = 3000.0
+    reviewer: Callable[[dict], Awaitable[bool]] | None = None
+
+    async def gate(self, action: dict) -> bool:
+        if self.mode != "review" or self.reviewer is None:
+            return True
+        try:
+            return bool(await asyncio.wait_for(self.reviewer(action), timeout=self.deadline_ms / 1000.0))
+        except asyncio.TimeoutError:
+            return False
