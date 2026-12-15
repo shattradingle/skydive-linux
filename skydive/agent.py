@@ -59,7 +59,7 @@ class AgentConfig:
     api_key: str = ""
     model: str = "deepseek/deepseek-v4.1-flash-1214"
     scale: float = 0.6667
-    quality: int = 72
+    quality: int = 82  # Skydive default: 1 - pow(0.18, 1.0) = 0.82
     max_turns: int = 30
     settle_poll_ms: float = 25.0
     settle_max_ms: float = 180.0

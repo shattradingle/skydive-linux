@@ -144,9 +144,11 @@ def create_app(enable_ring: bool = False) -> FastAPI:
                         overlay_cursor=False,
                     )
                     await ws.send_json({
+                        "envelope": "skydive_v1_event",
                         "op": "frame",
                         "frame_id": f.frame_id,
                         "gen": f.generation,
+                        "input_video_capture_ntp_ms": f.capture_epoch_ms,
                         "hash": f.frame_hash,
                         "cap_ms": f.cap_ms,
                         "enc_ms": f.enc_ms,
@@ -154,9 +156,9 @@ def create_app(enable_ring: bool = False) -> FastAPI:
                     })
                 elif op == "action":
                     res = await state.executor.execute(msg.get("command") or {})
-                    await ws.send_json({"op": "result", "result": res})
+                    await ws.send_json({"envelope": "skydive_v1_event", "op": "computer.command.results", "result": res})
                 elif op == "timing":
-                    await ws.send_json({"op": "timing", "timing": state.timing.summary()})
+                    await ws.send_json({"envelope": "skydive_v1_event", "op": "telemetry.frame", "timing": state.timing.summary()})
         except WebSocketDisconnect:
             pass
 
