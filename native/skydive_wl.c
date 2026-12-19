@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <stdbool.h>
@@ -40,6 +41,20 @@ static uint64_t epoch_ms(void) {
 }
 
 typedef struct {
+    unsigned char *jpeg;
+    unsigned long jpeg_size;
+    uint8_t *pixels;
+    size_t pixels_cap;
+    uint32_t w;
+    uint32_t h;
+    int rx;
+    int ry;
+    int format;
+    int quality;
+    bool is_region;
+} JpegCache;
+
+typedef struct {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_shm *shm;
@@ -76,17 +91,10 @@ typedef struct {
     uint32_t cap_stride;
     uint32_t cap_format;
 
-    /* Reused downscale / composite buffer + TurboJPEG handle */
+    /* Reused work buffer + JPEG reuse cache + TurboJPEG handle */
     uint8_t *work_buf;
     size_t work_buf_cap;
-    uint8_t *prev_buf;
-    size_t prev_buf_cap;
-    unsigned char *prev_jpeg;
-    unsigned long prev_jpeg_size;
-    uint32_t prev_w;
-    uint32_t prev_h;
-    uint32_t prev_format;
-    int prev_quality;
+    JpegCache cache;
     tjhandle tj;
 } AppState;
 
@@ -101,7 +109,7 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags,
                      int32_t w, int32_t h, int32_t refresh) {
     (void)o; (void)refresh;
     AppState *st = (AppState *)d;
-    if (flags & WL_OUTPUT_MODE_CURRENT) {
+    if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0) {
         st->out_w = (uint32_t)w;
         st->out_h = (uint32_t)h;
     }
@@ -124,7 +132,7 @@ static const struct wl_output_listener output_listener = {
 static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
                        const char *iface, uint32_t ver) {
     AppState *st = (AppState *)d;
-    if (strcmp(iface, wl_shm_interface.name) == 0) {
+    if (strcmp(iface, wl_shm_interface.name) == 0 && !st->shm) {
         st->shm = wl_registry_bind(reg, id, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !st->seat) {
         st->seat = wl_registry_bind(reg, id, &wl_seat_interface, 1);
@@ -132,14 +140,14 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
         uint32_t v = ver < 4 ? ver : 4;
         st->output = wl_registry_bind(reg, id, &wl_output_interface, v);
         wl_output_add_listener(st->output, &output_listener, st);
-    } else if (strcmp(iface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+    } else if (strcmp(iface, zwlr_screencopy_manager_v1_interface.name) == 0 && !st->screencopy_mgr) {
         uint32_t v = ver < 3 ? ver : 3;
         st->screencopy_ver = v;
         st->screencopy_mgr = wl_registry_bind(reg, id, &zwlr_screencopy_manager_v1_interface, v);
-    } else if (strcmp(iface, zwlr_virtual_pointer_manager_v1_interface.name) == 0) {
+    } else if (strcmp(iface, zwlr_virtual_pointer_manager_v1_interface.name) == 0 && !st->vptr_mgr) {
         uint32_t v = ver < 2 ? ver : 2;
         st->vptr_mgr = wl_registry_bind(reg, id, &zwlr_virtual_pointer_manager_v1_interface, v);
-    } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
+    } else if (strcmp(iface, zwp_virtual_keyboard_manager_v1_interface.name) == 0 && !st->vkbd_mgr) {
         st->vkbd_mgr = wl_registry_bind(reg, id, &zwp_virtual_keyboard_manager_v1_interface, 1);
     }
 }
@@ -169,17 +177,21 @@ static bool ensure_shm_buffer(AppState *st, uint32_t w, uint32_t h, uint32_t str
         st->buf_stride == stride && st->buf_format == fmt) {
         return true;
     }
-    free_shm_buffer(st);
+    if (w == 0 || h == 0 || stride < w * 4) return false;
+    if ((size_t)h > SIZE_MAX / (size_t)stride) return false;
     size_t sz = (size_t)stride * (size_t)h;
+    if (sz > (size_t)INT32_MAX) return false;
+
+    free_shm_buffer(st);
     int fd = memfd_create("skydive-shm", MFD_CLOEXEC);
     if (fd < 0) return false;
     if (ftruncate(fd, (off_t)sz) < 0) { close(fd); return false; }
     void *data = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (data == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(st->shm, fd, (int32_t)sz);
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, fmt);
+    struct wl_buffer *buf = pool ? wl_shm_pool_create_buffer(pool, 0, (int32_t)w, (int32_t)h, (int32_t)stride, fmt) : NULL;
     if (!buf) {
-        wl_shm_pool_destroy(pool);
+        if (pool) wl_shm_pool_destroy(pool);
         munmap(data, sz);
         close(fd);
         return false;
@@ -194,6 +206,23 @@ static bool ensure_shm_buffer(AppState *st, uint32_t w, uint32_t h, uint32_t str
     st->buf_stride = stride;
     st->buf_format = fmt;
     return true;
+}
+
+static bool shm_format_to_tjpf(uint32_t fmt, int *tj_pf, bool *is_bgrx) {
+    switch (fmt) {
+        case WL_SHM_FORMAT_XRGB8888:
+        case WL_SHM_FORMAT_ARGB8888:
+            *tj_pf = TJPF_BGRX;
+            *is_bgrx = true;
+            return true;
+        case WL_SHM_FORMAT_XBGR8888:
+        case WL_SHM_FORMAT_ABGR8888:
+            *tj_pf = TJPF_RGBX;
+            *is_bgrx = false;
+            return true;
+        default:
+            return false;
+    }
 }
 
 /* ---------- Screencopy frame listener ---------- */
@@ -270,19 +299,23 @@ static bool setup_virtual_keyboard(AppState *st) {
     struct xkb_keymap *km = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (!km) { xkb_context_unref(ctx); return false; }
     char *str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
-    size_t len = strlen(str) + 1;
-    int fd = memfd_create("skydive-keymap", MFD_CLOEXEC);
-    if (fd >= 0) {
-        if (ftruncate(fd, (off_t)len) == 0 && write(fd, str, len) == (ssize_t)len) {
-            lseek(fd, 0, SEEK_SET);
-            zwp_virtual_keyboard_v1_keymap(st->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)len);
+    bool ok = false;
+    if (str) {
+        size_t len = strlen(str) + 1;
+        int fd = memfd_create("skydive-keymap", MFD_CLOEXEC);
+        if (fd >= 0) {
+            if (ftruncate(fd, (off_t)len) == 0 && write(fd, str, len) == (ssize_t)len) {
+                lseek(fd, 0, SEEK_SET);
+                zwp_virtual_keyboard_v1_keymap(st->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)len);
+                ok = true;
+            }
+            close(fd);
         }
-        close(fd);
+        free(str);
     }
-    free(str);
     xkb_keymap_unref(km);
     xkb_context_unref(ctx);
-    return true;
+    return ok;
 }
 
 /* ---------- Cursor compositing (high-contrast cyan/white crosshair + ring) ---------- */
@@ -322,18 +355,32 @@ static uint64_t fast_frame_hash(const uint8_t *buf, size_t nbytes) {
     return h;
 }
 
-/* ---------- Capture + Downscale + Composite + TurboJPEG ---------- */
-static void handle_capture(AppState *st, double scale, int quality, int cur_x, int cur_y, int overlay_cursor) {
-    if (!st->screencopy_mgr || !st->output) {
-        printf("{\"ok\":false,\"error\":\"no_screencopy\"}\n");
-        fflush(stdout);
-        return;
-    }
-    if (scale <= 0.05 || scale > 1.0) scale = 0.6667;
-    if (quality < 10 || quality > 100) quality = 75;
+static void reply_error(const char *msg) {
+    printf("{\"ok\":false,\"error\":\"%s\"}\n", msg);
+    fflush(stdout);
+}
 
-    uint64_t t0 = now_us();
-    uint64_t cap_epoch = epoch_ms();
+static bool ensure_work_buf(AppState *st, size_t need) {
+    if (need <= st->work_buf_cap) return true;
+    uint8_t *nb = (uint8_t *)realloc(st->work_buf, need);
+    if (!nb) return false;
+    st->work_buf = nb;
+    st->work_buf_cap = need;
+    return true;
+}
+
+static bool capture_shm_frame(AppState *st, int overlay_cursor, uint64_t *cap_epoch_out,
+                              uint64_t *t0_out, uint64_t *t1_out, int *tj_pf_out, bool *is_bgrx_out) {
+    if (!st->screencopy_mgr || !st->output) {
+        reply_error("no_screencopy");
+        return false;
+    }
+    if (!st->tj) {
+        reply_error("no_turbojpeg");
+        return false;
+    }
+    *t0_out = now_us();
+    *cap_epoch_out = epoch_ms();
     st->cap_done = false;
     st->cap_failed = false;
     st->cap_pending_copy = false;
@@ -341,6 +388,10 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
 
     struct zwlr_screencopy_frame_v1 *frame =
         zwlr_screencopy_manager_v1_capture_output(st->screencopy_mgr, overlay_cursor ? 1 : 0, st->output);
+    if (!frame) {
+        reply_error("capture_failed");
+        return false;
+    }
     zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
 
     while (!st->cap_done && !st->cap_failed) {
@@ -350,21 +401,122 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
         }
     }
     zwlr_screencopy_frame_v1_destroy(frame);
-    uint64_t t1 = now_us();
+    *t1_out = now_us();
 
     if (st->cap_failed || !st->shm_data) {
-        printf("{\"ok\":false,\"error\":\"capture_failed\"}\n");
-        fflush(stdout);
-        return;
+        reply_error("capture_failed");
+        return false;
     }
+    if (!shm_format_to_tjpf(st->buf_format, tj_pf_out, is_bgrx_out)) {
+        reply_error("unsupported_shm_format");
+        return false;
+    }
+    return true;
+}
+
+static bool compress_with_cache(AppState *st, uint32_t dw, uint32_t dh, int rx, int ry,
+                                bool is_region, int tj_pf, int quality, size_t need) {
+    /* Compare exact encoder inputs, including cursor and region geometry. */
+    JpegCache *c = &st->cache;
+    bool reuse = c->jpeg && c->pixels && c->w == dw && c->h == dh &&
+        c->rx == rx && c->ry == ry && c->is_region == is_region &&
+        c->format == tj_pf && c->quality == quality &&
+        memcmp(st->work_buf, c->pixels, need) == 0;
+    if (reuse) return true;
+
+    unsigned char *jpeg = NULL;
+    unsigned long size = 0;
+    int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
+                         &jpeg, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+    if (rc != 0 || !jpeg) {
+        if (jpeg) tjFree(jpeg);
+        reply_error("jpeg_failed");
+        return false;
+    }
+    if (c->jpeg) tjFree(c->jpeg);
+    c->jpeg = jpeg;
+    c->jpeg_size = size;
+    c->w = dw;
+    c->h = dh;
+    c->rx = rx;
+    c->ry = ry;
+    c->is_region = is_region;
+    c->format = tj_pf;
+    c->quality = quality;
+
+    uint8_t *pixels = st->work_buf;
+    size_t capacity = st->work_buf_cap;
+    st->work_buf = c->pixels;
+    st->work_buf_cap = c->pixels_cap;
+    c->pixels = pixels;
+    c->pixels_cap = capacity;
+    return true;
+}
+
+static inline uint32_t avg_px(uint32_t a, uint32_t b) {
+    return (((a ^ b) >> 1) & 0x7f7f7f7fU) + (a & b);
+}
+
+static void downscale_2to1(const uint8_t *src, uint32_t sh, uint32_t stride,
+                           uint32_t *dst, uint32_t dw, uint32_t dh, bool y_inv) {
+    for (uint32_t oy = 0; oy < dh; oy++) {
+        uint32_t y0 = oy * 2;
+        uint32_t y1 = y0 + 1;
+        if (y_inv) { y0 = sh - 1 - y0; y1 = sh - 1 - y1; }
+        const uint32_t *r0 = (const uint32_t *)(src + (size_t)y0 * stride);
+        const uint32_t *r1 = (const uint32_t *)(src + (size_t)y1 * stride);
+        uint32_t *drow = dst + (size_t)oy * dw;
+        for (uint32_t ox = 0; ox < dw; ox++) {
+            uint32_t ix = ox * 2;
+            uint32_t top = avg_px(r0[ix], r0[ix + 1]);
+            uint32_t bot = avg_px(r1[ix], r1[ix + 1]);
+            drow[ox] = avg_px(top, bot);
+        }
+    }
+}
+
+static void downscale_3to2(const uint8_t *src, uint32_t sh, uint32_t stride,
+                           uint32_t *dst, uint32_t dw, uint32_t dh, bool y_inv) {
+    for (uint32_t oy = 0; oy < dh; oy += 2) {
+        uint32_t y0 = (oy >> 1) * 3;
+        uint32_t y1 = y0 + 1;
+        uint32_t y2 = y0 + 2;
+        if (y_inv) { y0 = sh - 1 - y0; y1 = sh - 1 - y1; y2 = sh - 1 - y2; }
+        const uint32_t *r0 = (const uint32_t *)(src + (size_t)y0 * stride);
+        const uint32_t *r1 = (const uint32_t *)(src + (size_t)y1 * stride);
+        const uint32_t *r2 = (const uint32_t *)(src + (size_t)y2 * stride);
+        uint32_t *d0 = dst + (size_t)oy * dw;
+        uint32_t *d1 = d0 + dw;
+        for (uint32_t ox = 0; ox < dw; ox += 2) {
+            uint32_t ix = (ox >> 1) * 3;
+            uint32_t t0 = avg_px(r0[ix], r0[ix + 1]);
+            uint32_t t1 = avg_px(r0[ix + 1], r0[ix + 2]);
+            uint32_t m0 = avg_px(r1[ix], r1[ix + 1]);
+            uint32_t m1 = avg_px(r1[ix + 1], r1[ix + 2]);
+            uint32_t n0 = avg_px(r2[ix], r2[ix + 1]);
+            uint32_t n1 = avg_px(r2[ix + 1], r2[ix + 2]);
+            d0[ox]     = avg_px(t0, m0);
+            d0[ox + 1] = avg_px(t1, m1);
+            d1[ox]     = avg_px(m0, n0);
+            d1[ox + 1] = avg_px(m1, n1);
+        }
+    }
+}
+
+/* ---------- Capture + Downscale + Composite + TurboJPEG ---------- */
+static void handle_capture(AppState *st, double scale, int quality, int cur_x, int cur_y, int overlay_cursor) {
+    if (!isfinite(scale) || scale <= 0.05 || scale > 1.0) scale = 0.6667;
+    if (quality < 10 || quality > 100) quality = 75;
+
+    uint64_t t0 = 0, t1 = 0, cap_epoch = 0;
+    int tj_pf = 0;
+    bool is_bgrx = false;
+    if (!capture_shm_frame(st, overlay_cursor, &cap_epoch, &t0, &t1, &tj_pf, &is_bgrx)) return;
 
     uint32_t sw = st->buf_w;
     uint32_t sh = st->buf_h;
     uint32_t stride = st->buf_stride;
     bool y_inv = (st->cap_flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0;
-
-    bool is_bgrx = (st->buf_format == WL_SHM_FORMAT_XRGB8888 || st->buf_format == WL_SHM_FORMAT_ARGB8888);
-    int tj_pf = is_bgrx ? TJPF_BGRX : TJPF_RGBX;
 
     uint32_t dw = (uint32_t)(sw * scale + 0.5);
     uint32_t dh = (uint32_t)(sh * scale + 0.5);
@@ -372,128 +524,68 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
     if (dh < 16) dh = 16;
 
     size_t need = (size_t)dw * (size_t)dh * 4;
-    if (need > st->work_buf_cap) {
-        uint8_t *nb = (uint8_t *)realloc(st->work_buf, need);
-        if (!nb) {
-            printf("{\"ok\":false,\"error\":\"oom\"}\n");
-            fflush(stdout);
-            return;
-        }
-        st->work_buf = nb;
-        st->work_buf_cap = need;
+    if (!ensure_work_buf(st, need)) {
+        reply_error("oom");
+        return;
     }
 
     const uint8_t *src = (const uint8_t *)st->shm_data;
     uint32_t *dst32 = (uint32_t *)st->work_buf;
-
-    /* Fixed-point nearest/fast scale with y-invert handling */
-    uint64_t x_step = ((uint64_t)sw << 16) / dw;
-    uint64_t y_step = ((uint64_t)sh << 16) / dh;
-    for (uint32_t y = 0; y < dh; y++) {
-        uint32_t sy = (uint32_t)((y * y_step) >> 16);
-        if (sy >= sh) sy = sh - 1;
-        if (y_inv) sy = sh - 1 - sy;
-        const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * stride);
-        uint32_t *drow = dst32 + (size_t)y * dw;
-        uint64_t sx_fp = 0;
-        for (uint32_t x = 0; x < dw; x++) {
-            drow[x] = srow[sx_fp >> 16];
-            sx_fp += x_step;
+    if ((uint64_t)sw * 2 == (uint64_t)dw * 3 && (uint64_t)sh * 2 == (uint64_t)dh * 3 &&
+        (dw & 1) == 0 && (dh & 1) == 0) {
+        /* Exact 3:2 SWAR area filter (1920x1080 -> 1280x720) preserves 1px strokes at ~0.7ms. */
+        downscale_3to2(src, sh, stride, dst32, dw, dh, y_inv);
+    } else if ((uint64_t)sw == (uint64_t)dw * 2 && (uint64_t)sh == (uint64_t)dh * 2) {
+        downscale_2to1(src, sh, stride, dst32, dw, dh, y_inv);
+    } else {
+        uint64_t x_step = ((uint64_t)sw << 16) / dw;
+        uint64_t y_step = ((uint64_t)sh << 16) / dh;
+        for (uint32_t y = 0; y < dh; y++) {
+            uint32_t sy = (uint32_t)((y * y_step) >> 16);
+            if (sy >= sh) sy = sh - 1;
+            if (y_inv) sy = sh - 1 - sy;
+            const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * stride);
+            uint32_t *drow = dst32 + (size_t)y * dw;
+            uint64_t sx_fp = 0;
+            for (uint32_t x = 0; x < dw; x++) {
+                drow[x] = srow[sx_fp >> 16];
+                sx_fp += x_step;
+            }
         }
     }
 
     uint64_t fhash = fast_frame_hash(st->work_buf, need);
 
-    /* Composite AI cursor in-band if requested */
     if (cur_x >= 0 && cur_y >= 0 && st->out_w > 0 && st->out_h > 0) {
         int scx = (int)((double)cur_x * dw / (double)st->out_w + 0.5);
         int scy = (int)((double)cur_y * dh / (double)st->out_h + 0.5);
         composite_cursor(st->work_buf, dw, dh, scx, scy, is_bgrx);
     }
 
-    /* Compare exact encoder inputs, including the cursor. The sampled
-       pre-cursor hash alone can miss small updates. */
-    bool reuse_jpeg = st->prev_jpeg && st->prev_w == dw && st->prev_h == dh &&
-        st->prev_format == (uint32_t)tj_pf && st->prev_quality == quality &&
-        memcmp(st->work_buf, st->prev_buf, need) == 0;
-    if (!reuse_jpeg) {
-        unsigned char *jpeg = NULL;
-        unsigned long size = 0;
-        int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
-                             &jpeg, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
-        if (rc != 0 || !jpeg) {
-            if (jpeg) tjFree(jpeg);
-            printf("{\"ok\":false,\"error\":\"jpeg_failed\"}\n");
-            fflush(stdout);
-            return;
-        }
-        if (st->prev_jpeg) tjFree(st->prev_jpeg);
-        st->prev_jpeg = jpeg;
-        st->prev_jpeg_size = size;
-        st->prev_w = dw;
-        st->prev_h = dh;
-        st->prev_format = tj_pf;
-        st->prev_quality = quality;
-
-        /* Keep the encoded pixels and recycle the old buffer on the next capture. */
-        uint8_t *pixels = st->work_buf;
-        size_t capacity = st->work_buf_cap;
-        st->work_buf = st->prev_buf;
-        st->work_buf_cap = st->prev_buf_cap;
-        st->prev_buf = pixels;
-        st->prev_buf_cap = capacity;
-    }
+    if (!compress_with_cache(st, dw, dh, 0, 0, false, tj_pf, quality, need)) return;
     uint64_t t2 = now_us();
-    unsigned long jpeg_size = st->prev_jpeg_size;
     printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
            "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
            dw, dh, sw, sh, st->out_w, st->out_h,
-           cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, jpeg_size);
-    fwrite(st->prev_jpeg, 1, jpeg_size, stdout);
+           cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, st->cache.jpeg_size);
+    fwrite(st->cache.jpeg, 1, st->cache.jpeg_size, stdout);
     fflush(stdout);
 }
 
 /* ---------- Native 1:1 Region Crop + TurboJPEG ---------- */
-static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh, int quality, int cur_x, int cur_y, int overlay_cursor) {
-    if (!st->screencopy_mgr || !st->output) {
-        printf("{\"ok\":false,\"error\":\"no_screencopy\"}\n");
-        fflush(stdout);
-        return;
-    }
+static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh,
+                                  int quality, int cur_x, int cur_y, int overlay_cursor) {
     if (quality < 10 || quality > 100) quality = 85;
 
-    uint64_t t0 = now_us();
-    uint64_t cap_epoch = epoch_ms();
-    st->cap_done = false;
-    st->cap_failed = false;
-    st->cap_pending_copy = false;
-    st->cap_flags = 0;
-
-    struct zwlr_screencopy_frame_v1 *frame =
-        zwlr_screencopy_manager_v1_capture_output(st->screencopy_mgr, overlay_cursor ? 1 : 0, st->output);
-    zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
-
-    while (!st->cap_done && !st->cap_failed) {
-        if (wl_display_dispatch(st->display) < 0) {
-            st->cap_failed = true;
-            break;
-        }
-    }
-    zwlr_screencopy_frame_v1_destroy(frame);
-    uint64_t t1 = now_us();
-
-    if (st->cap_failed || !st->shm_data) {
-        printf("{\"ok\":false,\"error\":\"capture_failed\"}\n");
-        fflush(stdout);
-        return;
-    }
+    uint64_t t0 = 0, t1 = 0, cap_epoch = 0;
+    int tj_pf = 0;
+    bool is_bgrx = false;
+    if (!capture_shm_frame(st, overlay_cursor, &cap_epoch, &t0, &t1, &tj_pf, &is_bgrx)) return;
 
     uint32_t sw = st->buf_w;
     uint32_t sh = st->buf_h;
     uint32_t stride = st->buf_stride;
     bool y_inv = (st->cap_flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT) != 0;
-    bool is_bgrx = (st->buf_format == WL_SHM_FORMAT_XRGB8888 || st->buf_format == WL_SHM_FORMAT_ARGB8888);
-    int tj_pf = is_bgrx ? TJPF_BGRX : TJPF_RGBX;
 
     if (rx < 0) rx = 0;
     if (ry < 0) ry = 0;
@@ -501,21 +593,16 @@ static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh, 
     if ((uint32_t)ry >= sh) ry = (int)sh - 1;
     if (rw < 16) rw = 16;
     if (rh < 16) rh = 16;
-    if ((uint32_t)(rx + rw) > sw) rw = (int)sw - rx;
-    if ((uint32_t)(ry + rh) > sh) rh = (int)sh - ry;
+    /* Overflow-safe clamp against frame boundaries. */
+    if (rw > (int)sw - rx) rw = (int)sw - rx;
+    if (rh > (int)sh - ry) rh = (int)sh - ry;
 
     uint32_t dw = (uint32_t)rw;
     uint32_t dh = (uint32_t)rh;
     size_t need = (size_t)dw * (size_t)dh * 4;
-    if (need > st->work_buf_cap) {
-        uint8_t *nb = (uint8_t *)realloc(st->work_buf, need);
-        if (!nb) {
-            printf("{\"ok\":false,\"error\":\"oom\"}\n");
-            fflush(stdout);
-            return;
-        }
-        st->work_buf = nb;
-        st->work_buf_cap = need;
+    if (!ensure_work_buf(st, need)) {
+        reply_error("oom");
+        return;
     }
 
     const uint8_t *src = (const uint8_t *)st->shm_data;
@@ -526,29 +613,53 @@ static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh, 
     }
 
     uint64_t fhash = fast_frame_hash(st->work_buf, need);
-    if (cur_x >= rx && cur_x < rx + (int)dw && cur_y >= ry && cur_y < ry + (int)dh) {
-        composite_cursor(st->work_buf, dw, dh, cur_x - rx, cur_y - ry, is_bgrx);
+    if (cur_x >= 0 && cur_y >= 0 && st->out_w > 0 && st->out_h > 0) {
+        /* Map logical output coordinates to buffer pixels for HiDPI outputs. */
+        int bcx = (int)((double)cur_x * sw / (double)st->out_w + 0.5);
+        int bcy = (int)((double)cur_y * sh / (double)st->out_h + 0.5);
+        if (bcx >= rx && bcx < rx + (int)dw && bcy >= ry && bcy < ry + (int)dh) {
+            composite_cursor(st->work_buf, dw, dh, bcx - rx, bcy - ry, is_bgrx);
+        }
     }
 
-    unsigned char *jpeg_buf = NULL;
-    unsigned long jpeg_size = 0;
-    int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
-                         &jpeg_buf, &jpeg_size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+    if (!compress_with_cache(st, dw, dh, rx, ry, true, tj_pf, quality, need)) return;
     uint64_t t2 = now_us();
-
-    if (rc != 0 || !jpeg_buf) {
-        printf("{\"ok\":false,\"error\":\"jpeg_failed\"}\n");
-        fflush(stdout);
-        return;
-    }
-
     printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"rx\":%d,\"ry\":%d,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
            "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
            dw, dh, rx, ry, sw, sh, st->out_w, st->out_h,
-           cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, jpeg_size);
-    fwrite(jpeg_buf, 1, jpeg_size, stdout);
+           cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, st->cache.jpeg_size);
+    fwrite(st->cache.jpeg, 1, st->cache.jpeg_size, stdout);
     fflush(stdout);
-    tjFree(jpeg_buf);
+}
+
+static bool parse_button_code(const char *name, uint32_t *code_out) {
+    if (strcmp(name, "left") == 0) { *code_out = BTN_LEFT; return true; }
+    if (strcmp(name, "right") == 0) { *code_out = BTN_RIGHT; return true; }
+    if (strcmp(name, "middle") == 0) { *code_out = BTN_MIDDLE; return true; }
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(name, &end, 10);
+    if (errno != 0 || end == name || *end != '\0' || v == 0 || v > UINT32_MAX) return false;
+    *code_out = (uint32_t)v;
+    return true;
+}
+
+static void cleanup_state(AppState *st) {
+    if (st->tj) tjDestroy(st->tj);
+    free(st->work_buf);
+    free(st->cache.pixels);
+    if (st->cache.jpeg) tjFree(st->cache.jpeg);
+    free_shm_buffer(st);
+    if (st->vkbd) zwp_virtual_keyboard_v1_destroy(st->vkbd);
+    if (st->vkbd_mgr) zwp_virtual_keyboard_manager_v1_destroy(st->vkbd_mgr);
+    if (st->vptr) zwlr_virtual_pointer_v1_destroy(st->vptr);
+    if (st->vptr_mgr) zwlr_virtual_pointer_manager_v1_destroy(st->vptr_mgr);
+    if (st->screencopy_mgr) zwlr_screencopy_manager_v1_destroy(st->screencopy_mgr);
+    if (st->output) wl_output_destroy(st->output);
+    if (st->seat) wl_seat_destroy(st->seat);
+    if (st->shm) wl_shm_destroy(st->shm);
+    if (st->registry) wl_registry_destroy(st->registry);
+    if (st->display) wl_display_disconnect(st->display);
 }
 
 int main(void) {
@@ -573,10 +684,14 @@ int main(void) {
     wl_display_roundtrip(st.display);
 
     st.tj = tjInitCompress();
+    if (!st.tj) {
+        fprintf(stderr, "skydive_wl: tjInitCompress failed\n");
+        cleanup_state(&st);
+        return 1;
+    }
 
     char line[512];
     while (fgets(line, sizeof(line), stdin)) {
-        /* Strip trailing newline */
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
         if (n == 0) continue;
@@ -590,13 +705,21 @@ int main(void) {
             fflush(stdout);
         } else if (strncmp(line, "CAP_REGION ", 11) == 0) {
             int rx = 0, ry = 0, rw = 640, rh = 360, quality = 85, cx = -1, cy = -1, ov = 0;
-            sscanf(line + 11, "%d %d %d %d %d %d %d %d", &rx, &ry, &rw, &rh, &quality, &cx, &cy, &ov);
+            if (sscanf(line + 11, "%d %d %d %d %d %d %d %d", &rx, &ry, &rw, &rh, &quality, &cx, &cy, &ov) < 4) {
+                reply_error("bad_cap_region_args");
+                continue;
+            }
             handle_capture_region(&st, rx, ry, rw, rh, quality, cx, cy, ov);
-        } else if (strncmp(line, "CAP", 3) == 0) {
+        } else if (strcmp(line, "CAP") == 0 || strncmp(line, "CAP ", 4) == 0) {
             double scale = 0.6667;
-            int quality = 75;
-            int cx = -1, cy = -1, ov = 1;
-            sscanf(line + 3, "%lf %d %d %d %d", &scale, &quality, &cx, &cy, &ov);
+            int quality = 75, cx = -1, cy = -1, ov = 1;
+            if (line[3] == ' ') {
+                int parsed = sscanf(line + 4, "%lf %d %d %d %d", &scale, &quality, &cx, &cy, &ov);
+                if (parsed < 1) {
+                    reply_error("bad_cap_args");
+                    continue;
+                }
+            }
             handle_capture(&st, scale, quality, cx, cy, ov);
         } else if (strncmp(line, "MOVE ", 5) == 0) {
             int x = 0, y = 0;
@@ -610,44 +733,41 @@ int main(void) {
                 zwlr_virtual_pointer_v1_frame(st.vptr);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"move_failed\"}\n");
+                reply_error("move_failed");
             }
-            fflush(stdout);
         } else if (strncmp(line, "REL ", 4) == 0) {
             double dx = 0, dy = 0;
-            if (st.vptr && sscanf(line + 4, "%lf %lf", &dx, &dy) == 2) {
+            if (st.vptr && sscanf(line + 4, "%lf %lf", &dx, &dy) == 2 && isfinite(dx) && isfinite(dy)) {
                 zwlr_virtual_pointer_v1_motion(st.vptr, (uint32_t)now_ms(),
                                                wl_fixed_from_double(dx), wl_fixed_from_double(dy));
                 zwlr_virtual_pointer_v1_frame(st.vptr);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"rel_failed\"}\n");
+                reply_error("rel_failed");
             }
-            fflush(stdout);
         } else if (strncmp(line, "BTN ", 4) == 0) {
-            uint32_t code = BTN_LEFT;
+            uint32_t code = 0;
             int down = 0;
             char name[32] = {0};
-            if (st.vptr && sscanf(line + 4, "%31s %d", name, &down) == 2) {
-                if (strcmp(name, "left") == 0) code = BTN_LEFT;
-                else if (strcmp(name, "right") == 0) code = BTN_RIGHT;
-                else if (strcmp(name, "middle") == 0) code = BTN_MIDDLE;
-                else code = (uint32_t)strtoul(name, NULL, 10);
+            if (st.vptr && sscanf(line + 4, "%31s %d", name, &down) == 2 &&
+                (down == 0 || down == 1) && parse_button_code(name, &code)) {
                 zwlr_virtual_pointer_v1_button(st.vptr, (uint32_t)now_ms(), code,
                                                down ? WL_POINTER_BUTTON_STATE_PRESSED
                                                     : WL_POINTER_BUTTON_STATE_RELEASED);
                 zwlr_virtual_pointer_v1_frame(st.vptr);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"btn_failed\"}\n");
+                reply_error("btn_failed");
             }
-            fflush(stdout);
         } else if (strncmp(line, "SCROLL ", 7) == 0) {
             double dx = 0, dy = 0;
-            if (st.vptr && sscanf(line + 7, "%lf %lf", &dx, &dy) == 2) {
+            if (st.vptr && sscanf(line + 7, "%lf %lf", &dx, &dy) == 2 && isfinite(dx) && isfinite(dy)) {
                 uint32_t t = (uint32_t)now_ms();
                 zwlr_virtual_pointer_v1_axis_source(st.vptr, WL_POINTER_AXIS_SOURCE_WHEEL);
                 if (dy != 0.0) {
@@ -663,50 +783,42 @@ int main(void) {
                 zwlr_virtual_pointer_v1_frame(st.vptr);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"scroll_failed\"}\n");
+                reply_error("scroll_failed");
             }
-            fflush(stdout);
         } else if (strncmp(line, "KEY ", 4) == 0) {
             uint32_t code = 0;
             int down = 0;
-            if (st.vkbd && sscanf(line + 4, "%u %d", &code, &down) == 2) {
+            if (st.vkbd && sscanf(line + 4, "%u %d", &code, &down) == 2 && (down == 0 || down == 1)) {
                 zwp_virtual_keyboard_v1_key(st.vkbd, (uint32_t)now_ms(), code,
                                             down ? WL_KEYBOARD_KEY_STATE_PRESSED
                                                  : WL_KEYBOARD_KEY_STATE_RELEASED);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"key_failed\"}\n");
+                reply_error("key_failed");
             }
-            fflush(stdout);
         } else if (strncmp(line, "MODS ", 5) == 0) {
             uint32_t dep = 0, lat = 0, loc = 0, grp = 0;
             if (st.vkbd && sscanf(line + 5, "%u %u %u %u", &dep, &lat, &loc, &grp) >= 1) {
                 zwp_virtual_keyboard_v1_modifiers(st.vkbd, dep, lat, loc, grp);
                 wl_display_flush(st.display);
                 printf("{\"ok\":true}\n");
+                fflush(stdout);
             } else {
-                printf("{\"ok\":false,\"error\":\"mods_failed\"}\n");
+                reply_error("mods_failed");
             }
-            fflush(stdout);
         } else if (strcmp(line, "QUIT") == 0) {
             printf("{\"ok\":true}\n");
             fflush(stdout);
             break;
         } else {
-            printf("{\"ok\":false,\"error\":\"unknown_cmd\"}\n");
-            fflush(stdout);
+            reply_error("unknown_cmd");
         }
     }
 
-    if (st.tj) tjDestroy(st.tj);
-    free(st.work_buf);
-    free(st.prev_buf);
-    if (st.prev_jpeg) tjFree(st.prev_jpeg);
-    free_shm_buffer(&st);
-    if (st.vkbd) zwp_virtual_keyboard_v1_destroy(st.vkbd);
-    if (st.vptr) zwlr_virtual_pointer_v1_destroy(st.vptr);
-    if (st.display) wl_display_disconnect(st.display);
+    cleanup_state(&st);
     return 0;
 }

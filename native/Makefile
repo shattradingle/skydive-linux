@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS = -O3 -Wall -Wextra -I.
+CFLAGS = -O3 -Wall -Wextra -Werror -I.
 LIBS = -lwayland-client -lturbojpeg -lxkbcommon -lm
 
 PROTO_SRCS = \
