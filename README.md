@@ -80,3 +80,34 @@ Run from the repository root after building the native helper.
   Before timing, the benchmark checks stationary JPEGs, cursor movement,
   quality, scaling and a region capture. Stationary processing excludes the
   compositor wait and IPC. Neither benchmark includes AI inference.
+
+### Local vision benchmark
+
+`bench_vision.py` times the first response text and first complete coordinate
+pair for a single red square on a black background. It never captures or
+controls the desktop. It scores normalized 0–1000 coordinates against the
+original 60-pixel target. This tests pointing only, outside the agent loop.
+
+For Ollama, serve on 127.0.0.1:11479, pull `qwen3-vl:2b-instruct` on that
+instance and run `python3 bench_vision.py -n 20`. For the tested RX 6600
+setup, the following launches the bundled llama-server directly using the
+downloaded Instruct weights. Adapt the library and model paths for other
+installations. The gfx1030 override is specific to this ROCm setup.
+
+```bash
+(
+  export HSA_OVERRIDE_GFX_VERSION=10.3.0
+  export LD_LIBRARY_PATH=/usr/lib/ollama:/usr/lib/ollama/rocm_v7_2
+  export GGML_BACKEND_PATH=/usr/lib/ollama/rocm_v7_2/libggml-hip.so
+  cd /data/zero/skydive-models/blobs || exit 1
+  /usr/lib/ollama/llama-server --host 127.0.0.1 --port 11480 \
+    -m sha256-bd2179e37645d5435e0214e5399e5997408a7e9685ba527cbb60726e6a32fd99 \
+    --mmproj sha256-4dc7bc5863d7fc3ad784acf677f72f009ab5fd3758855f1996b678b621817190 \
+    --alias qwen3-vl:2b-instruct -c 2048 -np 1 -ngl 99 \
+    --image-min-tokens 16 --image-max-tokens 256
+)
+```
+
+In another terminal, run `python3 bench_vision.py --llama --seed 1000 -n 20`.
+Use `--input-size 224` to downsample the same scenes. Change the seed for
+fresh trials since repeated images can benefit from server caching.
