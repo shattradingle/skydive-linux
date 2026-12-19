@@ -6,16 +6,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import sys
 from typing import Any
 
+from . import __version__
 from .agent import AgentConfig, SkydiveAgent
-from .ax_tree import AXTreeDiffer
-from .executor import DesktopExecutor, ExecutorSettings
-from .input_guard import ClickPacing, InputGuard
-from .native_client import NativeWaylandClient
-from .timing import AVASTiming, FrameSubmissionFence, monotonic_ms
-from .vfs import TaskVFS
+from .input_guard import UserInputConflict
+from .runtime import build_runtime
+from .timing import monotonic_ms
 
 
 TOOLS = [
@@ -87,7 +86,7 @@ TOOLS = [
     },
     {
         "name": "skydive_run_subtask",
-        "description": "Delegate a fast visual-motor desktop subtask to the local SSE token-streaming Skydive agent (defaults to deepseek/deepseek-v4.1-flash-1214 via or-pin :8795) and return the result + AVASTiming telemetry.",
+        "description": "Run a desktop subtask with the streaming agent and return its result and timing telemetry.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,46 +109,43 @@ TOOLS = [
 
 class SkydiveMCPServer:
     def __init__(self) -> None:
-        self.client = NativeWaylandClient()
-        self.timing = AVASTiming()
-        self.fence = FrameSubmissionFence()
-        self.guard = InputGuard()
-        self.ax = AXTreeDiffer()
-        self.vfs = TaskVFS()
-        self.executor = DesktopExecutor(
-            client=self.client,
-            timing=self.timing,
-            fence=self.fence,
-            guard=self.guard,
-            pacing=ClickPacing(),
-            ax=self.ax,
-            vfs=self.vfs,
-            settings=ExecutorSettings(),
-        )
+        self._rt = build_runtime()
+        self.client = self._rt.client
+        self.timing = self._rt.timing
+        self.fence = self._rt.fence
+        self.guard = self._rt.guard
+        self.ax = self._rt.ax
+        self.vfs = self._rt.vfs
+        self.executor = self._rt.executor
         self._started = False
         self._last_hash = ""
 
     async def _ensure_started(self) -> None:
         if not self._started:
             await self.client.start()
-            pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
-            if pos:
-                self.executor.cursor_x, self.executor.cursor_y = pos
-                self.guard.mark_synthetic_cursor(*pos)
-                self.executor._synced_cursor = True
+            await self._rt.sync_cursor()
             self._started = True
+
+    def _resolve_crop(self, crop: Any, coord_space: str) -> tuple[int, int, int, int]:
+        if not (isinstance(crop, list) and len(crop) == 4 and all(type(v) in (int, float) and math.isfinite(v) for v in crop)):
+            raise ValueError("crop must be [x, y, w, h] of 4 finite numbers")
+        x, y, w, h = [float(v) for v in crop]
+        if coord_space == "normalized":
+            if not (0 <= x < x + w <= 1000 and 0 <= y < y + h <= 1000):
+                raise ValueError("normalized crop must satisfy 0 <= x < x+w <= 1000 and 0 <= y < y+h <= 1000")
+            rx = int(round(x / 1000.0 * self.client.width))
+            ry = int(round(y / 1000.0 * self.client.height))
+            rw = max(1, int(round(w / 1000.0 * self.client.width)))
+            rh = max(1, int(round(h / 1000.0 * self.client.height)))
+            return rx, ry, rw, rh
+        if w <= 0 or h <= 0 or x < 0 or y < 0 or x >= self.client.width or y >= self.client.height:
+            raise ValueError("screen crop must be inside display bounds with positive width and height")
+        return int(round(x)), int(round(y)), int(round(w)), int(round(h))
 
     async def _capture(self, scale: float = 0.6667, quality: int = 82, crop: list[float] | None = None, coord_space: str = "normalized"):
         fid = self.fence.next_frame_id()
-        if crop and len(crop) == 4:
-            x, y, w, h = [float(v) for v in crop]
-            if coord_space == "normalized":
-                rx = int(round(x / 1000.0 * self.client.width))
-                ry = int(round(y / 1000.0 * self.client.height))
-                rw = int(round(w / 1000.0 * self.client.width))
-                rh = int(round(h / 1000.0 * self.client.height))
-            else:
-                rx, ry, rw, rh = int(round(x)), int(round(y)), int(round(w)), int(round(h))
+        if crop is not None:
+            rx, ry, rw, rh = self._resolve_crop(crop, coord_space)
             frame = await self.client.capture_region(
                 frame_id=fid,
                 generation=self.fence.generation,
@@ -159,6 +155,7 @@ class SkydiveMCPServer:
                 cursor_y=self.executor.cursor_y,
                 overlay_cursor=False,
             )
+            self._last_hash = ""
         else:
             frame = await self.client.capture(
                 frame_id=fid,
@@ -169,10 +166,10 @@ class SkydiveMCPServer:
                 cursor_y=self.executor.cursor_y,
                 overlay_cursor=False,
             )
+            # Only keep hash when capture matches default batch sampling parameters.
+            self._last_hash = frame.frame_hash if (round(scale, 4), quality) == (0.6667, 82) else ""
         self.timing.record("captureNative", frame.cap_ms)
         self.timing.record("encodeTurboJPEG", frame.enc_ms)
-        # Only compare hashes of frames with the same sampling geometry.
-        self._last_hash = frame.frame_hash if not crop and scale == 0.6667 else ""
         return frame
 
     async def _settle_capture(self, prev_hash: str, max_ms: float) -> Any:
@@ -185,79 +182,81 @@ class SkydiveMCPServer:
                 return frame
             await asyncio.sleep(0.002)
 
+    async def _handle_snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        frame = await self._capture(
+            scale=float(args.get("scale", 0.6667)),
+            quality=int(args.get("quality", 82)),
+            crop=args.get("crop"),
+            coord_space=str(args.get("coord_space", "normalized")),
+        )
+        win = self.client.hypr.active_window() if self.client.hypr.available else {}
+        ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
+        meta = {
+            "frame_id": frame.frame_id,
+            "generation": frame.generation,
+            "display": [frame.src_width, frame.src_height],
+            "image": [frame.width, frame.height],
+            "cursor": [self.executor.cursor_x, self.executor.cursor_y],
+            "cap_ms": frame.cap_ms,
+            "enc_ms": frame.enc_ms,
+            "hash": frame.frame_hash,
+            "active_window": {"class": win.get("class"), "title": win.get("title"), "address": win.get("address")} if win else None,
+            "ax": ax_res,
+        }
+        return {
+            "content": [
+                {"type": "text", "text": json.dumps(meta)},
+                {"type": "image", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"},
+            ]
+        }
+
+    async def _handle_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        batch_space = str(args["coord_space"]) if "coord_space" in args else None
+        batch_speed = str(args["cursor_speed"]) if "cursor_speed" in args else None
+        actions = args.get("actions", [])
+        prev_hash = self._last_hash if actions else ""
+        self._last_hash = ""
+        results = []
+        interrupted: str | None = None
+        for act in actions:
+            try:
+                results.append(await self.executor.execute(act, coord_space=batch_space, cursor_speed=batch_speed))
+            except UserInputConflict as exc:
+                interrupted = str(exc)
+                results.append({"ok": False, "interrupted": True, "error": interrupted})
+                break
+        payload: dict[str, Any] = {"results": results}
+        if interrupted:
+            payload["interrupted"] = True
+            payload["reason"] = interrupted
+        if not args.get("snapshot_after", True):
+            return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        quiet_actions = {"wait", "sleep", "clipboard_read", "vfs"}
+        quiet_batch = all(str(act.get("type", "")).lower() in quiet_actions for act in actions)
+        settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted else 50))
+        frame = await self._settle_capture(prev_hash, settle_ms)
+        payload["frame"] = {
+            "frame_id": frame.frame_id,
+            "cap_ms": frame.cap_ms,
+            "enc_ms": frame.enc_ms,
+            "hash": frame.frame_hash,
+            "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
+        }
+        if args.get("include_ax", False):
+            payload["ax"] = self.ax.snapshot_atspi(disable_diff=False)
+        return {
+            "content": [
+                {"type": "text", "text": json.dumps(payload)},
+                {"type": "image", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"},
+            ]
+        }
+
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         await self._ensure_started()
-
         if name == "skydive_snapshot":
-            frame = await self._capture(
-                scale=float(args.get("scale", 0.6667)),
-                quality=int(args.get("quality", 82)),
-                crop=args.get("crop"),
-                coord_space=str(args.get("coord_space", "normalized")),
-            )
-            win = self.client.hypr.active_window() if self.client.hypr.available else {}
-            ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
-            meta = {
-                "frame_id": frame.frame_id,
-                "generation": frame.generation,
-                "display": [frame.src_width, frame.src_height],
-                "image": [frame.width, frame.height],
-                "cursor": [self.executor.cursor_x, self.executor.cursor_y],
-                "cap_ms": frame.cap_ms,
-                "enc_ms": frame.enc_ms,
-                "hash": frame.frame_hash,
-                "active_window": {"class": win.get("class"), "title": win.get("title"), "address": win.get("address")} if win else None,
-                "ax": ax_res,
-            }
-            return {
-                "content": [
-                    {"type": "text", "text": json.dumps(meta)},
-                    {"type": "image", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"},
-                ]
-            }
-
+            return await self._handle_snapshot(args)
         if name == "skydive_batch":
-            if "coord_space" in args:
-                self.executor.settings.coord_space = str(args["coord_space"])
-            if "cursor_speed" in args:
-                self.executor.settings.cursor_speed = str(args["cursor_speed"])
-            actions = args.get("actions", [])
-            prev_hash = self._last_hash if actions else ""
-            self._last_hash = ""
-            results = []
-            for act in actions:
-                results.append(await self.executor.execute(act))
-            payload: dict[str, Any] = {"results": results}
-            content: list[dict[str, Any]] = []
-            if args.get("snapshot_after", True):
-                # These actions cannot change the visible desktop, so the requested
-                # fresh frame needs no default settle polling. An explicit settle_ms
-                # remains authoritative, including when it is zero.
-                quiet_actions = {"wait", "sleep", "clipboard_read", "vfs"}
-                quiet_batch = all(
-                    str(act.get("type", "")).lower() in quiet_actions
-                    for act in actions
-                )
-                settle_ms = float(args.get("settle_ms", 0 if quiet_batch else 50))
-                frame = await self._settle_capture(prev_hash, settle_ms)
-                payload["frame"] = {
-                    "frame_id": frame.frame_id,
-                    "cap_ms": frame.cap_ms,
-                    "enc_ms": frame.enc_ms,
-                    "hash": frame.frame_hash,
-                    "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
-                }
-                if args.get("include_ax", False):
-                    payload["ax"] = self.ax.snapshot_atspi(disable_diff=False)
-                content.append({"type": "text", "text": json.dumps(payload)})
-                content.append({
-                    "type": "image",
-                    "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"),
-                    "mimeType": "image/jpeg",
-                })
-            else:
-                content.append({"type": "text", "text": json.dumps(payload)})
-            return {"content": content}
+            return await self._handle_batch(args)
 
         if name == "skydive_windows":
             clients = [
@@ -299,13 +298,18 @@ class SkydiveMCPServer:
             return {"content": [{"type": "text", "text": json.dumps({"active_window": win, "ax": ax_res})}]}
 
         if name == "skydive_run_subtask":
-            sub = SkydiveAgent(config=AgentConfig(
-                api_base=str(args.get("api_base") or ""),
-                model=str(args.get("model") or "deepseek/deepseek-v4.1-flash-1214"),
-                include_ax=bool(args.get("include_ax", False)),
-                max_turns=int(args.get("max_turns", 15)),
-            ))
+            sub = SkydiveAgent(
+                config=AgentConfig(
+                    api_base=str(args.get("api_base") or ""),
+                    api_key=str(args.get("api_key") or ""),
+                    model=str(args.get("model") or "deepseek/deepseek-v4.1-flash-1214"),
+                    include_ax=bool(args.get("include_ax", False)),
+                    max_turns=int(args.get("max_turns", 15)),
+                ),
+                runtime=self._rt,
+            )
             res = await sub.run(str(args["goal"]))
+            self._last_hash = ""
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_timing":
@@ -330,7 +334,8 @@ class SkydiveMCPServer:
                     break
                 try:
                     req = json.loads(line.decode("utf-8"))
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
                     continue
                 req_id = req.get("id")
                 method = req.get("method", "")
@@ -342,7 +347,7 @@ class SkydiveMCPServer:
                         "result": {
                             "protocolVersion": "2024-11-05",
                             "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "skydive-linux", "version": "0.2.0"},
+                            "serverInfo": {"name": "skydive-linux", "version": __version__},
                         },
                     })
                 elif method == "notifications/initialized":

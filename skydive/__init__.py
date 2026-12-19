@@ -1,2 +1,2 @@
-"""skydive-linux: Ultra-low-latency Linux/Wayland computer-use engine modeled on OpenAI Skydive."""
+"""skydive-linux: low-latency Wayland/wlroots computer-use engine and MCP server."""
 __version__ = "0.1.0"

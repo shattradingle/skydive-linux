@@ -1,10 +1,13 @@
 """AT-SPI2 + Hyprland Accessibility Tree extractor with stable compact element IDs
-and structural diffing (combining Skydive UIElementRenderDifference + @oai/sky ElementIds).
+and structural diffing with stable compact element IDs.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -181,8 +184,8 @@ class AXTreeDiffer:
                         nch = min(ti.get_character_count(), 120)
                         if nch > 0:
                             val = ti.get_text(0, nch) or ""
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("AT-SPI text iface failed at %s: %s", path, exc)
                 bounds = None
                 try:
                     ci = acc.get_component_iface()
@@ -190,8 +193,8 @@ class AXTreeDiffer:
                         ext = ci.get_extents(Atspi.CoordType.SCREEN)
                         if ext.width > 0 and ext.height > 0:
                             bounds = (int(ext.x), int(ext.y), int(ext.width), int(ext.height))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("AT-SPI component iface failed at %s: %s", path, exc)
 
                 keep = (role in INTERESTING_ROLES and (name or val or bounds))
                 if keep:
@@ -211,7 +214,8 @@ class AXTreeDiffer:
                         break
                     child = acc.get_child_at_index(idx)
                     walk(child, f"{path}/{idx}", depth + 1)
-            except Exception:
+            except Exception as exc:
+                _log.debug("AT-SPI node walk failed at %s: %s", path, exc)
                 return
 
         n_apps = desktop.get_child_count()

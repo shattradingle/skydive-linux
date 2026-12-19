@@ -1,9 +1,9 @@
-"""High-speed DesktopInput executor (Skydive DesktopControl + @oai/sky fast primitives)."""
+"""Desktop input executor backed by the native Wayland client and clipboard."""
 from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .ax_tree import AXTreeDiffer
@@ -158,10 +158,18 @@ class DesktopExecutor:
             code, need_shift = mapping
             if need_shift:
                 await self.client.modifiers(MOD_SHIFT)
-            await self.client.key(code, True)
-            await self.client.key(code, False)
-            if need_shift:
-                await self.client.modifiers(0)
+                self.guard.held_mods = MOD_SHIFT
+            try:
+                await self.client.key(code, True)
+                self.guard.held_keys.add(code)
+                try:
+                    await self.client.key(code, False)
+                finally:
+                    self.guard.held_keys.discard(code)
+            finally:
+                if need_shift:
+                    await self.client.modifiers(0)
+                    self.guard.held_mods = 0
             if delay > 0:
                 # Pace against an absolute deadline so event-loop wakeup rounding
                 # does not accumulate once per character.
@@ -171,47 +179,142 @@ class DesktopExecutor:
                     await asyncio.sleep(remaining)
 
     async def press_chord(self, keys: list[str] | str, hold_ms: float | None = None) -> None:
-        if isinstance(keys, list):
-            spec = "+".join(keys)
-        else:
-            spec = keys
+        spec = "+".join(keys) if isinstance(keys, list) else keys
         mods, main_code = parse_key_spec(spec)
         mod_mask = 0
-        for code, mask in mods:
-            mod_mask |= mask
-            await self.client.key(code, True)
-            self.guard.held_keys.add(code)
-        if mod_mask:
-            await self.client.modifiers(mod_mask)
-            self.guard.held_mods = mod_mask
-        if main_code is not None and not (len(mods) == 1 and mods[0][0] == main_code):
-            await self.client.key(main_code, True)
-            self.guard.held_keys.add(main_code)
-            await asyncio.sleep((hold_ms if hold_ms is not None else self.settings.press_ms) / 1000.0)
-            await self.client.key(main_code, False)
-            self.guard.held_keys.discard(main_code)
-        elif hold_ms:
-            await asyncio.sleep(hold_ms / 1000.0)
-        if mod_mask:
-            await self.client.modifiers(0)
-            self.guard.held_mods = 0
-        for code, _ in reversed(mods):
-            await self.client.key(code, False)
-            self.guard.held_keys.discard(code)
+        pressed_mods: list[int] = []
+        try:
+            for code, mask in mods:
+                mod_mask |= mask
+                await self.client.key(code, True)
+                self.guard.held_keys.add(code)
+                pressed_mods.append(code)
+            if mod_mask:
+                await self.client.modifiers(mod_mask)
+                self.guard.held_mods = mod_mask
+            if main_code is not None and not (len(mods) == 1 and mods[0][0] == main_code):
+                await self.client.key(main_code, True)
+                self.guard.held_keys.add(main_code)
+                try:
+                    await asyncio.sleep((hold_ms if hold_ms is not None else self.settings.press_ms) / 1000.0)
+                finally:
+                    await self.client.key(main_code, False)
+                    self.guard.held_keys.discard(main_code)
+            elif hold_ms:
+                await asyncio.sleep(hold_ms / 1000.0)
+        finally:
+            if mod_mask:
+                await self.client.modifiers(0)
+                self.guard.held_mods = 0
+            for code in reversed(pressed_mods):
+                await self.client.key(code, False)
+                self.guard.held_keys.discard(code)
 
-    async def execute(self, cmd: dict[str, Any], frame_gen: int | None = None, frame_epoch_ms: int | None = None) -> dict[str, Any]:
-        """Execute a single Skydive command dict and record AVASTiming execution latency."""
-        if frame_gen is not None and frame_epoch_ms is not None:
-            if not self.fence.is_valid(frame_gen, frame_epoch_ms):
-                return {"ok": False, "skipped": "stale_frame"}
+    async def _run_click(self, kind: str, cmd: dict[str, Any]) -> None:
+        await self._guard_check("click")
+        xy = self._resolve_target_xy(cmd)
+        if xy is not None:
+            await self.move_pointer(xy[0], xy[1], cmd.get("speed"))
+        btn = str(cmd.get("button") or (
+            "right" if kind == "right_click" else "middle" if kind == "middle_click" else "left"
+        ))
+        count = int(cmd.get("count") or (2 if kind == "double_click" else 1))
+        for i in range(count):
+            await self.client.button(btn, True)
+            self.guard.held_buttons.add(btn)
+            try:
+                if self.settings.press_ms > 0:
+                    await asyncio.sleep(self.settings.press_ms / 1000.0)
+            finally:
+                await self.client.button(btn, False)
+                self.guard.held_buttons.discard(btn)
+            if i + 1 < count:
+                await asyncio.sleep(0.035)
+
+    async def _run_drag(self, cmd: dict[str, Any]) -> None:
+        await self._guard_check("click")
+        frm = cmd.get("from") or [cmd.get("from_x", self.cursor_x), cmd.get("from_y", self.cursor_y)]
+        to = cmd.get("to") or [cmd.get("to_x"), cmd.get("to_y")]
+        fx, fy = self._to_screen_xy(frm[0], frm[1], cmd.get("coord_space"))
+        tx, ty = self._to_screen_xy(to[0], to[1], cmd.get("coord_space"))
+        btn = str(cmd.get("button", "left"))
+        await self.move_pointer(fx, fy, "fast")
+        await self.client.button(btn, True)
+        self.guard.held_buttons.add(btn)
+        try:
+            await asyncio.sleep(0.02)
+            await self.move_pointer(tx, ty, cmd.get("speed", "balanced"))
+            await asyncio.sleep(0.02)
+        finally:
+            await self.client.button(btn, False)
+            self.guard.held_buttons.discard(btn)
+
+    async def _run_hold_or_release(self, kind: str, cmd: dict[str, Any]) -> None:
+        down = kind == "hold"
+        if down:
+            await self._guard_check("click" if "button" in cmd else "keyboard")
+        if "button" in cmd:
+            b = str(cmd["button"])
+            await self.client.button(b, down)
+            (self.guard.held_buttons.add if down else self.guard.held_buttons.discard)(b)
+        elif "key" in cmd:
+            _, main_code = parse_key_spec(str(cmd["key"]))
+            if main_code is not None:
+                await self.client.key(main_code, down)
+                (self.guard.held_keys.add if down else self.guard.held_keys.discard)(main_code)
+        elif not down:
+            await self.release_all()
+
+    def _run_vfs(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        op = str(cmd.get("op", "list"))
+        if op == "list":
+            return {"ok": True, "files": self.vfs.list(str(cmd.get("prefix", "")))}
+        if op == "read":
+            return self.vfs.read(str(cmd["path"]), int(cmd.get("offset", 0)), int(cmd.get("limit", 200)))
+        if op == "write":
+            return self.vfs.write(str(cmd["path"]), str(cmd.get("content", "")))
+        if op == "append":
+            return self.vfs.append(str(cmd["path"]), str(cmd.get("content", "")))
+        if op == "search":
+            return {"ok": True, "hits": self.vfs.search(str(cmd.get("text", "")), int(cmd.get("limit", 20)))}
+        if op == "patch":
+            return self.vfs.patch(str(cmd["path"]), str(cmd["old"]), str(cmd["new"]))
+        return {"ok": False, "error": f"unknown vfs op: {op}"}
+
+    def _finish_action(self, t0: float, res: dict[str, Any]) -> dict[str, Any]:
+        self.timing.record("execution", monotonic_ms() - t0)
+        self.timing.record_action()
+        return res
+
+    async def execute(
+        self,
+        cmd: dict[str, Any],
+        frame_gen: int | None = None,
+        frame_epoch_ms: int | None = None,
+        *,
+        coord_space: str | None = None,
+        cursor_speed: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a single action dict and record execution timing."""
+        if (
+            frame_gen is not None
+            and frame_epoch_ms is not None
+            and not self.fence.is_valid(frame_gen, frame_epoch_ms)
+        ):
+            return {"ok": False, "skipped": "stale_frame"}
+        if coord_space is not None or cursor_speed is not None:
+            merged = dict(cmd)
+            if coord_space is not None and "coord_space" not in merged:
+                merged["coord_space"] = coord_space
+            if cursor_speed is not None and "speed" not in merged:
+                merged["speed"] = cursor_speed
+            cmd = merged
 
         t0 = monotonic_ms()
         kind = str(cmd.get("type", "")).lower()
 
-        # ClickPacing review gate for click/drag/hotkey if review mode active
         if kind in ("click", "double_click", "right_click", "drag", "confirm"):
-            allowed = await self.pacing.gate(cmd)
-            if not allowed:
+            if not await self.pacing.gate(cmd):
                 return {"ok": False, "cancelled": "click_pacing_rejected"}
 
         if kind == "move":
@@ -223,159 +326,55 @@ class DesktopExecutor:
                 if xy is None:
                     return {"ok": False, "error": "move requires x,y or element_id"}
                 await self.move_pointer(xy[0], xy[1], cmd.get("speed"))
-
         elif kind in ("click", "double_click", "right_click", "middle_click"):
-            await self._guard_check("click")
-            xy = self._resolve_target_xy(cmd)
-            if xy is not None:
-                await self.move_pointer(xy[0], xy[1], cmd.get("speed"))
-            btn = str(cmd.get("button") or (
-                "right" if kind == "right_click" else "middle" if kind == "middle_click" else "left"
-            ))
-            count = int(cmd.get("count") or (2 if kind == "double_click" else 1))
-            for i in range(count):
-                await self.client.button(btn, True)
-                self.guard.held_buttons.add(btn)
-                try:
-                    if self.settings.press_ms > 0:
-                        await asyncio.sleep(self.settings.press_ms / 1000.0)
-                finally:
-                    await self.client.button(btn, False)
-                    self.guard.held_buttons.discard(btn)
-                if i + 1 < count:
-                    await asyncio.sleep(0.035)
-
+            await self._run_click(kind, cmd)
         elif kind == "drag":
-            await self._guard_check("click")
-            frm = cmd.get("from") or [cmd.get("from_x", self.cursor_x), cmd.get("from_y", self.cursor_y)]
-            to = cmd.get("to") or [cmd.get("to_x"), cmd.get("to_y")]
-            fx, fy = self._to_screen_xy(frm[0], frm[1], cmd.get("coord_space"))
-            tx, ty = self._to_screen_xy(to[0], to[1], cmd.get("coord_space"))
-            btn = str(cmd.get("button", "left"))
-            await self.move_pointer(fx, fy, "fast")
-            await self.client.button(btn, True)
-            self.guard.held_buttons.add(btn)
-            await asyncio.sleep(0.02)
-            await self.move_pointer(tx, ty, cmd.get("speed", "balanced"))
-            await asyncio.sleep(0.02)
-            await self.client.button(btn, False)
-            self.guard.held_buttons.discard(btn)
-
+            await self._run_drag(cmd)
         elif kind == "scroll":
             await self._guard_check("pointer")
             xy = self._resolve_target_xy(cmd)
             if xy is not None:
                 await self.move_pointer(xy[0], xy[1], "fast")
             await self.client.scroll(float(cmd.get("dx", 0)), float(cmd.get("dy", 0)))
-
         elif kind == "text":
             if not cmd.get("_already_streamed"):
                 await self._guard_check("keyboard")
                 await self.type_text(str(cmd.get("text", "")), cmd.get("instant_paste"))
-
         elif kind == "paste":
             await self._guard_check("keyboard")
             await self.type_text(str(cmd.get("text", "")), instant_paste=True)
-
-        elif kind == "clipboard_read":
-            clip = self.client.clipboard_get()
-            self.timing.record("execution", monotonic_ms() - t0)
-            self.timing.record_action()
-            return {"ok": True, "type": "clipboard_read", "text": clip or ""}
-
-        elif kind == "focus_window":
-            res = self.client.hypr.focus_window(
-                address=cmd.get("address"),
-                window_class=cmd.get("window_class") or cmd.get("class"),
-                title=cmd.get("title"),
-            )
-            self.timing.record("execution", monotonic_ms() - t0)
-            self.timing.record_action()
-            return res
-
-        elif kind == "switch_workspace":
-            res = self.client.hypr.switch_workspace(cmd.get("workspace", 1))
-            self.timing.record("execution", monotonic_ms() - t0)
-            self.timing.record_action()
-            return res
-
-        elif kind == "launch":
-            res = self.client.hypr.launch(str(cmd.get("command", "")))
-            self.timing.record("execution", monotonic_ms() - t0)
-            self.timing.record_action()
-            return res
-
         elif kind == "text_append":
             await self._guard_check("keyboard")
             await self.type_text(str(cmd.get("text", "")), instant_paste=False)
-
         elif kind in ("press", "key"):
             await self._guard_check("keyboard")
             await self.press_chord(str(cmd.get("key", "")), cmd.get("ms"))
-
         elif kind == "hotkey":
             await self._guard_check("keyboard")
             name = str(cmd.get("name") or cmd.get("key") or "")
-            chord = SYMBOLIC_HOTKEYS.get(name, name)
-            await self.press_chord(chord)
-
-        elif kind == "hold":
-            await self._guard_check("keyboard")
-            if "button" in cmd:
-                b = str(cmd["button"])
-                await self.client.button(b, True)
-                self.guard.held_buttons.add(b)
-            elif "key" in cmd:
-                mods, main_code = parse_key_spec(str(cmd["key"]))
-                if main_code is not None:
-                    await self.client.key(main_code, True)
-                    self.guard.held_keys.add(main_code)
-
-        elif kind == "release":
-            if "button" in cmd:
-                b = str(cmd["button"])
-                await self.client.button(b, False)
-                self.guard.held_buttons.discard(b)
-            elif "key" in cmd:
-                _, main_code = parse_key_spec(str(cmd["key"]))
-                if main_code is not None:
-                    await self.client.key(main_code, False)
-                    self.guard.held_keys.discard(main_code)
-            else:
-                await self.release_all()
-
+            await self.press_chord(SYMBOLIC_HOTKEYS.get(name, name))
+        elif kind in ("hold", "release"):
+            await self._run_hold_or_release(kind, cmd)
         elif kind in ("sleep", "wait"):
             ms = min(float(cmd.get("ms", 100)), self.settings.collapse_sleep_max_ms)
             if ms > 0:
                 await asyncio.sleep(ms / 1000.0)
-
+        elif kind == "clipboard_read":
+            return self._finish_action(t0, {"ok": True, "type": "clipboard_read", "text": self.client.clipboard_get() or ""})
+        elif kind == "focus_window":
+            return self._finish_action(t0, self.client.hypr.focus_window(
+                address=cmd.get("address"),
+                window_class=cmd.get("window_class") or cmd.get("class"),
+                title=cmd.get("title"),
+            ))
+        elif kind == "switch_workspace":
+            return self._finish_action(t0, self.client.hypr.switch_workspace(cmd.get("workspace", 1)))
+        elif kind == "launch":
+            return self._finish_action(t0, self.client.hypr.launch(str(cmd.get("command", ""))))
         elif kind == "vfs":
-            op = str(cmd.get("op", "list"))
-            if op == "list":
-                res = {"ok": True, "files": self.vfs.list(str(cmd.get("prefix", "")))}
-            elif op == "read":
-                res = self.vfs.read(str(cmd["path"]), int(cmd.get("offset", 0)), int(cmd.get("limit", 200)))
-            elif op == "write":
-                res = self.vfs.write(str(cmd["path"]), str(cmd.get("content", "")))
-            elif op == "append":
-                res = self.vfs.append(str(cmd["path"]), str(cmd.get("content", "")))
-            elif op == "search":
-                res = {"ok": True, "hits": self.vfs.search(str(cmd.get("text", "")), int(cmd.get("limit", 20)))}
-            elif op == "patch":
-                res = self.vfs.patch(str(cmd["path"]), str(cmd["old"]), str(cmd["new"]))
-            else:
-                res = {"ok": False, "error": f"unknown vfs op: {op}"}
-            self.timing.record("execution", monotonic_ms() - t0)
-            self.timing.record_action()
-            return res
-
-        elif kind in ("inspect", "stop", "finish", "confirm"):
-            pass
-
-        else:
+            return self._finish_action(t0, self._run_vfs(cmd))
+        elif kind not in ("inspect", "stop", "finish", "confirm"):
             return {"ok": False, "error": f"unknown action type: {kind}"}
 
         dt = monotonic_ms() - t0
-        self.timing.record("execution", dt)
-        self.timing.record_action()
-        return {"ok": True, "type": kind, "exec_ms": round(dt, 2)}
+        return self._finish_action(t0, {"ok": True, "type": kind, "exec_ms": round(dt, 2)})

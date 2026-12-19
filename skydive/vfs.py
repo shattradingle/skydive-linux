@@ -1,4 +1,4 @@
-"""In-memory per-task Virtual File System (Skydive DesktopControl.VFSCommand parity).
+"""In-memory per-task scratchpad filesystem.
 
 Allows the CUA model to keep structured notes, plans, extracted data, and scratch files
 with list / read / write / append / search / patch operations without touching disk.

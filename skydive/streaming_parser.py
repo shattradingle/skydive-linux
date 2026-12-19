@@ -1,4 +1,4 @@
-"""Incremental token-streamed command parser (SkydiveAppEvent.Update parity).
+"""Incremental parser for streamed JSON/NDJSON action commands.
 
 Feeds raw LLM token chunks as they arrive over SSE and immediately emits:
 - StreamUpdate(op="begin", ...) when a JSON command object starts
@@ -37,11 +37,11 @@ class StreamingCommandParser:
 
     def __init__(self, enable_live_text_deltas: bool = True) -> None:
         self.enable_live_text_deltas = enable_live_text_deltas
-        self._buf: str = ""
         self._in_obj: bool = False
         self._depth: int = 0
         self._in_str: bool = False
         self._escape: bool = False
+        self._saw_nested: bool = False
         self._obj_chars: list[str] = []
         self._next_cmd_id: int = 1
         self._cur_cmd_id: int = 0
@@ -49,11 +49,11 @@ class StreamingCommandParser:
         self._streaming_text_active: bool = False
 
     def reset(self) -> None:
-        self._buf = ""
         self._in_obj = False
         self._depth = 0
         self._in_str = False
         self._escape = False
+        self._saw_nested = False
         self._obj_chars.clear()
         self._emitted_text_len = 0
         self._streaming_text_active = False
@@ -70,6 +70,7 @@ class StreamingCommandParser:
                     self._depth = 1
                     self._in_str = False
                     self._escape = False
+                    self._saw_nested = False
                     self._obj_chars = ["{"]
                     self._cur_cmd_id = self._next_cmd_id
                     self._next_cmd_id += 1
@@ -91,6 +92,7 @@ class StreamingCommandParser:
                     self._in_str = True
                 elif ch == "{":
                     self._depth += 1
+                    self._saw_nested = True
                 elif ch == "}":
                     self._depth -= 1
                     if self._depth == 0:
@@ -129,8 +131,9 @@ class StreamingCommandParser:
                             updates.append(StreamUpdate(op="cancelled", command_id=self._cur_cmd_id))
                         continue
 
-        # Check for live streaming text delta while still inside a `"type":"text"` object
-        if self.enable_live_text_deltas and self._in_obj and self._depth == 1:
+        # Live text deltas only for flat top-level `"type":"text"` objects so
+        # nested metadata like `{"meta":{"type":"text","text":"..."}}` cannot trigger typing.
+        if self.enable_live_text_deltas and self._in_obj and self._depth == 1 and not self._saw_nested:
             partial = "".join(self._obj_chars)
             if _TEXT_TYPE_RE.search(partial):
                 m = _TEXT_FIELD_RE.search(partial)

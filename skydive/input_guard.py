@@ -4,10 +4,13 @@ and ClickPacing review gate.
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
 
 from .timing import monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 
 class UserInputConflict(RuntimeError):
@@ -86,26 +89,30 @@ class InputGuard:
         self.held_buttons.clear()
         self.held_keys.clear()
         self.held_mods = 0
+        errors = 0
         for b in btns:
             try:
                 await release_btn(b)
-            except Exception:
-                pass
+            except Exception as exc:
+                errors += 1
+                _log.warning("Failed to release button %s: %s", b, exc)
         for k in keys:
             try:
                 await release_key(k)
-            except Exception:
-                pass
+            except Exception as exc:
+                errors += 1
+                _log.warning("Failed to release key %s: %s", k, exc)
         try:
             await clear_mods()
-        except Exception:
-            pass
-        return {"buttons_released": len(btns), "keys_released": len(keys)}
+        except Exception as exc:
+            errors += 1
+            _log.warning("Failed to clear modifiers: %s", exc)
+        return {"buttons_released": len(btns), "keys_released": len(keys), "errors": errors}
 
 
 @dataclass
 class ClickPacing:
-    """Skydive ClickPacing parity (.present / .review / .monitor).
+    """Optional pacing/review gate for clicks and drags (.present / .review / .monitor).
 
     When `mode == "review"`, risky actions pause up to `deadline_ms` and invoke `reviewer`
     (which returns True to allow or False to cancel). In `"monitor"` / `"fast"` mode,
@@ -121,5 +128,5 @@ class ClickPacing:
             return True
         try:
             return bool(await asyncio.wait_for(self.reviewer(action), timeout=self.deadline_ms / 1000.0))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return False

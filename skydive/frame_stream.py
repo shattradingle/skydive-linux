@@ -1,4 +1,4 @@
-"""Continuous background frame ring buffer (Skydive DesktopVideo parity).
+"""Background frame ring buffer with hash-based change wakeups.
 
 Maintains a rolling buffer of recent FrameMeta frames with hash-based change detection
 so `latest()` returns in 0ms and `wait_for_change()` wakes up within ~8ms of a UI update.
@@ -6,8 +6,9 @@ so `latest()` returns in 0ms and `wait_for_change()` wakes up within ~8ms of a U
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
-from typing import Callable
+from collections.abc import Callable
 
 from .native_client import NativeWaylandClient
 from .timing import FrameMeta, FrameSubmissionFence, monotonic_ms
@@ -48,10 +49,8 @@ class FrameRingBuffer:
         self._running = False
         if self._task:
             self._task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-            except asyncio.CancelledError:
-                pass
             self._task = None
 
     async def _loop(self) -> None:
@@ -88,8 +87,6 @@ class FrameRingBuffer:
         if cur and cur.frame_hash != since_hash:
             return cur
         self._changed.clear()
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._changed.wait(), timeout=timeout_ms / 1000.0)
-        except asyncio.TimeoutError:
-            pass
         return self.latest()

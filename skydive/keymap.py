@@ -104,7 +104,7 @@ CHAR_TO_KEY: dict[str, tuple[int, bool]] = {
     " ": (57, False),
 }
 
-# Symbolic hotkeys (Skydive SymbolicHotKey parity -> Linux/Hyprland chords)
+# Symbolic hotkeys mapped to Linux/Hyprland chords
 SYMBOLIC_HOTKEYS: dict[str, list[str]] = {
     "copy": ["ctrl", "c"],
     "paste": ["ctrl", "v"],

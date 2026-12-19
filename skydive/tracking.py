@@ -104,9 +104,13 @@ class TrackedTarget:
 
     @staticmethod
     async def capture(agent):
-        """Omit both cursors so the pointer cannot obscure the target."""
+        """Omit both cursors so the pointer cannot obscure the target.
+
+        Use 0.5x (640x360 on 1280x720) so capture hits the exact 2:1 SWAR box
+        filter and avoids the ~30px centering drift measured at 480x270.
+        """
         return await agent.client.capture(agent.fence.next_frame_id(), agent.fence.generation,
-                                          scale=.375, quality=86, overlay_cursor=False)
+                                          scale=.5, quality=86, overlay_cursor=False)
 
     def propose(self, frame):
         """Require a new capture and a changed display after each proposal."""

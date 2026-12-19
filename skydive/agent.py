@@ -18,15 +18,14 @@ from typing import Any
 
 import httpx
 
-from .ax_tree import AXTreeDiffer
-from .executor import DesktopExecutor, ExecutorSettings
-from .input_guard import ClickPacing, InputGuard, UserInputConflict
-from .native_client import NativeWaylandClient
-from .streaming_parser import StreamingCommandParser
-from .timing import AVASTiming, FrameMeta, FrameSubmissionFence, monotonic_ms
-from .vfs import TaskVFS
+from .executor import ExecutorSettings
 
-SYSTEM_PROMPT = """You are Skydive-Linux, an ultra-fast real-time computer-use agent operating a Linux desktop.
+from .input_guard import ClickPacing, UserInputConflict
+from .runtime import SkydiveRuntime, build_runtime
+from .streaming_parser import StreamingCommandParser
+from .timing import FrameMeta, monotonic_ms
+
+SYSTEM_PROMPT = """You are a computer-use agent controlling a Linux desktop.
 You receive a live screenshot (with a cyan/white crosshair showing the current pointer position), active window metadata, and optional incremental accessibility tree diffs.
 
 Output ONLY newline-delimited JSON action objects (NDJSON) — no markdown, no prose.
@@ -89,37 +88,31 @@ class SkydiveAgent:
         config: AgentConfig | None = None,
         exec_settings: ExecutorSettings | None = None,
         pacing: ClickPacing | None = None,
+        runtime: SkydiveRuntime | None = None,
     ) -> None:
         self.config = config or AgentConfig()
-        self.client = NativeWaylandClient()
-        self.timing = AVASTiming()
-        self.fence = FrameSubmissionFence()
-        self.guard = InputGuard()
-        self.ax = AXTreeDiffer()
-        self.vfs = TaskVFS()
-        self.executor = DesktopExecutor(
-            client=self.client,
-            timing=self.timing,
-            fence=self.fence,
-            guard=self.guard,
-            pacing=pacing or ClickPacing(),
-            ax=self.ax,
-            vfs=self.vfs,
-            settings=exec_settings or ExecutorSettings(),
-        )
+        self._owns_runtime = runtime is None
+        self._rt = runtime if runtime is not None else build_runtime(exec_settings=exec_settings, pacing=pacing)
+        self.client = self._rt.client
+        self.timing = self._rt.timing
+        self.fence = self._rt.fence
+        self.guard = self._rt.guard
+        self.ax = self._rt.ax
+        self.vfs = self._rt.vfs
+        self.executor = self._rt.executor
 
     async def start(self) -> dict[str, Any]:
+        if not self._owns_runtime:
+            await self._rt.sync_cursor()
+            return {"ok": True, "shared_runtime": True}
         info = await self.client.start()
-        pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
-        if pos:
-            self.executor.cursor_x, self.executor.cursor_y = pos
-            self.guard.mark_synthetic_cursor(*pos)
-            self.executor._synced_cursor = True
+        await self._rt.sync_cursor()
         return info
 
     async def close(self) -> None:
         await self.executor.release_all()
-        await self.client.close()
+        if self._owns_runtime:
+            await self.client.close()
 
     async def capture_frame(self, high_res: bool = False) -> FrameMeta:
         t0 = monotonic_ms()
@@ -183,6 +176,128 @@ class SkydiveAgent:
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high" if detail else "low"}},
         ]
 
+    async def _stream_turn(
+        self,
+        http: httpx.AsyncClient,
+        turn: int,
+        turn_msgs: list[dict[str, Any]],
+        frame: FrameMeta,
+        ax_text: str,
+        on_event: Any,
+    ) -> dict[str, Any]:
+        parser = StreamingCommandParser(enable_live_text_deltas=self.config.live_text_streaming)
+        assistant_raw: list[str] = []
+        turn_results: list[dict[str, Any]] = []
+        pending: asyncio.Task | None = None
+        inspect_cmd = None
+        stop_now = False
+        interrupted = False
+        finished_reason = ""
+        first_tok_recorded = False
+        first_action = True
+        t_send = monotonic_ms()
+
+        payload = {
+            "model": self.config.model,
+            "messages": turn_msgs,
+            "stream": True,
+            "temperature": 0.1,
+            "max_tokens": 512,
+        }
+        headers = {"Authorization": f"Bearer {self.config.api_key}", "Content-Type": "application/json"}
+
+        try:
+            async with http.stream(
+                "POST", f"{self.config.api_base.rstrip('/')}/chat/completions", json=payload, headers=headers
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    data_str = line[6:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = ev.get("usage")
+                    if usage:
+                        self.timing.add_tokens(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+                    if stop_now or inspect_cmd is not None:
+                        continue
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    delta_txt = (choices[0].get("delta") or {}).get("content") or ""
+                    if not delta_txt:
+                        continue
+                    if not first_tok_recorded:
+                        self.timing.record("sendToFirstToken", monotonic_ms() - t_send)
+                        first_tok_recorded = True
+                    assistant_raw.append(delta_txt)
+
+                    updates = parser.feed(delta_txt)
+                    for index, upd in enumerate(updates):
+                        if upd.op not in ("ready", "delta"):
+                            continue
+                        # Drain native IPC before another action; cancelling a half-read JPEG corrupts framing.
+                        if pending is not None:
+                            await pending
+                            pending = None
+                        if upd.op == "delta":
+                            if upd.kind != "text" or not upd.text_delta:
+                                continue
+                            cmd = {"type": "text_append", "text": upd.text_delta}
+                        elif upd.command:
+                            cmd = upd.command
+                            if on_event:
+                                on_event({"turn": turn, "cmd": cmd})
+                        else:
+                            continue
+                        ctype = str(cmd.get("type", "")).lower()
+                        if ctype in ("finish", "stop"):
+                            finished_reason = str(cmd.get("reason", "finished"))
+                            stop_now = True
+                            break
+                        if ctype == "inspect":
+                            inspect_cmd = cmd
+                            turn_results.append({"ok": True, "type": "inspect"})
+                            break
+                        if "element_id" in cmd and not ax_text:
+                            turn_results.append({"ok": False, "error": "Request fresh AX data first"})
+                            break
+                        if first_action:
+                            self.timing.record("sendToFirstAction", monotonic_ms() - t_send)
+                            first_action = False
+                        try:
+                            res = await self.executor.execute(
+                                cmd, frame_gen=frame.generation, frame_epoch_ms=frame.capture_epoch_ms,
+                            )
+                        except UserInputConflict as e:
+                            interrupted = stop_now = True
+                            finished_reason = f"interrupted: {e}"
+                            break
+                        if upd.op == "ready":
+                            turn_results.append(res)
+                            if (index == len(updates) - 1 and turn < self.config.max_turns
+                                    and ctype not in ("wait", "sleep", "vfs")):
+                                pending = asyncio.create_task(self.capture_frame())
+        except BaseException:
+            if pending is not None:
+                await pending
+            raise
+
+        return {
+            "raw": "".join(assistant_raw),
+            "results": turn_results,
+            "pending": pending,
+            "inspect_cmd": inspect_cmd,
+            "stop_now": stop_now,
+            "interrupted": interrupted,
+            "finished_reason": finished_reason,
+        }
+
     async def run(self, goal: str, on_event: Any = None) -> dict[str, Any]:
         await self.start()
         prompt = SYSTEM_PROMPT
@@ -204,111 +319,21 @@ class SkydiveAgent:
                         ax_snap = self.ax.snapshot_atspi(disable_diff=(turn == 1 or request_ax))
                         ax_text = ax_snap.get("text", "")
                     request_ax = False
-                    inspect_cmd = None
                     user_content = self._build_turn_user_content(goal, frame, turn, last_results, ax_text, detail)
                     start = max(1, len(history) - self.config.history_window * 2)
                     turn_msgs = [history[0], *history[start:], {"role": "user", "content": user_content}]
 
-                    parser = StreamingCommandParser(enable_live_text_deltas=self.config.live_text_streaming)
-                    assistant_raw: list[str] = []
-                    turn_results: list[dict[str, Any]] = []
-                    stop_now = False
+                    outcome = await self._stream_turn(http, turn, turn_msgs, frame, ax_text, on_event)
+                    pending = outcome["pending"]
+                    inspect_cmd = outcome["inspect_cmd"]
+                    stop_now = outcome["stop_now"]
+                    interrupted = outcome["interrupted"]
+                    finished_reason = outcome["finished_reason"]
 
-                    t_send = monotonic_ms()
-                    first_tok_recorded = False
-                    first_action = True
-
-                    payload = {
-                        "model": self.config.model,
-                        "messages": turn_msgs,
-                        "stream": True,
-                        "temperature": 0.1,
-                        "max_tokens": 512,
-                    }
-                    headers = {"Authorization": f"Bearer {self.config.api_key}", "Content-Type": "application/json"}
-
-                    async with http.stream(
-                        "POST", f"{self.config.api_base.rstrip('/')}/chat/completions", json=payload, headers=headers
-                    ) as resp:
-                        resp.raise_for_status()
-                        async for line in resp.aiter_lines():
-                            if not line.startswith("data: "):
-                                continue
-                            data_str = line[6:].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                ev = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-                            usage = ev.get("usage")
-                            if usage:
-                                self.timing.add_tokens(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
-                            if stop_now or inspect_cmd is not None:
-                                continue
-                            choices = ev.get("choices") or []
-                            if not choices:
-                                continue
-                            delta_txt = (choices[0].get("delta") or {}).get("content") or ""
-                            if not delta_txt:
-                                continue
-                            if not first_tok_recorded:
-                                self.timing.record("sendToFirstToken", monotonic_ms() - t_send)
-                                first_tok_recorded = True
-                            assistant_raw.append(delta_txt)
-
-                            updates = parser.feed(delta_txt)
-                            for index, upd in enumerate(updates):
-                                if upd.op not in ("ready", "delta"):
-                                    continue
-                                # Drain native IPC before another action. Cancelling a
-                                # half-read JPEG would corrupt the next command reply.
-                                if pending is not None:
-                                    await pending
-                                    pending = None
-                                if upd.op == "delta":
-                                    if upd.kind != "text" or not upd.text_delta:
-                                        continue
-                                    cmd = {"type": "text_append", "text": upd.text_delta}
-                                elif upd.command:
-                                    cmd = upd.command
-                                    if on_event:
-                                        on_event({"turn": turn, "cmd": cmd})
-                                else:
-                                    continue
-                                ctype = str(cmd.get("type", "")).lower()
-                                if ctype in ("finish", "stop"):
-                                    finished_reason = str(cmd.get("reason", "finished"))
-                                    stop_now = True
-                                    break
-                                if ctype == "inspect":
-                                    inspect_cmd = cmd
-                                    turn_results.append({"ok": True, "type": "inspect"})
-                                    break
-                                if "element_id" in cmd and not ax_text:
-                                    turn_results.append({"ok": False, "error": "Request fresh AX data first"})
-                                    break
-                                if first_action:
-                                    self.timing.record("sendToFirstAction", monotonic_ms() - t_send)
-                                    first_action = False
-                                try:
-                                    res = await self.executor.execute(
-                                        cmd, frame_gen=frame.generation, frame_epoch_ms=frame.capture_epoch_ms,
-                                    )
-                                except UserInputConflict as e:
-                                    interrupted = stop_now = True
-                                    finished_reason = f"interrupted: {e}"
-                                    break
-                                if upd.op == "ready":
-                                    turn_results.append(res)
-                                    if (index == len(updates) - 1 and turn < self.config.max_turns
-                                            and ctype not in ("wait", "sleep", "vfs")):
-                                        pending = asyncio.create_task(self.capture_frame())
-
-                    # Compact text-only history (don't keep old base64 images in context!)
+                    # Keep history text-only instead of retaining old base64 screenshots.
                     history.append({"role": "user", "content": f"[Turn {turn} frame {frame.frame_id}]"})
-                    history.append({"role": "assistant", "content": "".join(assistant_raw)})
-                    last_results = turn_results
+                    history.append({"role": "assistant", "content": outcome["raw"]})
+                    last_results = outcome["results"]
 
                     if stop_now or turn == self.config.max_turns:
                         break
@@ -319,7 +344,6 @@ class SkydiveAgent:
                     else:
                         first = await pending if pending is not None else None
                         pending = None
-                        # Never reuse a frame from a stalled stream or retired generation.
                         if first and (monotonic_ms() - first.capture_mono_ms > 40
                                       or first.generation != self.fence.generation):
                             first = None

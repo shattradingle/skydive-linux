@@ -34,7 +34,7 @@ class FrameMeta:
 
 
 class FrameSubmissionFence:
-    """Prevents executing actions derived from stale frames (SkydiveFrameSubmissionFence parity).
+    """Rejects actions derived from stale frames.
 
     Whenever display geometry changes, human input interrupts, or an explicit reset occurs,
     `advance()` bumps `generation` and retires older capture timestamps so in-flight model
