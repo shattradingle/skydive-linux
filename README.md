@@ -42,3 +42,30 @@ skydive mcp
 # Run local HTTP + WebSocket daemon
 skydive serve --port 8799 --ring
 ```
+
+## Latency controls and checks
+
+Snapshots and standalone turns default to vision. For accessibility IDs use
+`skydive_snapshot(include_ax=true)`, `skydive_ax`, or `skydive run --ax`.
+The agent can request one detailed observation with
+`{"type":"inspect","ax":true}`. Use `--no-ax` to disable that request too.
+For small text, `{"type":"inspect","crop":[100,200,300,400]}` returns a
+native-resolution region. Coordinates remain relative to the entire display.
+
+Ordinary batches capture immediately and poll for a changed frame for up to
+50 ms plus the final capture. Set `settle_ms` higher for slow apps or zero
+for one capture. A changed hash alone cannot establish task completion.
+The agent overlaps a post-action capture with streamed responses. Its model
+still receives one image per request. Check `sendToFirstAction` for elapsed
+time to the first executable command, including provider latency.
+
+Run from the repository root after building the native helper.
+
+- `python3 bench_latency.py -n 30` measures live in-process MCP snapshots,
+  empty batches and scripted zero-wait SSE turns on the current desktop.
+  The HTTP transport stays in memory. No screenshots are saved or sent.
+- `python3 bench_click.py -n 100` creates a private headless Sway display.
+  Requires Sway, GTK 3, PyGObject, Pycairo and Pillow. Each timed trial starts
+  with an available JPEG, locates a red square, clicks it and captures the
+  changed display. The target app confirms each hit. The first trial warms up.
+  Neither benchmark includes AI inference.

@@ -21,7 +21,7 @@ from .vfs import TaskVFS
 TOOLS = [
     {
         "name": "skydive_snapshot",
-        "description": "Capture the desktop in ~7ms via native Wayland screencopy + TurboJPEG, or a 1:1 native-sharpness crop region (`crop: [x,y,w,h]` in normalized 0..1000 coords) for reading small text, with in-band cursor crosshair, active window metadata, and incremental AT-SPI2 AX diff.",
+        "description": "Capture the desktop in ~7ms via native Wayland screencopy + TurboJPEG, or a 1:1 native-sharpness crop region (`crop: [x,y,w,h]` in normalized 0..1000 coords) for reading small text, with in-band cursor crosshair, active window metadata, and optional AT-SPI2 AX diff (include_ax=true).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -35,7 +35,7 @@ TOOLS = [
                     "description": "Optional [x, y, w, h] region in 0..1000 normalized coords (or screen px if coord_space='screen') captured at 1:1 native pixel sharpness.",
                 },
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
-                "include_ax": {"type": "boolean", "default": True},
+                "include_ax": {"type": "boolean", "default": False},
                 "disable_diff": {"type": "boolean", "default": False},
             },
         },
@@ -49,7 +49,7 @@ TOOLS = [
                 "actions": {"type": "array", "items": {"type": "object"}},
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "cursor_speed": {"type": "string", "enum": ["fast", "balanced", "deliberate", "instant"], "default": "fast"},
-                "settle_ms": {"type": "number", "default": 160, "description": "Max ms for ActionSettler to wait for screen change before post-snapshot (0 disables)."},
+                "settle_ms": {"type": "number", "default": 50, "description": "Max ms for ActionSettler to wait for screen change before post-snapshot (0 disables)."},
                 "snapshot_after": {"type": "boolean", "default": True},
                 "include_ax": {"type": "boolean", "default": False},
             },
@@ -94,6 +94,7 @@ TOOLS = [
                 "goal": {"type": "string"},
                 "model": {"type": "string", "default": "deepseek/deepseek-v4.1-flash-1214"},
                 "api_base": {"type": "string", "default": ""},
+                "include_ax": {"type": "boolean", "default": False},
                 "max_turns": {"type": "integer", "default": 15},
             },
             "required": ["goal"],
@@ -170,18 +171,19 @@ class SkydiveMCPServer:
             )
         self.timing.record("captureNative", frame.cap_ms)
         self.timing.record("encodeTurboJPEG", frame.enc_ms)
-        self._last_hash = frame.frame_hash
+        # Only compare hashes of frames with the same sampling geometry.
+        self._last_hash = frame.frame_hash if not crop and scale == 0.6667 else ""
         return frame
 
     async def _settle_capture(self, prev_hash: str, max_ms: float) -> Any:
-        if max_ms <= 0:
+        if not prev_hash or max_ms <= 0:
             return await self._capture()
         deadline = monotonic_ms() + max_ms
         while True:
-            await asyncio.sleep(0.020)
             frame = await self._capture()
-            if (prev_hash and frame.frame_hash != prev_hash) or monotonic_ms() >= deadline:
+            if frame.frame_hash != prev_hash or monotonic_ms() >= deadline:
                 return frame
+            await asyncio.sleep(0.002)
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         await self._ensure_started()
@@ -194,7 +196,7 @@ class SkydiveMCPServer:
                 coord_space=str(args.get("coord_space", "normalized")),
             )
             win = self.client.hypr.active_window() if self.client.hypr.available else {}
-            ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", True) else {}
+            ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
             meta = {
                 "frame_id": frame.frame_id,
                 "generation": frame.generation,
@@ -219,14 +221,15 @@ class SkydiveMCPServer:
                 self.executor.settings.coord_space = str(args["coord_space"])
             if "cursor_speed" in args:
                 self.executor.settings.cursor_speed = str(args["cursor_speed"])
-            prev_hash = self._last_hash
+            prev_hash = self._last_hash if args.get("actions") else ""
+            self._last_hash = ""
             results = []
             for act in args.get("actions", []):
                 results.append(await self.executor.execute(act))
             payload: dict[str, Any] = {"results": results}
             content: list[dict[str, Any]] = []
             if args.get("snapshot_after", True):
-                frame = await self._settle_capture(prev_hash, float(args.get("settle_ms", 160)))
+                frame = await self._settle_capture(prev_hash, float(args.get("settle_ms", 50)))
                 payload["frame"] = {
                     "frame_id": frame.frame_id,
                     "cap_ms": frame.cap_ms,
@@ -289,6 +292,7 @@ class SkydiveMCPServer:
             sub = SkydiveAgent(config=AgentConfig(
                 api_base=str(args.get("api_base") or ""),
                 model=str(args.get("model") or "deepseek/deepseek-v4.1-flash-1214"),
+                include_ax=bool(args.get("include_ax", False)),
                 max_turns=int(args.get("max_turns", 15)),
             ))
             res = await sub.run(str(args["goal"]))

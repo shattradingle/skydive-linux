@@ -1,6 +1,6 @@
 """Skydive-Linux realtime streaming vision-action loop.
 
-Mirrors OpenAI Skydive's low-latency architecture:
+Turn-based model requests with streamed action execution:
 - Persistent native Wayland capture (~9ms) with in-band cursor compositing
 - ActionSettler (frame-hash settle barrier instead of dumb sleeps)
 - SSE token streaming -> StreamingCommandParser -> live incremental execution
@@ -46,7 +46,10 @@ Available actions:
 {"type":"hotkey","key":"ctrl+l"}
 {"type":"sleep","ms":150}
 {"type":"vfs","op":"write","path":"notes.txt","content":"..."}
-{"type":"inspect"}
+{"type":"inspect"}  (request full resolution)
+{"type":"inspect","ax":true}  (request accessibility IDs)
+{"type":"inspect","crop":[100,200,300,400]}  (native detail, normalized x,y,width,height)
+After inspect, end the turn. Always use full-display coordinates, even when viewing a crop. Only use IDs provided by the AX tree.
 {"type":"finish","reason":"done"}
 
 Batch related deterministic actions (e.g. click input -> type text -> press enter) in one turn so they execute back-to-back at hundreds of actions/minute. Emit {"type":"finish","reason":"..."} as soon as the goal is complete.
@@ -61,9 +64,10 @@ class AgentConfig:
     scale: float = 0.6667
     quality: int = 82  # Skydive default: 1 - pow(0.18, 1.0) = 0.82
     max_turns: int = 30
-    settle_poll_ms: float = 25.0
-    settle_max_ms: float = 180.0
-    include_ax: bool = True
+    settle_poll_ms: float = 2.0
+    settle_max_ms: float = 50.0
+    include_ax: bool = False
+    allow_ax_inspect: bool = True
     live_text_streaming: bool = True
     history_window: int = 6
 
@@ -136,18 +140,30 @@ class SkydiveAgent:
         self.timing.record("encodeTurboJPEG", frame.enc_ms)
         return frame
 
-    async def settle_after_action(self, prev_hash: str) -> FrameMeta:
-        """ActionSettler: wait minimally until the screen updates (or cap at settle_max_ms)."""
+    async def settle_after_action(self, prev_hash: str, first: FrameMeta | None = None) -> FrameMeta:
+        """Capture immediately and only poll if the display is still unchanged."""
         deadline = monotonic_ms() + self.config.settle_max_ms
-        last_frame: FrameMeta | None = None
-        while True:
-            await asyncio.sleep(self.config.settle_poll_ms / 1000.0)
-            frame = await self.capture_frame(high_res=False)
-            last_frame = frame
-            if frame.frame_hash != prev_hash or monotonic_ms() >= deadline:
-                return last_frame
+        frame = first or await self.capture_frame()
+        while prev_hash and frame.frame_hash == prev_hash and monotonic_ms() < deadline:
+            await asyncio.sleep(self.config.settle_poll_ms / 1000)
+            frame = await self.capture_frame()
+        return frame
 
-    def _build_turn_user_content(self, goal: str, frame: FrameMeta, turn: int, last_results: list[dict], ax_text: str) -> list[dict]:
+    async def inspect(self, cmd: dict, frame: FrameMeta) -> tuple[FrameMeta, str]:
+        crop = cmd.get("crop")
+        if isinstance(crop, list) and len(crop) == 4 and all(type(v) in (int, float) for v in crop):
+            x, y, w, h = crop
+            if 0 <= x < x + w <= 1000 and 0 <= y < y + h <= 1000:
+                sx, sy = frame.src_width / 1000, frame.src_height / 1000
+                region = await self.client.capture_region(
+                    self.fence.next_frame_id(), self.fence.generation,
+                    int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)),
+                    cursor_x=self.executor.cursor_x, cursor_y=self.executor.cursor_y,
+                )
+                return region, f"Native crop [x,y,w,h] {crop} in full-display 0..1000 coordinates."
+        return await self.capture_frame(high_res=True), "Full resolution"
+
+    def _build_turn_user_content(self, goal: str, frame: FrameMeta, turn: int, last_results: list[dict], ax_text: str, detail: str = "") -> list[dict]:
         win = self.client.hypr.active_window() if self.client.hypr.available else {}
         win_desc = f"{win.get('class', '?')} — {win.get('title', '?')}" if win else "unknown"
         b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")
@@ -156,39 +172,42 @@ class SkydiveAgent:
             f"Turn: {turn} | Display: {frame.src_width}x{frame.src_height} | "
             f"Cursor: ({self.executor.cursor_x},{self.executor.cursor_y}) | Active: {win_desc}"
         )
+        if detail:
+            meta += "\n" + detail
         if last_results:
             meta += "\nLast results: " + json.dumps(last_results[-6:], separators=(",", ":"))
         if ax_text:
             meta += "\nAX:\n" + ax_text[:2500]
         return [
             {"type": "text", "text": meta},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high" if detail else "low"}},
         ]
 
     async def run(self, goal: str, on_event: Any = None) -> dict[str, Any]:
         await self.start()
-        history: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        prompt = SYSTEM_PROMPT
+        if not self.config.allow_ax_inspect:
+            prompt = "\n".join(line for line in prompt.splitlines() if '"ax":true' not in line)
+        history: list[dict[str, Any]] = [{"role": "system", "content": prompt}]
         last_results: list[dict[str, Any]] = []
-        high_res_next = False
         finished_reason = ""
-        frame = await self.capture_frame(high_res=False)
-
+        interrupted = False
+        pending: asyncio.Task | None = None
+        detail = ""
+        request_ax = False
         try:
+            frame = await self.capture_frame()
             async with httpx.AsyncClient(timeout=60.0) as http:
                 for turn in range(1, self.config.max_turns + 1):
-                    if high_res_next:
-                        frame = await self.capture_frame(high_res=True)
-                        high_res_next = False
-
                     ax_text = ""
-                    if self.config.include_ax:
-                        ax_snap = self.ax.snapshot_atspi(disable_diff=(turn == 1))
+                    if self.config.include_ax or request_ax:
+                        ax_snap = self.ax.snapshot_atspi(disable_diff=(turn == 1 or request_ax))
                         ax_text = ax_snap.get("text", "")
-
-                    user_content = self._build_turn_user_content(goal, frame, turn, last_results, ax_text)
-                    turn_msgs = [history[0]] + history[-(self.config.history_window * 2):] + [
-                        {"role": "user", "content": user_content}
-                    ]
+                    request_ax = False
+                    inspect_cmd = None
+                    user_content = self._build_turn_user_content(goal, frame, turn, last_results, ax_text, detail)
+                    start = max(1, len(history) - self.config.history_window * 2)
+                    turn_msgs = [history[0], *history[start:], {"role": "user", "content": user_content}]
 
                     parser = StreamingCommandParser(enable_live_text_deltas=self.config.live_text_streaming)
                     assistant_raw: list[str] = []
@@ -197,6 +216,7 @@ class SkydiveAgent:
 
                     t_send = monotonic_ms()
                     first_tok_recorded = False
+                    first_action = True
 
                     payload = {
                         "model": self.config.model,
@@ -224,6 +244,8 @@ class SkydiveAgent:
                             usage = ev.get("usage")
                             if usage:
                                 self.timing.add_tokens(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+                            if stop_now or inspect_cmd is not None:
+                                continue
                             choices = ev.get("choices") or []
                             if not choices:
                                 continue
@@ -235,57 +257,86 @@ class SkydiveAgent:
                                 first_tok_recorded = True
                             assistant_raw.append(delta_txt)
 
-                            if stop_now:
-                                continue
-
-                            for upd in parser.feed(delta_txt):
-                                if upd.op == "delta" and upd.kind == "text" and upd.text_delta:
-                                    await self.executor.execute(
-                                        {"type": "text_append", "text": upd.text_delta},
-                                        frame_gen=frame.generation,
-                                        frame_epoch_ms=frame.capture_epoch_ms,
-                                    )
-                                elif upd.op == "ready" and upd.command:
+                            updates = parser.feed(delta_txt)
+                            for index, upd in enumerate(updates):
+                                if upd.op not in ("ready", "delta"):
+                                    continue
+                                # Drain native IPC before another action. Cancelling a
+                                # half-read JPEG would corrupt the next command reply.
+                                if pending is not None:
+                                    await pending
+                                    pending = None
+                                if upd.op == "delta":
+                                    if upd.kind != "text" or not upd.text_delta:
+                                        continue
+                                    cmd = {"type": "text_append", "text": upd.text_delta}
+                                elif upd.command:
                                     cmd = upd.command
                                     if on_event:
                                         on_event({"turn": turn, "cmd": cmd})
-                                    ctype = str(cmd.get("type", "")).lower()
-                                    if ctype in ("finish", "stop"):
-                                        finished_reason = str(cmd.get("reason", "finished"))
-                                        stop_now = True
-                                        break
-                                    if ctype == "inspect":
-                                        high_res_next = True
-                                        turn_results.append({"ok": True, "type": "inspect"})
-                                        continue
-                                    try:
-                                        res = await self.executor.execute(
-                                            cmd,
-                                            frame_gen=frame.generation,
-                                            frame_epoch_ms=frame.capture_epoch_ms,
-                                        )
-                                        turn_results.append(res)
-                                    except UserInputConflict as e:
-                                        turn_results.append({"ok": False, "conflict": str(e)})
-                                        break
+                                else:
+                                    continue
+                                ctype = str(cmd.get("type", "")).lower()
+                                if ctype in ("finish", "stop"):
+                                    finished_reason = str(cmd.get("reason", "finished"))
+                                    stop_now = True
+                                    break
+                                if ctype == "inspect":
+                                    inspect_cmd = cmd
+                                    turn_results.append({"ok": True, "type": "inspect"})
+                                    break
+                                if "element_id" in cmd and not ax_text:
+                                    turn_results.append({"ok": False, "error": "Request fresh AX data first"})
+                                    break
+                                if first_action:
+                                    self.timing.record("sendToFirstAction", monotonic_ms() - t_send)
+                                    first_action = False
+                                try:
+                                    res = await self.executor.execute(
+                                        cmd, frame_gen=frame.generation, frame_epoch_ms=frame.capture_epoch_ms,
+                                    )
+                                except UserInputConflict as e:
+                                    interrupted = stop_now = True
+                                    finished_reason = f"interrupted: {e}"
+                                    break
+                                if upd.op == "ready":
+                                    turn_results.append(res)
+                                    if (index == len(updates) - 1 and turn < self.config.max_turns
+                                            and ctype not in ("wait", "sleep", "vfs")):
+                                        pending = asyncio.create_task(self.capture_frame())
 
                     # Compact text-only history (don't keep old base64 images in context!)
                     history.append({"role": "user", "content": f"[Turn {turn} frame {frame.frame_id}]"})
                     history.append({"role": "assistant", "content": "".join(assistant_raw)})
                     last_results = turn_results
 
-                    if stop_now:
+                    if stop_now or turn == self.config.max_turns:
                         break
 
-                    # Settle and grab next frame
-                    frame = await self.settle_after_action(frame.frame_hash)
+                    if inspect_cmd is not None:
+                        request_ax = self.config.allow_ax_inspect and bool(inspect_cmd.get("ax"))
+                        frame, detail = await self.inspect(inspect_cmd, frame)
+                    else:
+                        first = await pending if pending is not None else None
+                        pending = None
+                        # Never reuse a frame from a stalled stream or retired generation.
+                        if first and (monotonic_ms() - first.capture_mono_ms > 40
+                                      or first.generation != self.fence.generation):
+                            first = None
+                        baseline = frame.frame_hash if not detail and first else ""
+                        frame = await self.settle_after_action(baseline, first)
+                        detail = ""
 
             return {
-                "ok": True,
-                "finished": bool(finished_reason),
+                "ok": not interrupted,
+                "finished": bool(finished_reason) and not interrupted,
                 "reason": finished_reason or "max_turns_reached",
                 "timing": self.timing.summary(),
                 "vfs_files": self.vfs.list(),
             }
         finally:
-            await self.close()
+            try:
+                if pending is not None:
+                    await pending
+            finally:
+                await self.close()

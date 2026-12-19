@@ -113,7 +113,8 @@ async def cmd_run(args: argparse.Namespace) -> None:
         scale=args.scale,
         quality=args.quality,
         max_turns=args.max_turns,
-        include_ax=not args.no_ax,
+        include_ax=args.ax,
+        allow_ax_inspect=not args.no_ax,
     )
     agent = SkydiveAgent(config=cfg)
     res = await agent.run(args.goal, on_event=lambda e: print(json.dumps(e), file=sys.stderr))
@@ -145,7 +146,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--scale", type=float, default=0.6667)
     r.add_argument("--quality", type=int, default=72)
     r.add_argument("--max-turns", type=int, default=30)
-    r.add_argument("--no-ax", action="store_true")
+    ax = r.add_mutually_exclusive_group()
+    ax.add_argument("--ax", action="store_true", help="Include accessibility data every turn")
+    ax.add_argument("--no-ax", action="store_true", help="Disable on-demand accessibility inspection too")
 
     sub.add_parser("mcp", help="Run stdio MCP server")
 

@@ -1,0 +1,121 @@
+"""Run pixel-to-click trials only inside a private headless Sway compositor."""
+import argparse
+import asyncio
+import io
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+
+from bench_latency import report
+from skydive.agent import SkydiveAgent
+from skydive.timing import monotonic_ms
+
+
+def target():
+    if not os.environ.get("SKYDIVE_TEST_DISPLAY") == os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("SKYDIVE_TEST_DISPLAY"):
+        raise RuntimeError("Private benchmark display required")
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk
+
+    window = Gtk.Window()
+    window.fullscreen()
+    area = Gtk.DrawingArea()
+    window.add(area)
+    area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+    rng = random.Random(45)
+    point = (200, 200)
+
+    def draw(widget, ctx):
+        ctx.set_source_rgb(0, 0, 0)
+        ctx.paint()
+        ctx.set_source_rgb(1, 0, 0)
+        ctx.rectangle(point[0]-30, point[1]-30, 60, 60)
+        ctx.fill()
+
+    def click(widget, event):
+        nonlocal point
+        if abs(event.x-point[0]) > 30 or abs(event.y-point[1]) > 30:
+            print("miss", flush=True)
+            return
+        x, y = point
+        while abs(point[0]-x) < 90 and abs(point[1]-y) < 90:
+            point = rng.randrange(60, widget.get_allocated_width()-60), rng.randrange(60, widget.get_allocated_height()-60)
+        widget.queue_draw()
+        print("hit", flush=True)
+
+    area.connect("draw", draw)
+    area.connect("button-press-event", click)
+    window.show_all()
+    Gtk.main()
+
+
+async def trials(pipe, count):
+    from PIL import Image, ImageChops
+    agent = SkydiveAgent()
+    await agent.start()
+    try:
+        frame = await agent.capture_frame()
+        samples = []
+        for i in range(count + 1):
+            start = monotonic_ms()
+            r, g, b = Image.open(io.BytesIO(frame.jpeg_bytes)).convert("RGB").split()
+            box = ImageChops.subtract(r, g).point(lambda p: 255 if p > 175 else 0).getbbox()
+            if not box:
+                raise RuntimeError("missing target")
+            x, y, right, bottom = box
+            res = await agent.executor.execute(dict(type="click", x=500*(x+right)/frame.width,
+                                                    y=500*(y+bottom)/frame.height))
+            assert res["ok"], res
+            prev = frame.frame_hash
+            frame = await agent.settle_after_action(prev)
+            elapsed = monotonic_ms() - start
+            hit = await asyncio.wait_for(pipe.readline(), 2)
+            if hit != b"hit\n" or frame.frame_hash == prev:
+                raise RuntimeError((i, hit, "unchanged" if frame.frame_hash == prev else "changed"))
+            samples.append(elapsed)
+        report("verified_click_to_next_frame_including_detection", samples[1:])
+    finally:
+        await agent.close()
+
+
+async def main(count=100):
+    with tempfile.TemporaryDirectory(prefix="skydive-test-") as runtime:
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
+            os.environ.pop(key, None)
+        os.environ.update(XDG_RUNTIME_DIR=runtime, WLR_BACKENDS="headless", WLR_RENDERER="pixman",
+                          GDK_BACKEND="wayland", NO_AT_BRIDGE="1", WLR_LIBINPUT_NO_DEVICES="1")
+        with subprocess.Popen(["sway", "-c", "/dev/null"], stdout=subprocess.DEVNULL) as sway:
+            try:
+                for _ in range(100):
+                    sockets = [p for p in Path(runtime).glob("wayland-*") if p.is_socket()]
+                    if sockets:
+                        break
+                    await asyncio.sleep(.03)
+                else:
+                    raise RuntimeError("Headless display unavailable")
+                os.environ["WAYLAND_DISPLAY"] = str(sockets[0])
+                os.environ["SKYDIVE_TEST_DISPLAY"] = str(sockets[0])
+                app = await asyncio.create_subprocess_exec(sys.executable, "-B", __file__, "target",
+                                                           stdout=asyncio.subprocess.PIPE)
+                try:
+                    await asyncio.sleep(.7)
+                    await trials(app.stdout, count)
+                finally:
+                    if app.returncode is None:
+                        app.terminate()
+                    await app.wait()
+            finally:
+                sway.terminate()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["target"]:
+        target()
+    else:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("-n", type=int, default=100)
+        asyncio.run(main(parser.parse_args().n))
