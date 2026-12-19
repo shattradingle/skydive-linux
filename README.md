@@ -111,3 +111,30 @@ installations. The gfx1030 override is specific to this ROCm setup.
 In another terminal, run `python3 bench_vision.py --llama --seed 1000 -n 20`.
 Use `--input-size 224` to downsample the same scenes. Change the seed for
 fresh trials since repeated images can benefit from server caching.
+
+### Model-guided repeat clicks
+
+With the llama-server above running, install the optional tracking dependencies
+(`python3 -m pip install opencv-python-headless numpy` in your environment).
+Run the isolated GTK target in headless Sway with a randomized start.
+
+```bash
+python3 bench_click.py --track --refresh 165 --seed 17 -n 100
+```
+
+The local model selects a box on the first 480×270 capture. The benchmark
+times acquisition and the first verified click separately. Repeat timing
+includes visual matching, input, a changed frame and a GTK hit acknowledgement.
+Each click moves the target. Change the seed to avoid repeating a cached prompt.
+Without `--track`, the benchmark uses its original color detector.
+
+For an opt-in Python workflow, call `await TrackedTarget.capture(agent)` from
+`skydive.tracking`, then `await TrackedTarget.acquire(frame, description)`.
+Pass a **fresh** capture to `tracker.propose(frame)` before each action. Stop
+on `None` or a geometry error. Pass approved proposals to the agent executor
+with the same frame's generation and capture timestamp. The tracker never
+clicks by itself. It assumes a visually distinct target whose appearance and
+scale stay constant. A changed frame alone cannot confirm task success.
+Verify the application's response before repeating. Model selection can miss,
+and a visually similar control can be mistaken for the target. The default
+agent does not enable tracking.

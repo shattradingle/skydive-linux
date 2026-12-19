@@ -27,8 +27,9 @@ def target():
     area = Gtk.DrawingArea()
     window.add(area)
     area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-    rng = random.Random(45)
-    point = (200, 200)
+    seed = os.environ.get("SKYDIVE_TEST_SEED")
+    rng = random.Random(int(seed) if seed else 45)
+    point = (rng.randrange(90, 1190), rng.randrange(90, 630)) if seed else (200, 200)
 
     def draw(widget, ctx):
         ctx.set_source_rgb(0, 0, 0)
@@ -83,37 +84,70 @@ async def check_encoder(agent):
         raise RuntimeError("Failed to reproduce original frame after crop")
 
 
-async def trials(pipe, count):
+async def trials(pipe, count, track=False):
     from PIL import Image, ImageChops
     agent = SkydiveAgent()
     await agent.start()
     try:
         await check_encoder(agent)
-        frame = await agent.capture_frame()
-        samples = []
+        if track:
+            from skydive.tracking import TrackedTarget
+
+            async def capture():
+                return await TrackedTarget.capture(agent)
+
+            frame = await capture()
+            acquisition = monotonic_ms()
+            tracker = await TrackedTarget.acquire(frame, "red square")
+            print("model_point", tracker.point, "acquisition_ms", round(monotonic_ms() - acquisition, 2))
+            frame = await capture()
+        else:
+            frame = await agent.capture_frame()
+        samples, detection = [], []
         for i in range(count + 1):
             start = monotonic_ms()
-            r, g, b = Image.open(io.BytesIO(frame.jpeg_bytes)).convert("RGB").split()
-            box = ImageChops.subtract(r, g).point(lambda p: 255 if p > 175 else 0).getbbox()
-            if not box:
-                raise RuntimeError("missing target")
-            x, y, right, bottom = box
-            res = await agent.executor.execute(dict(type="click", x=500*(x+right)/frame.width,
-                                                    y=500*(y+bottom)/frame.height))
-            assert res["ok"], res
+            if track:
+                cmd = tracker.propose(frame)
+                if cmd is None:
+                    raise RuntimeError(f"Missing or ambiguous target at trial {i}")
+            else:
+                r, g, _ = Image.open(io.BytesIO(frame.jpeg_bytes)).convert("RGB").split()
+                box = ImageChops.subtract(r, g).point(lambda p: 255 if p > 175 else 0).getbbox()
+                if not box:
+                    raise RuntimeError("missing target")
+                left, top, right, bottom = box
+                x, y = 500*(left+right)/frame.width, 500*(top+bottom)/frame.height
+                cmd = dict(type="click", x=x, y=y)
+            detection.append(monotonic_ms() - start)
+            res = await agent.executor.execute(cmd,
+                                               frame_gen=frame.generation,
+                                               frame_epoch_ms=frame.capture_epoch_ms)
+            if not res["ok"]:
+                raise RuntimeError(res)
             prev = frame.frame_hash
-            frame = await agent.settle_after_action(prev)
-            elapsed = monotonic_ms() - start
+            if track:
+                deadline = monotonic_ms() + agent.config.settle_max_ms
+                frame = await capture()
+                while frame.frame_hash == prev and monotonic_ms() < deadline:
+                    frame = await capture()
+            else:
+                frame = await agent.settle_after_action(prev)
             hit = await asyncio.wait_for(pipe.readline(), 2)
             if hit != b"hit\n" or frame.frame_hash == prev:
                 raise RuntimeError((i, hit, "unchanged" if frame.frame_hash == prev else "changed"))
-            samples.append(elapsed)
+            if track and i == 0:
+                print("first_verified_click_ms", round(monotonic_ms() - acquisition, 2))
+            samples.append(monotonic_ms() - start)
+        report("detection", detection[1:])
         report("verified_click_to_next_frame_including_detection", samples[1:])
     finally:
         await agent.close()
 
 
-async def main(count=100, refresh=None):
+async def main(count=100, refresh=None, track=False, seed=None):
+    if seed is not None and refresh is None:
+        raise ValueError("Use --refresh to set the seeded 1280x720 canvas")
+    os.environ["SKYDIVE_TEST_SEED"] = "" if seed is None else str(seed)
     with tempfile.TemporaryDirectory(prefix="skydive-test-") as runtime:
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
             os.environ.pop(key, None)
@@ -144,7 +178,7 @@ async def main(count=100, refresh=None):
                                                            stdout=asyncio.subprocess.PIPE)
                 try:
                     await asyncio.sleep(.7)
-                    await trials(app.stdout, count)
+                    await trials(app.stdout, count, track)
                 finally:
                     if app.returncode is None:
                         app.terminate()
@@ -160,5 +194,9 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser()
         parser.add_argument("-n", type=int, default=100)
         parser.add_argument("--refresh", type=int, help="Headless refresh rate in Hz at 1280x720")
+        parser.add_argument("--track", action="store_true", help="Acquire with local Qwen and track visually")
+        parser.add_argument("--seed", type=int, help="Randomize initial position and subsequent moves")
         args = parser.parse_args()
-        asyncio.run(main(args.n, args.refresh))
+        if args.n < 1:
+            parser.error("-n must be positive")
+        asyncio.run(main(args.n, args.refresh, args.track, args.seed))
