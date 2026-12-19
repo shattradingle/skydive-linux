@@ -9,10 +9,12 @@ import time
 
 from .agent import AgentConfig, SkydiveAgent
 from .ax_tree import AXTreeDiffer
+from .doctor import run_doctor
 from .mcp_server import SkydiveMCPServer
 from .native_client import NativeWaylandClient
 from .streaming_parser import StreamingCommandParser
 from .timing import FrameSubmissionFence
+from .window_control import WindowController
 
 
 async def cmd_bench(frames: int = 20, scale: float = 0.6667, quality: int = 75) -> None:
@@ -105,6 +107,29 @@ def cmd_ax(app: str | None) -> None:
     print(f"--- count={res.get('count', 0)} mode={res.get('mode')} ---", file=sys.stderr)
 
 
+async def cmd_doctor(as_json: bool = False) -> None:
+    rep = await run_doctor()
+    if as_json:
+        print(json.dumps(rep, indent=2))
+    else:
+        wl = rep["wayland"]
+        print(f"mode: {rep['mode']}")
+        print(f"binary: {'ok' if rep['binary']['exists'] else 'missing'} ({rep['binary']['path']})")
+        print(
+            f"wayland: {'ok' if wl.get('ok') else 'fail'} "
+            f"({wl.get('w', 0)}x{wl.get('h', 0)}, "
+            f"screencopy={wl.get('has_screencopy', False)}, "
+            f"pointer={wl.get('has_pointer', False)}, "
+            f"keyboard={wl.get('has_keyboard', False)})"
+        )
+        print(f"hyprland_ipc: {'ok' if rep['hyprland_ipc']['available'] else 'unavailable'}")
+        print(f"clipboard: wl-copy={rep['clipboard']['wl_copy']} wl-paste={rep['clipboard']['wl_paste']}")
+        opt = rep["optional"]
+        print(f"optional: atspi={opt['atspi']} tracking_cv2={opt['tracking_cv2']} pillow={opt['pillow']}")
+    if not rep["ok"]:
+        raise SystemExit(1)
+
+
 async def cmd_run(args: argparse.Namespace) -> None:
     cfg = AgentConfig(
         api_base=args.api_base or "",
@@ -121,8 +146,46 @@ async def cmd_run(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2))
 
 
+async def cmd_win(args: argparse.Namespace) -> None:
+    wc = WindowController()
+    try:
+        if args.win_cmd == "cap":
+            crop = [float(v) for v in args.crop.split(",")] if args.crop else None
+            res = await wc.capture_window(args.target, quality=args.quality, crop=crop, auto_fit=not args.no_fit)
+            if not res.get("ok"):
+                print(json.dumps(res, indent=2))
+                raise SystemExit(1)
+            frame = res.pop("frame")
+            with open(args.out, "wb") as fp:
+                fp.write(frame.jpeg_bytes)
+            res.update({"saved": args.out, "w": frame.width, "h": frame.height, "hash": frame.frame_hash, "bytes": len(frame.jpeg_bytes), "cap_ms": frame.cap_ms, "enc_ms": frame.enc_ms})
+            print(json.dumps(res, indent=2))
+        elif args.win_cmd == "act":
+            actions = json.loads(args.actions)
+            res = await wc.act(
+                args.target,
+                actions,
+                coord_space=args.coord_space,
+                dry_run=args.dry_run,
+                target_guard=not args.no_guard,
+                auto_fit=not args.no_fit,
+                focus=not args.no_focus,
+                restore_focus=args.restore_focus,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.win_cmd == "fit":
+            await wc.start()
+            win = wc.hypr.find_window(window=args.target)
+            if not win:
+                print(json.dumps({"ok": False, "error": "window_not_found"}))
+                raise SystemExit(1)
+            print(json.dumps(wc.hypr.fit_window(win), indent=2))
+    finally:
+        await wc.close()
+
+
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="skydive", description="Skydive-Linux ultra-fast computer-use engine")
+    p = argparse.ArgumentParser(prog="skydive", description="Wayland/wlroots computer-use engine and MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("bench", help="Benchmark native Wayland capture, TurboJPEG, HyprIPC, and streaming parser")
@@ -144,13 +207,36 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--api-base", default="")
     r.add_argument("--api-key", default="")
     r.add_argument("--scale", type=float, default=0.6667)
-    r.add_argument("--quality", type=int, default=72)
+    r.add_argument("--quality", type=int, default=82)
     r.add_argument("--max-turns", type=int, default=30)
     ax = r.add_mutually_exclusive_group()
     ax.add_argument("--ax", action="store_true", help="Include accessibility data every turn")
     ax.add_argument("--no-ax", action="store_true", help="Disable on-demand accessibility inspection too")
 
+    dr = sub.add_parser("doctor", help="Check Wayland capture/input, Hyprland IPC, clipboard, and optional deps")
+    dr.add_argument("--json", action="store_true", help="Emit JSON readiness report")
+
     sub.add_parser("mcp", help="Run stdio MCP server")
+
+    wn = sub.add_parser("win", help="Window-scoped capture, fit, and guarded actions (Hyprland)")
+    wsub = wn.add_subparsers(dest="win_cmd", required=True)
+    wc = wsub.add_parser("cap", help="Capture target window via native 7ms CAP_REGION")
+    wc.add_argument("target")
+    wc.add_argument("out", nargs="?", default="/tmp/skydive_win.jpg")
+    wc.add_argument("--quality", type=int, default=82)
+    wc.add_argument("--crop", default="")
+    wc.add_argument("--no-fit", action="store_true")
+    wa = wsub.add_parser("act", help="Run guarded window-scoped actions")
+    wa.add_argument("target")
+    wa.add_argument("actions", help="JSON list of action dicts")
+    wa.add_argument("--coord-space", choices=["normalized", "window", "screen"], default="normalized")
+    wa.add_argument("--dry-run", action="store_true")
+    wa.add_argument("--no-guard", action="store_true")
+    wa.add_argument("--no-fit", action="store_true")
+    wa.add_argument("--no-focus", action="store_true")
+    wa.add_argument("--restore-focus", action="store_true")
+    wf = wsub.add_parser("fit", help="Move floating target window cleanly inside monitor bounds")
+    wf.add_argument("target")
 
     sv = sub.add_parser("serve", help="Run local HTTP + WebSocket Skydive daemon (127.0.0.1)")
     sv.add_argument("--host", default="127.0.0.1")
@@ -166,8 +252,12 @@ def main(argv: list[str] | None = None) -> None:
         cmd_ax(args.app)
     elif args.cmd == "run":
         asyncio.run(cmd_run(args))
+    elif args.cmd == "doctor":
+        asyncio.run(cmd_doctor(as_json=args.json))
     elif args.cmd == "mcp":
         asyncio.run(SkydiveMCPServer().serve_stdio())
+    elif args.cmd == "win":
+        asyncio.run(cmd_win(args))
     elif args.cmd == "serve":
         import uvicorn
         from .server import create_app

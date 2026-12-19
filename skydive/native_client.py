@@ -5,92 +5,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import socket
+import logging
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from .hypr_ipc import HyprIPC
 from .timing import FrameMeta, monotonic_ms
 
+__all__ = ["DEFAULT_WL_BIN", "HyprIPC", "NativeWaylandClient"]
+
 DEFAULT_WL_BIN = Path(__file__).resolve().parent.parent / "native" / "skydive_wl"
-
-
-class HyprIPC:
-    """Direct Unix-socket client for Hyprland IPC (no subprocess spawn)."""
-
-    def __init__(self) -> None:
-        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-        self.sock_path = f"{xdg}/hypr/{sig}/.socket.sock" if sig else ""
-
-    @property
-    def available(self) -> bool:
-        return bool(self.sock_path and os.path.exists(self.sock_path))
-
-    def query(self, cmd: str) -> str:
-        if not self.available:
-            return ""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            s.connect(self.sock_path)
-            s.sendall(cmd.encode("utf-8"))
-            chunks: list[bytes] = []
-            while True:
-                buf = s.recv(65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-        return b"".join(chunks).decode("utf-8", errors="replace")
-
-    def query_json(self, cmd: str) -> Any:
-        raw = self.query(f"j/{cmd}")
-        return json.loads(raw) if raw else None
-
-    def cursor_pos(self) -> tuple[int, int] | None:
-        raw = self.query("cursorpos").strip()
-        if "," not in raw:
-            return None
-        try:
-            a, b = raw.split(",", 1)
-            return int(a.strip()), int(b.strip())
-        except ValueError:
-            return None
-
-    def active_window(self) -> dict[str, Any]:
-        return self.query_json("activewindow") or {}
-
-    def clients(self) -> list[dict[str, Any]]:
-        return self.query_json("clients") or []
-
-    def monitors(self) -> list[dict[str, Any]]:
-        return self.query_json("monitors") or []
-
-    def dispatch(self, dispatcher: str, arg: str = "") -> str:
-        return self.query(f"dispatch {dispatcher} {arg}".strip())
-
-    def focus_window(self, address: str | None = None, window_class: str | None = None, title: str | None = None) -> dict[str, Any]:
-        if address:
-            out = self.dispatch("focuswindow", f"address:{address}")
-            return {"ok": out.strip() == "ok", "reply": out.strip(), "address": address}
-        for c in self.clients():
-            cls = str(c.get("class") or "")
-            ttl = str(c.get("title") or "")
-            if window_class and window_class.lower() in cls.lower():
-                out = self.dispatch("focuswindow", f"address:{c['address']}")
-                return {"ok": out.strip() == "ok", "reply": out.strip(), "window": {"address": c["address"], "class": cls, "title": ttl}}
-            if title and title.lower() in ttl.lower():
-                out = self.dispatch("focuswindow", f"address:{c['address']}")
-                return {"ok": out.strip() == "ok", "reply": out.strip(), "window": {"address": c["address"], "class": cls, "title": ttl}}
-        return {"ok": False, "error": "window_not_found"}
-
-    def switch_workspace(self, workspace: str | int) -> dict[str, Any]:
-        out = self.dispatch("workspace", str(workspace))
-        return {"ok": out.strip() == "ok", "reply": out.strip(), "workspace": str(workspace)}
-
-    def launch(self, command: str) -> dict[str, Any]:
-        out = self.dispatch("exec", command)
-        return {"ok": out.strip() == "ok", "reply": out.strip(), "command": command}
+_log = logging.getLogger(__name__)
 
 
 class NativeWaylandClient:
@@ -131,12 +57,13 @@ class NativeWaylandClient:
         if self.proc and self.proc.returncode is None:
             try:
                 await self._cmd("QUIT")
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError) as exc:
+                _log.debug("QUIT failed during close: %s", exc)
             try:
                 self.proc.terminate()
                 await asyncio.wait_for(self.proc.wait(), timeout=1.0)
-            except Exception:
+            except (OSError, TimeoutError) as exc:
+                _log.debug("terminate/wait failed during close, killing: %s", exc)
                 self.proc.kill()
         self.proc = None
 
@@ -155,76 +82,28 @@ class NativeWaylandClient:
     async def ping(self) -> dict[str, Any]:
         return await self._cmd("PING")
 
-    async def capture(
+    async def _send_capture(
         self,
+        cmd: str,
         frame_id: int,
         generation: int,
-        scale: float = 0.6667,
-        quality: int = 75,
-        cursor_x: int = -1,
-        cursor_y: int = -1,
-        overlay_cursor: bool = True,
+        cursor_x: int,
+        cursor_y: int,
+        label: str,
     ) -> FrameMeta:
         async with self._lock:
             if not self.proc or self.proc.returncode is not None:
                 raise RuntimeError("skydive_wl process is not running")
             assert self.proc.stdin and self.proc.stdout
-            cmd = f"CAP {scale:.4f} {quality} {cursor_x} {cursor_y} {1 if overlay_cursor else 0}\n"
             t_mono = monotonic_ms()
-            self.proc.stdin.write(cmd.encode("utf-8"))
+            self.proc.stdin.write((cmd + "\n").encode("utf-8"))
             await self.proc.stdin.drain()
             raw_hdr = await self.proc.stdout.readline()
             if not raw_hdr:
-                raise RuntimeError("skydive_wl closed stdout during capture")
+                raise RuntimeError(f"skydive_wl closed stdout during {label}")
             hdr = json.loads(raw_hdr.decode("utf-8"))
             if not hdr.get("ok"):
-                raise RuntimeError(f"skydive_wl capture error: {hdr.get('error')}")
-            nbytes = int(hdr["bytes"])
-            jpg = await self.proc.stdout.readexactly(nbytes)
-            return FrameMeta(
-                frame_id=frame_id,
-                generation=generation,
-                capture_epoch_ms=int(hdr["ts_ms"]),
-                capture_mono_ms=t_mono,
-                width=int(hdr["w"]),
-                height=int(hdr["h"]),
-                src_width=int(hdr.get("out_w") or hdr["src_w"]),
-                src_height=int(hdr.get("out_h") or hdr["src_h"]),
-                cap_ms=float(hdr["cap_ms"]),
-                enc_ms=float(hdr["enc_ms"]),
-                frame_hash=str(hdr["hash"]),
-                jpeg_bytes=jpg,
-                cursor_x=cursor_x,
-                cursor_y=cursor_y,
-            )
-
-    async def capture_region(
-        self,
-        frame_id: int,
-        generation: int,
-        rx: int,
-        ry: int,
-        rw: int,
-        rh: int,
-        quality: int = 85,
-        cursor_x: int = -1,
-        cursor_y: int = -1,
-        overlay_cursor: bool = False,
-    ) -> FrameMeta:
-        async with self._lock:
-            if not self.proc or self.proc.returncode is not None:
-                raise RuntimeError("skydive_wl process is not running")
-            assert self.proc.stdin and self.proc.stdout
-            cmd = f"CAP_REGION {int(rx)} {int(ry)} {int(rw)} {int(rh)} {int(quality)} {int(cursor_x)} {int(cursor_y)} {1 if overlay_cursor else 0}\n"
-            t_mono = monotonic_ms()
-            self.proc.stdin.write(cmd.encode("utf-8"))
-            await self.proc.stdin.drain()
-            raw_hdr = await self.proc.stdout.readline()
-            if not raw_hdr:
-                raise RuntimeError("skydive_wl closed stdout during region capture")
-            hdr = json.loads(raw_hdr.decode("utf-8"))
-            if not hdr.get("ok"):
-                raise RuntimeError(f"skydive_wl region capture error: {hdr.get('error')}")
+                raise RuntimeError(f"skydive_wl {label} error: {hdr.get('error')}")
             jpg = await self.proc.stdout.readexactly(int(hdr["bytes"]))
             return FrameMeta(
                 frame_id=frame_id,
@@ -242,6 +121,38 @@ class NativeWaylandClient:
                 cursor_x=cursor_x,
                 cursor_y=cursor_y,
             )
+
+    async def capture(
+        self,
+        frame_id: int,
+        generation: int,
+        scale: float = 0.6667,
+        quality: int = 75,
+        cursor_x: int = -1,
+        cursor_y: int = -1,
+        overlay_cursor: bool = True,
+    ) -> FrameMeta:
+        cmd = f"CAP {scale:.4f} {quality} {cursor_x} {cursor_y} {1 if overlay_cursor else 0}"
+        return await self._send_capture(cmd, frame_id, generation, cursor_x, cursor_y, "capture")
+
+    async def capture_region(
+        self,
+        frame_id: int,
+        generation: int,
+        rx: int,
+        ry: int,
+        rw: int,
+        rh: int,
+        quality: int = 85,
+        cursor_x: int = -1,
+        cursor_y: int = -1,
+        overlay_cursor: bool = False,
+    ) -> FrameMeta:
+        cmd = (
+            f"CAP_REGION {int(rx)} {int(ry)} {int(rw)} {int(rh)} "
+            f"{int(quality)} {int(cursor_x)} {int(cursor_y)} {1 if overlay_cursor else 0}"
+        )
+        return await self._send_capture(cmd, frame_id, generation, cursor_x, cursor_y, "region capture")
 
     async def move_abs(self, x: int, y: int) -> None:
         res = await self._cmd(f"MOVE {int(x)} {int(y)}")
@@ -278,7 +189,8 @@ class NativeWaylandClient:
         try:
             r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=0.5)
             return r.stdout if r.returncode == 0 else None
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log.debug("wl-paste failed: %s", exc)
             return None
 
     @staticmethod
@@ -286,5 +198,6 @@ class NativeWaylandClient:
         try:
             subprocess.run(["wl-copy"], input=text.encode("utf-8"), timeout=0.5, check=True)
             return True
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log.debug("wl-copy failed: %s", exc)
             return False
