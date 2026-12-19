@@ -1,13 +1,19 @@
 [project]
 name = "skydive-linux"
 version = "0.1.0"
-description = "Ultra-low-latency Linux/Wayland computer-use engine modeled on OpenAI Skydive"
+description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
+license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["httpx", "fastapi", "uvicorn"]
+dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
+
+[project.scripts]
+skydive = "skydive.cli:main"
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [project.optional-dependencies]
 tracking = ["opencv-python-headless", "numpy"]
+bench = ["pillow"]

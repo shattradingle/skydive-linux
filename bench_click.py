@@ -78,8 +78,12 @@ async def check_encoder(agent):
         raise RuntimeError("Quality change ignored")
     if (await capture(scale=1)).width == initial.width:
         raise RuntimeError("Scale change ignored")
-    await agent.client.capture_region(agent.fence.next_frame_id(), agent.fence.generation,
-                                      0, 0, 128, 128)
+    reg1 = await agent.client.capture_region(agent.fence.next_frame_id(), agent.fence.generation,
+                                             0, 0, 128, 128)
+    reg2 = await agent.client.capture_region(agent.fence.next_frame_id(), agent.fence.generation,
+                                             0, 0, 128, 128)
+    if reg2.jpeg_bytes != reg1.jpeg_bytes:
+        raise RuntimeError("Stationary region frame changed")
     if (await capture()).jpeg_bytes != initial.jpeg_bytes:
         raise RuntimeError("Failed to reproduce original frame after crop")
 
@@ -168,8 +172,8 @@ async def main(count=100, refresh=None, track=False, seed=None):
                     ipc = next(Path(runtime).glob("sway-ipc*.sock"))
                     command = ["swaymsg", "-s", str(ipc), "-r"]
                     mode = f"output HEADLESS-1 mode --custom 1280x720@{refresh}Hz"
-                    subprocess.run([*command, mode], check=True, stdout=subprocess.PIPE)
-                    outputs = json.loads(subprocess.check_output([*command, "-t", "get_outputs"]))
+                    subprocess.run([*command, mode], check=True, stdout=subprocess.PIPE, timeout=5)
+                    outputs = json.loads(subprocess.check_output([*command, "-t", "get_outputs"], timeout=5))
                     current = outputs[0]["current_mode"]
                     if current["refresh"] != refresh * 1000:
                         raise RuntimeError(f"Unexpected headless mode {current}")

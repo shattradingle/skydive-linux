@@ -87,7 +87,7 @@ def run_one(model, size, seed, input_size, llama):
     pair = parse_pair(text)
     hit = pair is not None and all(
         0 <= value <= 1000 and center - SIDE / 2 <= round(value * (size - 1) / 1000) < center + SIDE / 2
-        for value, center in zip(pair, (cx, cy))
+        for value, center in zip(pair, (cx, cy), strict=True)
     )
     return first_content, full_pair, hit, text.strip()
 

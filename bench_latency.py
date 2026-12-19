@@ -45,7 +45,7 @@ async def benchmark(n):
     with patch("skydive.agent.httpx.AsyncClient", return_value=client):
         result = await SkydiveAgent(cfg).run("Benchmark")
     assert result["finished"] and len(arrivals) == n + 1
-    report("mock_turn", [b - a for a, b in zip(arrivals, arrivals[1:])])
+    report("mock_turn", [b - a for a, b in zip(arrivals, arrivals[1:], strict=False)])
 
 
 if __name__ == "__main__":

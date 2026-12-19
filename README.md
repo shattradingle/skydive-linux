@@ -1,140 +1,127 @@
 # skydive-linux
 
-Ultra-low-latency Linux/Wayland computer-use engine modeled on our static reverse engineering of OpenAI `Skydive.app` (`26.1213.1002518`) + `@oai/sky` (`0.8.6`).
+A low-latency Wayland/wlroots computer-use engine and MCP server, written in C and Python. No root, no `/dev/uinput`, no spawning `grim` per screenshot.
 
-## Measured Performance (Hyprland 1920×1080 → 1280×720 JPEG q75)
-- **Steady-state capture + downscale + AI cursor composite + FNV-1a hash + TurboJPEG + IPC:** **7.6 ms avg** (`5.88 ms` min, **131.5 FPS**, `72.5 KB`/frame) — **12× faster** than spawning `grim` (`96 ms`).
-- **Wayland virtual pointer/keyboard input:** **<0.2 ms** via persistent `zwlr_virtual_pointer_v1` & `zwp_virtual_keyboard_v1` (zero root / `sudo` / `/dev/uinput` required).
-- **Hyprland Unix-socket IPC:** **0.05 ms** (`50 µs`).
-- **Incremental token-streamed command parser:** **0.057 ms** per 4-command stream.
+Tested on Hyprland and headless Sway.
 
-## Architecture (Skydive Parity)
-- `native/skydive_wl.c` — Persistent C Wayland daemon reusing a single `memfd` `wl_shm` buffer (`zwlr_screencopy_manager_v1`), SIMD `libturbojpeg`, in-band AI cursor compositing, fast FNV-1a frame hashing, `zwlr_virtual_pointer_v1` (absolute + relative/pointer-lock + smooth scroll), and `zwp_virtual_keyboard_v1` (XKB keymap).
-- `skydive/streaming_parser.py` — Incremental SSE token parser (`begin` / `delta` / `ready` / `cancelled`) that starts typing live characters (`text_append`) while model tokens are still streaming.
-- `skydive/executor.py` — High-speed action executor (`move`, `click`, `double_click`, `right_click`, `drag`, `scroll`, `text`, `press`, `hold`, `release`, `hotkey`, `sleep`, `vfs`, `inspect`, `finish`), `CursorSpeed` smoothstep interpolation, clipboard-backed instant paste with save/restore, and normalized `0..1000` or AX `element_id` targeting.
-- `skydive/input_guard.py` — Human-input conflict detector (`InputGuard` cursor-drift & quiet periods), `HeldInputRelease` (guarantees zero stuck keys/buttons on abort), and `ClickPacing` review gate.
-- `skydive/timing.py` — `FrameSubmissionFence` (rejects stale-frame actions) + `AVASTiming` multi-stage latency profiler.
-- `skydive/ax_tree.py` — AT-SPI2 accessibility extractor with stable compact decimal element IDs and structural diffing (`+ ADDED` / `~ CHANGED` / `- REMOVED`).
-- `skydive/frame_stream.py` — Continuous background `FrameRingBuffer` with sub-10ms visual change wakeups.
-- `skydive/vfs.py` — In-memory per-task scratchpad VFS (`list`/`read`/`write`/`append`/`search`/`patch`).
-- `skydive/mcp_server.py` & `skydive/server.py` — Stdio MCP server (`skydive_snapshot`, `skydive_batch`, `skydive_ax_state`, `skydive_timing`) and local HTTP/WebSocket daemon (`127.0.0.1:8799`).
+## Why
 
-## Usage
+Most Linux desktop automation tools shell out to `grim` for every frame (~95 ms) and block on accessibility tree dumps before asking a model what to click. `skydive-linux` keeps one C daemon (`native/skydive_wl.c`) connected over Wayland reusing a single `memfd` `wl_shm` buffer, `libturbojpeg`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1`. Python talks to it over stdin/stdout pipes.
+
+## What's fast (and what isn't)
+
+Measured on Hyprland (1920x1080 -> 1280x720 JPEG):
+
+- Capture + downscale + cursor overlay + FNV-1a hash + TurboJPEG + IPC: ~6-8 ms on an idle display (~131 FPS ceiling, ~12x faster than `grim`).
+- Virtual pointer / keyboard dispatch: <0.2 ms.
+- Hyprland Unix-socket IPC: ~0.05 ms.
+- Verified click-to-changed-frame loop in headless Sway at 165 Hz: 12.1-12.3 ms median (p95 12.6-12.9 ms), excluding AI inference.
+- Optional template-tracked repeat clicks after initial model selection: 6.4-13.1 ms median at 165 Hz (500/500 across 5 random seeds).
+
+The actual bottleneck for general-purpose computer use is still model inference latency, not desktop capture or input. See the local vision numbers below.
+
+## Layout
+
+- `native/skydive_wl.c` - persistent Wayland daemon (screencopy, SWAR 3:2/2:1 downscale, in-band cursor drawing, exact pixel-match JPEG cache, virtual pointer/keyboard).
+- `skydive/runtime.py` - shared runtime wiring (daemon client, executor, guard, fence, AX, VFS, timing).
+- `skydive/executor.py` - action dispatch (`move`, `click`, `double_click`, `right_click`, `middle_click`, `drag`, `scroll`, `text`, `paste`, `press`, `hotkey`, `hold`, `release`, `sleep`, `vfs`, `inspect`, `finish`), clipboard paste save/restore, `finally` input release.
+- `skydive/input_guard.py` - yields when human mouse movement is detected; tracks and releases held buttons/keys/modifiers on abort.
+- `skydive/timing.py` - stale-frame fence and stage latency recorder.
+- `skydive/streaming_parser.py` - incremental SSE JSON/NDJSON parser so typing can start before the full response finishes.
+- `skydive/ax_tree.py` - opt-in AT-SPI2 extractor with stable IDs and diffs.
+- `skydive/hypr_ipc.py` & `skydive/window_control.py` - Hyprland IPC, window-scoped capture, fit, and guarded actions.
+- `skydive/pointing.py` & `skydive/tracking.py` - local `llama-server` pointing (GBNF bbox grammar) and optional OpenCV template tracker.
+- `skydive/mcp_server.py` & `skydive/server.py` - stdio MCP server and localhost HTTP/WS daemon (`127.0.0.1:8799`).
+- `skydive/doctor.py` - capability probe (`skydive doctor --json`).
+
+## Build and run
+
+System dependencies (Debian/Ubuntu names): `gcc`, `make`, `pkg-config`, `libwayland-dev`, `wayland-protocols`, `libxkbcommon-dev`, `libturbojpeg0-dev`.
+
 ```bash
-# Build native Wayland engine
 make -C native
 
-# Benchmark capture + TurboJPEG + HyprIPC + streaming parser
-skydive bench
+# Install editable (optional; ./bin/skydive also works directly)
+pip install -e .
 
-# Capture a single frame with cursor overlay
-skydive cap /tmp/out.jpg
+# Verify compositor protocols, IPC, clipboard, and optional deps
+skydive doctor --json
 
-# Dump compact AT-SPI2 tree
-skydive ax
-
-# Run real-time streaming CUA agent (uses or-pin :8795 by default)
-skydive run "open a new browser tab and search for hyprland"
-
-# Run stdio MCP server for any AI agent
+# Run stdio MCP server
 skydive mcp
 
-# Run local HTTP + WebSocket daemon
+# Run localhost HTTP + WebSocket server
 skydive serve --port 8799 --ring
+
+# Single screenshot with cursor overlay
+skydive cap /tmp/out.jpg
+
+# Window-scoped capture and dry-run action check (Hyprland)
+skydive win cap <window> /tmp/win.jpg
+skydive win act <window> '[{"type":"click","x":500,"y":500}]' --dry-run
+
+# Run the streaming agent against any OpenAI-compatible endpoint
+SKYDIVE_API_BASE=http://127.0.0.1:8080/v1 SKYDIVE_API_KEY=local \
+  skydive run "open a terminal and run ls"
 ```
 
-## Latency controls and checks
+## Notes on behavior and safety
 
-Snapshots and standalone turns default to vision. For accessibility IDs use
-`skydive_snapshot(include_ax=true)`, `skydive_ax`, or `skydive run --ax`.
-The agent can request one detailed observation with
-`{"type":"inspect","ax":true}`. Use `--no-ax` to disable that request too.
-For small text, `{"type":"inspect","crop":[100,200,300,400]}` returns a
-native-resolution region. Coordinates remain relative to the entire display.
+- Requires a wlroots compositor exposing `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1`. `skydive doctor --json` reports `full_control`, `read_only`, or `unavailable`.
+- Only 32-bit `XRGB8888`, `ARGB8888`, `XBGR8888`, and `ABGR8888` SHM formats are accepted; anything else returns `unsupported_shm_format`.
+- Exact 3:2 (1920x1080 -> 1280x720) and 2:1 downscales use a branchless SWAR area average so 1 px lines survive (~0.69 ms in a standalone microbenchmark vs ~0.75 ms nearest-neighbor and ~5.9 ms general bilinear, and ~11% smaller JPEGs on a typical desktop). Other ratios fall back to nearest-neighbor.
+- The native helper caches the last full or region JPEG and skips re-encoding only when dimensions, region origin, pixel format, quality, and all post-cursor bytes match.
+- `skydive serve` binds `127.0.0.1` only. The `launch` action runs arbitrary commands through Hyprland `exec`, so keep MCP and HTTP endpoints local to trusted callers.
+- `skydive win act` checks action coordinates against the target window bounds by default (`move`, clicks, `scroll`, `drag` with either `from`/`to` or `from_x`/`from_y`/`to_x`/`to_y`) and blocks background `send_shortcut` between two XWayland windows.
+- `skydive_run_subtask` reuses the MCP server's running daemon instead of spawning a second Wayland client.
+- Accessibility extraction is opt-in (`include_ax=true`, `skydive ax`, or `skydive run --ax`). `{"type":"inspect","crop":[x,y,w,h]}` returns a native-resolution crop while keeping full-display 0..1000 coordinates.
+- Default press hold is 1 ms (`ExecutorSettings.press_ms`). Batches capture immediately and poll up to 50 ms for a hash change; wait/sleep/clipboard/VFS-only batches take one capture unless `settle_ms` is set explicitly.
 
-Default clicks and key chords hold for 1 ms. For applications that sample
-input less frequently, increase `ExecutorSettings.press_ms`. Typing uses
-cumulative deadlines to limit timer drift. The native helper still captures
-every requested frame. It reuses the last full JPEG only when dimensions,
-pixel format, quality and every pixel after cursor compositing match.
+## Benchmarks
 
-Ordinary batches capture immediately and poll for a changed frame for up to
-50 ms plus the final capture. Set `settle_ms` higher for slow apps or zero
-for one capture. Batches containing only waits, sleeps, clipboard reads or
-VFS actions default to one capture. An explicit `settle_ms` overrides this.
-A changed hash alone cannot establish task completion.
-The agent overlaps a post-action capture with streamed responses. Its model
-still receives one image per request. Check `sendToFirstAction` for elapsed
-time to the first executable command, including provider latency.
+Run from the repo root after `make -C native`:
 
-Run from the repository root after building the native helper.
+- `python3 bench_latency.py -n 30` - in-process MCP snapshots, empty batches, and scripted SSE turns against your current desktop (no screenshots saved or sent).
+- `python3 bench_click.py -n 100` - private headless Sway compositor with a GTK 3 target (needs `sway`, GTK 3, PyGObject, Pycairo, Pillow). Add `--refresh 165` for a 1280x720 165 Hz output. Checks stationary JPEG reuse, cursor move, quality, scale, and region capture before timing.
+- `python3 bench_vision.py --llama --seed 1000 -n 20` - times local `llama-server` pointing on seeded synthetic scenes without touching the desktop.
 
-- `python3 bench_latency.py -n 30` measures live in-process MCP snapshots,
-  empty batches and scripted zero-wait SSE turns on the current desktop.
-  The HTTP transport stays in memory. No screenshots are saved or sent.
-- `python3 bench_click.py -n 100` creates a private headless Sway display.
-  Requires Sway, GTK 3, PyGObject, Pycairo and Pillow. Each timed trial starts
-  with an available JPEG, locates a red square, clicks it and captures the
-  changed display. The target app confirms each hit. The first trial warms up.
-  Add `--refresh 165` to test a 1280×720 headless output at 165 Hz.
-  Before timing, the benchmark checks stationary JPEGs, cursor movement,
-  quality, scaling and a region capture. Stationary processing excludes the
-  compositor wait and IPC. Neither benchmark includes AI inference.
+### Local pointing benchmarks (RX 6600)
 
-### Local vision benchmark
+`skydive.pointing.locate_target()` defaults to a GBNF grammar forcing bare `[x1,y1,x2,y2]` output (configurable via `SKYDIVE_POINTING_URL` and `SKYDIVE_POINTING_MODEL`; pass `use_grammar=False` to turn it off). Cache-free (`cache_prompt: false`, disjoint seeds) results on an RX 6600:
 
-`bench_vision.py` times the first response text and first complete coordinate
-pair for a single red square on a black background. It never captures or
-controls the desktop. It scores normalized 0–1000 coordinates against the
-original 60-pixel target. This tests pointing only, outside the agent loop.
+| Backend / model | Format / image | Suite | Wall p50 | Wall p95 | Prompt | Decode | Hits |
+|---|---|---|---:|---:|---:|---:|---:|
+| ROCm `qwen3-vl:2b-instruct` (F16 mmproj) | fenced JSON bbox (41-44 tok) | distractors (480x270) | 504.8 ms | 566.9 ms | 148.9 ms | 329.9 ms | 20/20 |
+| ROCm `qwen3-vl:2b-instruct` (F16 mmproj) | fenced JSON bbox (44 tok) | UI buttons (800x450) | 654.2 ms | 801.0 ms | 260.2 ms | 361.6 ms | 20/20 |
+| Vulkan RADV `qwen3-vl:2b-instruct` (F16 mmproj) | GBNF `[x1,y1,x2,y2]` (18 tok) | distractors (480x270) | 319.3 ms | 332.7 ms | 168.0 ms | 138.7 ms | 20/20 |
+| Vulkan RADV `qwen3-vl:2b-instruct` (F16 mmproj) | GBNF `[x1,y1,x2,y2]` (18 tok) | UI buttons (640x360) | 439.5 ms | 448.5 ms | 274.2 ms | 143.1 ms | 20/20 |
+| Vulkan RADV `qwen3-vl:2b-instruct` (Q8_0 mmproj) | GBNF `[x1,y1,x2,y2]` (18 tok) | UI buttons (480x270) | 316.2 ms | 346.6 ms | 160.3 ms | 142.9 ms | 20/20 |
+| Vulkan RADV `qwen3-vl:2b-instruct` (Q8_0 mmproj) | GBNF `[x1,y1,x2,y2]` (18 tok) | UI buttons (800x450) | 464.1 ms | 572.8 ms | 292.3 ms | 143.0 ms | 20/20 |
+| Vulkan RADV `qwen3-vl:2b-instruct` (Q8_0 mmproj) | bracketless `csv4` (16 tok) | UI buttons (640x360) | 509.0 ms | 632.8 ms | 283.9 ms | 180.4 ms | 5/20 |
+| Vulkan RADV `Holo-3.1-0.8B` `Q4_K_M` | GBNF `{"x":int,"y":int}` | distractors / UI | 215.9-254.7 ms | 278.3-345.6 ms | 124.5-161.6 ms | 68.3-73.6 ms | 0-3/20 |
 
-For Ollama, serve on 127.0.0.1:11479, pull `qwen3-vl:2b-instruct` on that
-instance and run `python3 bench_vision.py -n 20`. For the tested RX 6600
-setup, the following launches the bundled llama-server directly using the
-downloaded Instruct weights. Adapt the library and model paths for other
-installations. The gfx1030 override is specific to this ROCm setup.
+On RX 6600 (`gfx1032`), use a Vulkan RADV build of `llama.cpp` (`b13494`+) instead of ROCm with `HSA_OVERRIDE_GFX_VERSION=10.3.0`. The ROCm override occasionally hung in uninterruptible driver sleep (`D<l`) and spiked UI p95 to 2672 ms; Vulkan ran 500+ requests without a hang and stayed at 448-573 ms p95. Leave `-fa` off (slower decode on both backends here), and keep `--image-max-tokens` at 256 or higher for UI targets (128 dropped accuracy to 13-16/20).
 
 ```bash
-(
-  export HSA_OVERRIDE_GFX_VERSION=10.3.0
-  export LD_LIBRARY_PATH=/usr/lib/ollama:/usr/lib/ollama/rocm_v7_2
-  export GGML_BACKEND_PATH=/usr/lib/ollama/rocm_v7_2/libggml-hip.so
-  cd /data/zero/skydive-models/blobs || exit 1
-  /usr/lib/ollama/llama-server --host 127.0.0.1 --port 11480 \
-    -m sha256-bd2179e37645d5435e0214e5399e5997408a7e9685ba527cbb60726e6a32fd99 \
-    --mmproj sha256-4dc7bc5863d7fc3ad784acf677f72f009ab5fd3758855f1996b678b621817190 \
-    --alias qwen3-vl:2b-instruct -c 2048 -np 1 -ngl 99 \
-    --image-min-tokens 16 --image-max-tokens 256
-)
+LD_LIBRARY_PATH="$LLAMA_VULKAN_DIR" "$LLAMA_VULKAN_DIR/llama-server" \
+  --host 127.0.0.1 --port 11480 \
+  -m "$MODEL_GGUF" --mmproj "$MMPROJ_GGUF" \
+  --alias qwen3-vl:2b-instruct -c 2048 -np 1 -ngl 99 \
+  --image-min-tokens 16 --image-max-tokens 256
 ```
 
-In another terminal, run `python3 bench_vision.py --llama --seed 1000 -n 20`.
-Use `--input-size 224` to downsample the same scenes. Change the seed for
-fresh trials since repeated images can benefit from server caching.
+### Model-guided repeat clicks (opt-in)
 
-### Model-guided repeat clicks
-
-With the llama-server above running, install the optional tracking dependencies
-(`python3 -m pip install opencv-python-headless numpy` in your environment).
-Run the isolated GTK target in headless Sway with a randomized start.
+With `opencv-python-headless` and `numpy` installed (`pip install -e ".[tracking]"`):
 
 ```bash
 python3 bench_click.py --track --refresh 165 --seed 17 -n 100
 ```
 
-The local model selects a box on the first 480×270 capture. The benchmark
-times acquisition and the first verified click separately. Repeat timing
-includes visual matching, input, a changed frame and a GTK hit acknowledgement.
-Each click moves the target. Change the seed to avoid repeating a cached prompt.
-Without `--track`, the benchmark uses its original color detector.
+`TrackedTarget.capture()` uses `scale=0.5` (640x360 on 1280x720) so it hits the exact 2:1 SWAR box filter; 480x270 showed 30-34 px centering drift on 2 of 3 random starts and missed on a 60x60 target. With 0.5x on Vulkan RADV + `Q8_0` mmproj, seeds 17, 42, 99, 123, and 256 all passed 100/100 verified clicks (`525-650 ms` warm acquisition, `6.4-13.1 ms` median repeat loop at 165 Hz).
 
-For an opt-in Python workflow, call `await TrackedTarget.capture(agent)` from
-`skydive.tracking`, then `await TrackedTarget.acquire(frame, description)`.
-Pass a **fresh** capture to `tracker.propose(frame)` before each action. Stop
-on `None` or a geometry error. Pass approved proposals to the agent executor
-with the same frame's generation and capture timestamp. The tracker never
-clicks by itself. It assumes a visually distinct target whose appearance and
-scale stay constant. A changed frame alone cannot confirm task success.
-Verify the application's response before repeating. Model selection can miss,
-and a visually similar control can be mistaken for the target. The default
-agent does not enable tracking.
+In Python, call `TrackedTarget.capture(agent)` and `TrackedTarget.acquire(frame, description)`, then pass each fresh frame to `tracker.propose(frame)` and stop on `None` or a geometry error. The tracker assumes a distinct target whose appearance and scale don't change, and a frame hash change alone does not prove task success. The default agent leaves tracking off.
+
+## License
+
+MIT
