@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import io
+import json
 import os
 from pathlib import Path
 import random
@@ -53,11 +54,41 @@ def target():
     Gtk.main()
 
 
+async def check_encoder(agent):
+    """Exercise exact JPEG reuse on the stationary target before timing clicks."""
+    async def capture(x=100, quality=75, scale=.6667):
+        return await agent.client.capture(
+            agent.fence.next_frame_id(), agent.fence.generation, scale=scale,
+            quality=quality, cursor_x=x, cursor_y=120, overlay_cursor=False,
+        )
+
+    initial = await capture()
+    times = []
+    for _ in range(30):
+        repeat = await capture()
+        if repeat.jpeg_bytes != initial.jpeg_bytes:
+            raise RuntimeError("Stationary frame changed")
+        times.append(repeat.enc_ms)
+    report("stationary_frame_processing", times)
+    moved = await capture(x=300)
+    if moved.frame_hash != initial.frame_hash or moved.jpeg_bytes == initial.jpeg_bytes:
+        raise RuntimeError("Incorrect cursor or pre-cursor hash")
+    if (await capture(x=300, quality=40)).jpeg_bytes == moved.jpeg_bytes:
+        raise RuntimeError("Quality change ignored")
+    if (await capture(scale=1)).width == initial.width:
+        raise RuntimeError("Scale change ignored")
+    await agent.client.capture_region(agent.fence.next_frame_id(), agent.fence.generation,
+                                      0, 0, 128, 128)
+    if (await capture()).jpeg_bytes != initial.jpeg_bytes:
+        raise RuntimeError("Failed to reproduce original frame after crop")
+
+
 async def trials(pipe, count):
     from PIL import Image, ImageChops
     agent = SkydiveAgent()
     await agent.start()
     try:
+        await check_encoder(agent)
         frame = await agent.capture_frame()
         samples = []
         for i in range(count + 1):
@@ -82,7 +113,7 @@ async def trials(pipe, count):
         await agent.close()
 
 
-async def main(count=100):
+async def main(count=100, refresh=None):
     with tempfile.TemporaryDirectory(prefix="skydive-test-") as runtime:
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
             os.environ.pop(key, None)
@@ -99,6 +130,16 @@ async def main(count=100):
                     raise RuntimeError("Headless display unavailable")
                 os.environ["WAYLAND_DISPLAY"] = str(sockets[0])
                 os.environ["SKYDIVE_TEST_DISPLAY"] = str(sockets[0])
+                if refresh is not None:
+                    ipc = next(Path(runtime).glob("sway-ipc*.sock"))
+                    command = ["swaymsg", "-s", str(ipc), "-r"]
+                    mode = f"output HEADLESS-1 mode --custom 1280x720@{refresh}Hz"
+                    subprocess.run([*command, mode], check=True, stdout=subprocess.PIPE)
+                    outputs = json.loads(subprocess.check_output([*command, "-t", "get_outputs"]))
+                    current = outputs[0]["current_mode"]
+                    if current["refresh"] != refresh * 1000:
+                        raise RuntimeError(f"Unexpected headless mode {current}")
+                    print("headless_mode", current, flush=True)
                 app = await asyncio.create_subprocess_exec(sys.executable, "-B", __file__, "target",
                                                            stdout=asyncio.subprocess.PIPE)
                 try:
@@ -118,4 +159,6 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser()
         parser.add_argument("-n", type=int, default=100)
-        asyncio.run(main(parser.parse_args().n))
+        parser.add_argument("--refresh", type=int, help="Headless refresh rate in Hz at 1280x720")
+        args = parser.parse_args()
+        asyncio.run(main(args.n, args.refresh))

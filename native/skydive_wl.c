@@ -79,6 +79,14 @@ typedef struct {
     /* Reused downscale / composite buffer + TurboJPEG handle */
     uint8_t *work_buf;
     size_t work_buf_cap;
+    uint8_t *prev_buf;
+    size_t prev_buf_cap;
+    unsigned char *prev_jpeg;
+    unsigned long prev_jpeg_size;
+    uint32_t prev_w;
+    uint32_t prev_h;
+    uint32_t prev_format;
+    int prev_quality;
     tjhandle tj;
 } AppState;
 
@@ -403,25 +411,46 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
         composite_cursor(st->work_buf, dw, dh, scx, scy, is_bgrx);
     }
 
-    unsigned char *jpeg_buf = NULL;
-    unsigned long jpeg_size = 0;
-    int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
-                         &jpeg_buf, &jpeg_size, TJSAMP_420, quality, TJFLAG_FASTDCT);
-    uint64_t t2 = now_us();
+    /* Compare exact encoder inputs, including the cursor. The sampled
+       pre-cursor hash alone can miss small updates. */
+    bool reuse_jpeg = st->prev_jpeg && st->prev_w == dw && st->prev_h == dh &&
+        st->prev_format == (uint32_t)tj_pf && st->prev_quality == quality &&
+        memcmp(st->work_buf, st->prev_buf, need) == 0;
+    if (!reuse_jpeg) {
+        unsigned char *jpeg = NULL;
+        unsigned long size = 0;
+        int rc = tjCompress2(st->tj, st->work_buf, (int)dw, 0, (int)dh, tj_pf,
+                             &jpeg, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+        if (rc != 0 || !jpeg) {
+            if (jpeg) tjFree(jpeg);
+            printf("{\"ok\":false,\"error\":\"jpeg_failed\"}\n");
+            fflush(stdout);
+            return;
+        }
+        if (st->prev_jpeg) tjFree(st->prev_jpeg);
+        st->prev_jpeg = jpeg;
+        st->prev_jpeg_size = size;
+        st->prev_w = dw;
+        st->prev_h = dh;
+        st->prev_format = tj_pf;
+        st->prev_quality = quality;
 
-    if (rc != 0 || !jpeg_buf) {
-        printf("{\"ok\":false,\"error\":\"jpeg_failed\"}\n");
-        fflush(stdout);
-        return;
+        /* Keep the encoded pixels and recycle the old buffer on the next capture. */
+        uint8_t *pixels = st->work_buf;
+        size_t capacity = st->work_buf_cap;
+        st->work_buf = st->prev_buf;
+        st->work_buf_cap = st->prev_buf_cap;
+        st->prev_buf = pixels;
+        st->prev_buf_cap = capacity;
     }
-
+    uint64_t t2 = now_us();
+    unsigned long jpeg_size = st->prev_jpeg_size;
     printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
            "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
            dw, dh, sw, sh, st->out_w, st->out_h,
            cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, jpeg_size);
-    fwrite(jpeg_buf, 1, jpeg_size, stdout);
+    fwrite(st->prev_jpeg, 1, jpeg_size, stdout);
     fflush(stdout);
-    tjFree(jpeg_buf);
 }
 
 /* ---------- Native 1:1 Region Crop + TurboJPEG ---------- */
@@ -673,6 +702,8 @@ int main(void) {
 
     if (st.tj) tjDestroy(st.tj);
     free(st.work_buf);
+    free(st.prev_buf);
+    if (st.prev_jpeg) tjFree(st.prev_jpeg);
     free_shm_buffer(&st);
     if (st.vkbd) zwp_virtual_keyboard_v1_destroy(st.vkbd);
     if (st.vptr) zwlr_virtual_pointer_v1_destroy(st.vptr);

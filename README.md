@@ -52,9 +52,17 @@ The agent can request one detailed observation with
 For small text, `{"type":"inspect","crop":[100,200,300,400]}` returns a
 native-resolution region. Coordinates remain relative to the entire display.
 
+Default clicks and key chords hold for 1 ms. For applications that sample
+input less frequently, increase `ExecutorSettings.press_ms`. Typing uses
+cumulative deadlines to limit timer drift. The native helper still captures
+every requested frame. It reuses the last full JPEG only when dimensions,
+pixel format, quality and every pixel after cursor compositing match.
+
 Ordinary batches capture immediately and poll for a changed frame for up to
 50 ms plus the final capture. Set `settle_ms` higher for slow apps or zero
-for one capture. A changed hash alone cannot establish task completion.
+for one capture. Batches containing only waits, sleeps, clipboard reads or
+VFS actions default to one capture. An explicit `settle_ms` overrides this.
+A changed hash alone cannot establish task completion.
 The agent overlaps a post-action capture with streamed responses. Its model
 still receives one image per request. Check `sendToFirstAction` for elapsed
 time to the first executable command, including provider latency.
@@ -68,4 +76,7 @@ Run from the repository root after building the native helper.
   Requires Sway, GTK 3, PyGObject, Pycairo and Pillow. Each timed trial starts
   with an available JPEG, locates a red square, clicks it and captures the
   changed display. The target app confirms each hit. The first trial warms up.
-  Neither benchmark includes AI inference.
+  Add `--refresh 165` to test a 1280×720 headless output at 165 Hz.
+  Before timing, the benchmark checks stationary JPEGs, cursor movement,
+  quality, scaling and a region capture. Stationary processing excludes the
+  compositor wait and IPC. Neither benchmark includes AI inference.

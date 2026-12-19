@@ -41,6 +41,64 @@ async def test_optional_ax():
     assert json.loads(result["content"][0]["text"])["ax"]["count"] == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action_type", ["wait", "sleep", "clipboard_read", "vfs"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_nonvisual_batch_skips_default_settle_but_captures_fresh_frame(action_type, changed):
+    server = SkydiveMCPServer()
+    server._ensure_started = AsyncMock()
+    original = frame(1)
+    fresh = frame(2) if changed else frame(1)
+    server._last_hash = original.frame_hash
+    server._capture = AsyncMock(return_value=fresh)
+    server.executor.execute = AsyncMock(return_value={"ok": True})
+    result = await server._call_tool("skydive_batch", {"actions": [{"type": action_type}]})
+    payload = json.loads(result["content"][0]["text"])
+    assert server._capture.await_count == 1
+    assert payload["frame"]["hash"] == fresh.frame_hash
+    assert payload["frame"]["changed"] is changed
+
+
+@pytest.mark.asyncio
+async def test_nonvisual_batch_respects_explicit_settle_ms():
+    server = SkydiveMCPServer()
+    server._ensure_started = AsyncMock()
+    server._last_hash = frame(1).frame_hash
+    fresh = frame(2)
+    server._settle_capture = AsyncMock(return_value=fresh)
+    server.executor.execute = AsyncMock(return_value={"ok": True})
+    await server._call_tool("skydive_batch", {
+        "actions": [{"type": "sleep"}], "settle_ms": 17,
+    })
+    server._settle_capture.assert_awaited_once_with(frame(1).frame_hash, 17.0)
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_keeps_default_settle_behavior():
+    server = SkydiveMCPServer()
+    server._ensure_started = AsyncMock()
+    server._last_hash = frame(1).frame_hash
+    fresh = frame(2)
+    server._settle_capture = AsyncMock(return_value=fresh)
+    server.executor.execute = AsyncMock(return_value={"ok": True})
+    await server._call_tool("skydive_batch", {
+        "actions": [{"type": "sleep"}, {"type": "click"}],
+    })
+    server._settle_capture.assert_awaited_once_with(frame(1).frame_hash, 50.0)
+
+
+@pytest.mark.asyncio
+async def test_nonvisual_batch_without_snapshot_does_not_capture():
+    server = SkydiveMCPServer()
+    server._ensure_started = AsyncMock()
+    server._capture = AsyncMock(return_value=frame())
+    server.executor.execute = AsyncMock(return_value={"ok": True})
+    await server._call_tool("skydive_batch", {
+        "actions": [{"type": "clipboard_read"}], "snapshot_after": False,
+    })
+    server._capture.assert_not_awaited()
+
+
 async def run(agent, responses):
     messages = []
 

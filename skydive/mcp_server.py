@@ -49,7 +49,7 @@ TOOLS = [
                 "actions": {"type": "array", "items": {"type": "object"}},
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "cursor_speed": {"type": "string", "enum": ["fast", "balanced", "deliberate", "instant"], "default": "fast"},
-                "settle_ms": {"type": "number", "default": 50, "description": "Max ms for ActionSettler to wait for screen change before post-snapshot (0 disables)."},
+                "settle_ms": {"type": "number", "description": "Max ms to poll for a screen change. Defaults to 50 for visual actions and 0 for waits, clipboard reads and VFS only."},
                 "snapshot_after": {"type": "boolean", "default": True},
                 "include_ax": {"type": "boolean", "default": False},
             },
@@ -221,15 +221,25 @@ class SkydiveMCPServer:
                 self.executor.settings.coord_space = str(args["coord_space"])
             if "cursor_speed" in args:
                 self.executor.settings.cursor_speed = str(args["cursor_speed"])
-            prev_hash = self._last_hash if args.get("actions") else ""
+            actions = args.get("actions", [])
+            prev_hash = self._last_hash if actions else ""
             self._last_hash = ""
             results = []
-            for act in args.get("actions", []):
+            for act in actions:
                 results.append(await self.executor.execute(act))
             payload: dict[str, Any] = {"results": results}
             content: list[dict[str, Any]] = []
             if args.get("snapshot_after", True):
-                frame = await self._settle_capture(prev_hash, float(args.get("settle_ms", 50)))
+                # These actions cannot change the visible desktop, so the requested
+                # fresh frame needs no default settle polling. An explicit settle_ms
+                # remains authoritative, including when it is zero.
+                quiet_actions = {"wait", "sleep", "clipboard_read", "vfs"}
+                quiet_batch = all(
+                    str(act.get("type", "")).lower() in quiet_actions
+                    for act in actions
+                )
+                settle_ms = float(args.get("settle_ms", 0 if quiet_batch else 50))
+                frame = await self._settle_capture(prev_hash, settle_ms)
                 payload["frame"] = {
                     "frame_id": frame.frame_id,
                     "cap_ms": frame.cap_ms,

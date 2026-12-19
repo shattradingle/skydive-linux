@@ -17,7 +17,7 @@ from .vfs import TaskVFS
 @dataclass
 class ExecutorSettings:
     cursor_speed: str = "fast"          # "deliberate" (2600) | "balanced" (5200) | "fast" | "instant"
-    press_ms: float = 12.0              # key/button down->up hold duration
+    press_ms: float = 1.0               # key/button down->up hold duration
     text_event_ms: float = 0.25         # Skydive default: 0.25ms per char
     instant_paste_threshold: int = 24   # use clipboard paste for strings >= N chars or non-ASCII
     collapse_sleep_max_ms: float = 400.0
@@ -150,6 +150,7 @@ class DesktopExecutor:
                 return
 
         delay = max(0.0, self.settings.text_event_ms / 1000.0)
+        deadline = asyncio.get_running_loop().time()
         for ch in text:
             mapping = CHAR_TO_KEY.get(ch)
             if not mapping:
@@ -162,7 +163,12 @@ class DesktopExecutor:
             if need_shift:
                 await self.client.modifiers(0)
             if delay > 0:
-                await asyncio.sleep(delay)
+                # Pace against an absolute deadline so event-loop wakeup rounding
+                # does not accumulate once per character.
+                deadline += delay
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
 
     async def press_chord(self, keys: list[str] | str, hold_ms: float | None = None) -> None:
         if isinstance(keys, list):
@@ -230,9 +236,12 @@ class DesktopExecutor:
             for i in range(count):
                 await self.client.button(btn, True)
                 self.guard.held_buttons.add(btn)
-                await asyncio.sleep(self.settings.press_ms / 1000.0)
-                await self.client.button(btn, False)
-                self.guard.held_buttons.discard(btn)
+                try:
+                    if self.settings.press_ms > 0:
+                        await asyncio.sleep(self.settings.press_ms / 1000.0)
+                finally:
+                    await self.client.button(btn, False)
+                    self.guard.held_buttons.discard(btn)
                 if i + 1 < count:
                     await asyncio.sleep(0.035)
 
