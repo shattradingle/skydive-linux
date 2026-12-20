@@ -22,27 +22,35 @@ The actual bottleneck for general-purpose computer use is still model inference 
 
 ## Layout
 
-- `native/skydive_wl.c` - persistent Wayland daemon (screencopy, SWAR 3:2/2:1 downscale, in-band cursor drawing, exact pixel-match JPEG cache, virtual pointer/keyboard).
-- `skydive/runtime.py` - shared runtime wiring (daemon client, executor, guard, fence, AX, VFS, timing).
-- `skydive/executor.py` - action dispatch (`move`, `click`, `double_click`, `right_click`, `middle_click`, `drag`, `scroll`, `text`, `paste`, `press`, `hotkey`, `hold`, `release`, `sleep`, `vfs`, `inspect`, `finish`), clipboard paste save/restore, `finally` input release.
-- `skydive/input_guard.py` - yields when human mouse movement is detected; tracks and releases held buttons/keys/modifiers on abort.
-- `skydive/timing.py` - stale-frame fence and stage latency recorder.
-- `skydive/streaming_parser.py` - incremental SSE JSON/NDJSON parser so typing can start before the full response finishes.
-- `skydive/ax_tree.py` - opt-in AT-SPI2 extractor with stable IDs and diffs.
-- `skydive/hypr_ipc.py` & `skydive/window_control.py` - Hyprland IPC, window-scoped capture, fit, and guarded actions.
-- `skydive/pointing.py` & `skydive/tracking.py` - local `llama-server` pointing (GBNF bbox grammar) and optional OpenCV template tracker.
-- `skydive/mcp_server.py` & `skydive/server.py` - stdio MCP server and localhost HTTP/WS daemon (`127.0.0.1:8799`).
-- `skydive/doctor.py` - capability probe (`skydive doctor --json`).
+- `native/skydive_wl.c` - persistent Wayland daemon (screencopy, SWAR 3:2/2:1 downscale, in-band cursor drawing, exact pixel-match JPEG cache, live output geometry/scale/transform tracking, virtual pointer/keyboard).
+- `skydive/contracts.py` - shared v2 action validation, truthful status vocabulary (`verified`, `executed_unverified`, `blocked`, `failed`, `interrupted`, `timed_out`), and fail-fast batch semantics.
+- `skydive/policy.py` - scoped capability policy (launch disabled by default), endpoint-bound credentials, loopback/auth binding guards, and log redaction.
+- `skydive/runtime.py` - shared runtime wiring (daemon client, executor, guard, fence, observations, cross-process desktop ownership lock, AX, VFS, timing).
+- `skydive/executor.py` - action dispatch (including verified `set_value`, `activate`, `ensure_checked`, `wait_until`), complete-command text delivery with clipboard ownership safety, `finally` input release.
+- `skydive/input_guard.py` - yields when human mouse movement is detected and requires explicit resume with a fresh observation; tracks and releases held buttons/keys/modifiers on abort.
+- `skydive/timing.py` - stale-frame fence, opaque `ObservationRegistry`, and bounded stage latency recorder.
+- `skydive/streaming_parser.py` - incremental SSE JSON/NDJSON parser (buffers mutations by default until complete and validated).
+- `skydive/ax_tree.py` - opt-in AT-SPI2 extractor with explicit `Atspi.Text.get_text` exact untrimmed readback, protected-field exclusion, and degenerate-bounds detection.
+- `skydive/hypr_ipc.py` & `skydive/window_control.py` - Hyprland IPC, window-scoped capture, fit, post-focus re-planning, and active-window swap guards.
+- `skydive/pointing.py` & `skydive/tracking.py` - presence-first pointing (`found`/`absent`/`ambiguous`/`error`), AX preference, window-crop remapping, and identity-guarded OpenCV template tracking.
+- `skydive/procedures.py` & `skydive/job_suite.py` - parameterized reusable workflows (zero coordinates/screenshots/values) with drift invalidation and a 6-job headless oracle benchmark suite.
+- `skydive/mcp_server.py` & `skydive/server.py` - stdio MCP server and localhost HTTP/WS daemon (`127.0.0.1:8799`, optional `--allow-remote --auth-token`).
+- `skydive/doctor.py` - capability probe (`skydive doctor --json`) with degraded capability diagnostics.
 
 ## Build and run
 
-System dependencies (Debian/Ubuntu names): `gcc`, `make`, `pkg-config`, `libwayland-dev`, `wayland-protocols`, `libxkbcommon-dev`, `libturbojpeg0-dev`.
+System dependencies (Debian/Ubuntu names): `gcc`, `make`, `pkg-config`, `libwayland-dev`, `wayland-protocols`, `libwayland-bin`, `libxkbcommon-dev`, `libturbojpeg0-dev`.
 
 ```bash
-make -C native
+# Clean parallel build (regenerates Wayland protocols via wayland-scanner)
+make -C native clean && make -C native -j4 all
 
-# Install editable (optional; ./bin/skydive also works directly)
+# Clean editable or wheel install (set SKYDIVE_WL_BIN if invoking outside checkout)
 pip install -e .
+
+# Run display-free unit tests vs headless Sway integration tests
+pytest -q -m "not integration"
+pytest -q -m integration
 
 # Verify compositor protocols, IPC, clipboard, and optional deps
 skydive doctor --json

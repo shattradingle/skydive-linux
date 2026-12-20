@@ -7,11 +7,28 @@ from dataclasses import dataclass
 from typing import Any
 
 from .ax_tree import AXTreeDiffer
+from .contracts import make_batch_result, validate_batch
 from .input_guard import ClickPacing, InputGuard, UserInputConflict
 from .keymap import CHAR_TO_KEY, MOD_SHIFT, SYMBOLIC_HOTKEYS, parse_key_spec
 from .native_client import NativeWaylandClient
+from .policy import SecurityPolicy
 from .timing import AVASTiming, FrameSubmissionFence, monotonic_ms
 from .vfs import TaskVFS
+
+
+class TextInputError(RuntimeError):
+    """Raised when exact text delivery cannot be guaranteed."""
+
+
+def can_type_via_keys(text: str) -> tuple[bool, list[str]]:
+    """Return (all_mappable, unmappable_chars) for US QWERTY virtual-keyboard events."""
+    bad: list[str] = []
+    seen: set[str] = set()
+    for ch in text:
+        if ch not in CHAR_TO_KEY and ch not in seen:
+            seen.add(ch)
+            bad.append(ch)
+    return len(bad) == 0, bad
 
 
 @dataclass
@@ -39,6 +56,7 @@ class DesktopExecutor:
         ax: AXTreeDiffer | None = None,
         vfs: TaskVFS | None = None,
         settings: ExecutorSettings | None = None,
+        policy: SecurityPolicy | None = None,
     ) -> None:
         self.client = client
         self.timing = timing or AVASTiming()
@@ -48,6 +66,7 @@ class DesktopExecutor:
         self.ax = ax or AXTreeDiffer()
         self.vfs = vfs or TaskVFS()
         self.settings = settings or ExecutorSettings()
+        self.policy = policy or SecurityPolicy()
         self.cursor_x: int = client.width // 2
         self.cursor_y: int = client.height // 2
         self._synced_cursor: bool = False
@@ -135,26 +154,34 @@ class DesktopExecutor:
     async def type_text(self, text: str, instant_paste: bool | None = None) -> None:
         if not text:
             return
+        all_mappable, bad_chars = can_type_via_keys(text)
         use_paste = instant_paste
         if use_paste is None:
-            has_non_ascii = any(ch not in CHAR_TO_KEY for ch in text)
-            use_paste = has_non_ascii or (len(text) >= self.settings.instant_paste_threshold)
+            use_paste = (not all_mappable) or (len(text) >= self.settings.instant_paste_threshold)
+
+        if use_paste is False and not all_mappable:
+            preview = ",".join(repr(c) for c in bad_chars[:4])
+            raise TextInputError(f"unmappable_characters: cannot type {preview} via key events")
 
         if use_paste:
             prev_clip = self.client.clipboard_get()
             if self.client.clipboard_set(text):
-                await self.press_chord(["ctrl", "v"])
-                await asyncio.sleep(0.015)
-                if prev_clip is not None:
-                    self.client.clipboard_set(prev_clip)
+                try:
+                    await self.press_chord(["ctrl", "v"])
+                    await asyncio.sleep(0.015)
+                finally:
+                    if prev_clip is not None and self.client.clipboard_get() == text:
+                        self.client.clipboard_set(prev_clip)
                 return
+            if instant_paste is True or not all_mappable:
+                raise TextInputError("clipboard_unavailable: cannot deliver exact text without clipboard")
 
         delay = max(0.0, self.settings.text_event_ms / 1000.0)
         deadline = asyncio.get_running_loop().time()
         for ch in text:
             mapping = CHAR_TO_KEY.get(ch)
             if not mapping:
-                continue
+                raise TextInputError(f"unmappable_characters: {ch!r}")
             code, need_shift = mapping
             if need_shift:
                 await self.client.modifiers(MOD_SHIFT)
@@ -281,6 +308,307 @@ class DesktopExecutor:
             return self.vfs.patch(str(cmd["path"]), str(cmd["old"]), str(cmd["new"]))
         return {"ok": False, "error": f"unknown vfs op: {op}"}
 
+    def _preflight_set_value(
+        self,
+        target_val: str,
+        *,
+        app_filter: str | None,
+        target_name: str | None,
+        element_id: int | None,
+    ) -> tuple[Any | None, dict[str, Any] | None]:
+        def _fail(status: str, error: str) -> dict[str, Any]:
+            return {
+                "ok": False, "status": status, "type": "set_value",
+                "predicate": "exact_value_match", "matched": False,
+                "error": error, "value_length": len(target_val),
+            }
+
+        check_geom = getattr(self.client, "check_supported_geometry", None)
+        if callable(check_geom):
+            g_ok, g_err = check_geom()
+            if not g_ok:
+                return None, _fail("unsupported", g_err)
+
+        rb = self.ax.read_editable_value(
+            app_filter=app_filter, target_name=target_name, element_id=element_id, require_focused=True,
+        )
+        if rb.status == "unavailable":
+            return None, _fail("unsupported", rb.error or "readback_unavailable")
+        if rb.status in ("absent", "ambiguous", "protected"):
+            return None, _fail(rb.status, rb.error or rb.status)
+        if rb.status == "inaccessible" or not rb.editable:
+            return None, _fail("unsupported", rb.error or "target_not_editable")
+        if not rb.focused:
+            return None, _fail("blocked", "target_not_focused")
+        return rb, None
+
+    async def _run_set_value(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        """Verified field replacement contract: observe -> resolve -> guard -> apply -> verify."""
+        target_val = str(cmd["value"])
+        target_name = cmd.get("target") or cmd.get("name")
+        element_id = cmd.get("element_id")
+        app_filter = cmd.get("app")
+        verify_retries = max(1, int(cmd.get("verify_retries", 5)))
+        verify_delay_s = max(0.0, float(cmd.get("verify_poll_ms", 15.0)) / 1000.0)
+
+        await self._guard_check("keyboard")
+        rb, err_res = self._preflight_set_value(
+            target_val, app_filter=app_filter, target_name=target_name, element_id=element_id,
+        )
+        if err_res is not None:
+            return err_res
+        assert rb is not None
+
+        if rb.value == target_val and not rb.truncated:
+            return self._finish_action(t0, {
+                "ok": True, "status": "verified", "type": "set_value",
+                "predicate": "exact_value_match", "matched": True,
+                "skipped_write": True, "attempts": 0,
+                "value_length": len(target_val), "exec_ms": round(monotonic_ms() - t0, 2),
+            })
+
+        await self._guard_check("keyboard")
+        await self.press_chord(["ctrl", "a"])
+        await self.press_chord("backspace")
+        if target_val:
+            try:
+                await self.type_text(target_val, cmd.get("instant_paste"))
+            except TextInputError as exc:
+                return {
+                    "ok": False, "status": "failed", "type": "set_value",
+                    "predicate": "exact_value_match", "matched": False,
+                    "error": str(exc), "value_length": len(target_val),
+                }
+
+        matched = False
+        attempts = 0
+        last_status = "unverified"
+        for attempt in range(1, verify_retries + 1):
+            attempts = attempt
+            post = self.ax.read_editable_value(
+                app_filter=app_filter, target_name=target_name, element_id=element_id, require_focused=False,
+            )
+            last_status = post.status
+            if post.status in ("ok", "empty") and not post.truncated and post.value == target_val:
+                matched = True
+                break
+            if attempt < verify_retries and verify_delay_s > 0:
+                await asyncio.sleep(verify_delay_s)
+
+        dt = round(monotonic_ms() - t0, 2)
+        if matched:
+            return self._finish_action(t0, {
+                "ok": True, "status": "verified", "type": "set_value",
+                "predicate": "exact_value_match", "matched": True,
+                "skipped_write": False, "attempts": attempts,
+                "value_length": len(target_val), "exec_ms": dt,
+            })
+        return {
+            "ok": False, "status": "unverified", "type": "set_value",
+            "predicate": "exact_value_match", "matched": False,
+            "skipped_write": False, "attempts": attempts,
+            "readback_status": last_status, "value_length": len(target_val),
+            "error": "readback_mismatch_or_unverified", "exec_ms": dt,
+        }
+
+    def _find_ax_matches(
+        self,
+        *,
+        target: str | None = None,
+        element_id: int | None = None,
+        app_filter: str | None = None,
+    ) -> list[Any]:
+        self.ax.snapshot_atspi(app_filter=app_filter, disable_diff=True)
+        if element_id is not None:
+            node = self.ax.get_element(int(element_id))
+            return [node] if node is not None else []
+        if not target:
+            return []
+        tl = target.strip().lower()
+        nodes = self.ax.all_nodes()
+        exact = [n for n in nodes if n.name.strip().lower() == tl]
+        if exact:
+            return exact
+        return [n for n in nodes if tl in n.name.strip().lower()]
+
+    def _eval_predicate(self, predicate: str, cmd: dict[str, Any], *, prev_window_addr: str = "") -> bool:
+        pred = predicate.strip().lower()
+        target = cmd.get("target") or cmd.get("name")
+        app_filter = cmd.get("app")
+        if pred == "window_closed":
+            win = self.client.hypr.active_window() if self.client.hypr.available else {}
+            if not win:
+                return True
+            if prev_window_addr:
+                return str(win.get("address") or "") != prev_window_addr
+            return False
+        if pred == "window_focused":
+            win = self.client.hypr.active_window() if self.client.hypr.available else {}
+            if not win or not target:
+                return False
+            tl = str(target).lower()
+            return tl in str(win.get("class") or "").lower() or tl in str(win.get("title") or "").lower()
+        if pred == "ax_node_present":
+            matches = self._find_ax_matches(target=target, element_id=cmd.get("element_id"), app_filter=app_filter)
+            return len(matches) > 0
+        if pred == "ax_node_absent":
+            matches = self._find_ax_matches(target=target, element_id=cmd.get("element_id"), app_filter=app_filter)
+            return len(matches) == 0
+        if pred == "ax_state_contains":
+            want_state = str(cmd.get("state") or "").strip().lower()
+            matches = self._find_ax_matches(target=target, element_id=cmd.get("element_id"), app_filter=app_filter)
+            return len(matches) == 1 and want_state in matches[0].states
+        if pred == "ax_value_equals":
+            want_val = str(cmd.get("value", ""))
+            rb = self.ax.read_editable_value(
+                app_filter=app_filter, target_name=target, element_id=cmd.get("element_id"), require_focused=False,
+            )
+            return rb.status in ("ok", "empty") and not rb.truncated and rb.value == want_val
+        return False
+
+    async def _run_activate(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        target = cmd.get("target") or cmd.get("name")
+        element_id = cmd.get("element_id")
+        app_filter = cmd.get("app")
+        prev_win = self.client.hypr.active_window() if self.client.hypr.available else {}
+        prev_addr = str(prev_win.get("address") or "")
+
+        if target or element_id is not None:
+            matches = self._find_ax_matches(target=target, element_id=element_id, app_filter=app_filter)
+            if not matches:
+                return {"ok": False, "status": "absent", "type": "activate", "error": f"target_absent:{target or element_id}"}
+            if len(matches) > 1:
+                return {"ok": False, "status": "ambiguous", "type": "activate", "match_count": len(matches), "error": f"target_ambiguous:{target}"}
+            node = matches[0]
+            if "disabled" in node.states:
+                return {"ok": False, "status": "blocked", "type": "activate", "error": f"target_disabled:{node.name}"}
+            center = node.center()
+            if center is None:
+                return {"ok": False, "status": "unsupported", "type": "activate", "error": "target_has_no_valid_bounds"}
+            await self._run_click("click", {"x": center[0], "y": center[1], "coord_space": "screen"})
+        elif "x" in cmd and "y" in cmd:
+            await self._run_click("click", cmd)
+        else:
+            return {"ok": False, "status": "failed", "type": "activate", "error": "activate requires target, element_id, or x/y"}
+
+        expect_pred = cmd.get("expect_predicate")
+        if expect_pred:
+            timeout_ms = float(cmd.get("timeout_ms", 500.0))
+            poll_s = max(0.002, float(cmd.get("poll_ms", 15.0)) / 1000.0)
+            deadline = monotonic_ms() + timeout_ms
+            while True:
+                if self._eval_predicate(str(expect_pred), cmd, prev_window_addr=prev_addr):
+                    return self._finish_action(t0, {
+                        "ok": True,
+                        "status": "verified",
+                        "type": "activate",
+                        "predicate": str(expect_pred),
+                        "exec_ms": round(monotonic_ms() - t0, 2),
+                    })
+                if monotonic_ms() >= deadline:
+                    return {
+                        "ok": False,
+                        "status": "unverified",
+                        "type": "activate",
+                        "predicate": str(expect_pred),
+                        "error": f"post_condition_not_met:{expect_pred}",
+                    }
+                await asyncio.sleep(poll_s)
+
+        return self._finish_action(t0, {
+            "ok": True,
+            "status": "executed_unverified",
+            "type": "activate",
+            "exec_ms": round(monotonic_ms() - t0, 2),
+        })
+
+    async def _run_ensure_checked(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        target = cmd.get("target") or cmd.get("name")
+        element_id = cmd.get("element_id")
+        app_filter = cmd.get("app")
+        desired = bool(cmd.get("checked", True))
+
+        matches = self._find_ax_matches(target=target, element_id=element_id, app_filter=app_filter)
+        if not matches:
+            return {"ok": False, "status": "absent", "type": "ensure_checked", "error": f"target_absent:{target or element_id}"}
+        if len(matches) > 1:
+            return {"ok": False, "status": "ambiguous", "type": "ensure_checked", "match_count": len(matches), "error": f"target_ambiguous:{target}"}
+        node = matches[0]
+        if "disabled" in node.states:
+            return {"ok": False, "status": "blocked", "type": "ensure_checked", "error": f"target_disabled:{node.name}"}
+
+        is_checked = "checked" in node.states
+        if is_checked == desired:
+            return self._finish_action(t0, {
+                "ok": True,
+                "status": "verified",
+                "type": "ensure_checked",
+                "checked": desired,
+                "skipped_click": True,
+                "exec_ms": round(monotonic_ms() - t0, 2),
+            })
+
+        center = node.center()
+        if center is None:
+            return {"ok": False, "status": "unsupported", "type": "ensure_checked", "error": "target_has_no_valid_bounds"}
+        await self._run_click("click", {"x": center[0], "y": center[1], "coord_space": "screen"})
+
+        verify_retries = max(1, int(cmd.get("verify_retries", 5)))
+        poll_s = max(0.002, float(cmd.get("verify_poll_ms", 15.0)) / 1000.0)
+        for attempt in range(verify_retries):
+            fresh = self._find_ax_matches(target=target, element_id=element_id, app_filter=app_filter)
+            if len(fresh) == 1 and (("checked" in fresh[0].states) == desired):
+                return self._finish_action(t0, {
+                    "ok": True,
+                    "status": "verified",
+                    "type": "ensure_checked",
+                    "checked": desired,
+                    "skipped_click": False,
+                    "attempts": attempt + 1,
+                    "exec_ms": round(monotonic_ms() - t0, 2),
+                })
+            if attempt + 1 < verify_retries:
+                await asyncio.sleep(poll_s)
+
+        return {
+            "ok": False,
+            "status": "unverified",
+            "type": "ensure_checked",
+            "checked": not desired,
+            "skipped_click": False,
+            "error": "checked_state_did_not_converge",
+        }
+
+    async def _run_wait_until(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        predicate = str(cmd.get("predicate", ""))
+        timeout_ms = float(cmd.get("timeout_ms", 2000.0))
+        poll_s = max(0.002, float(cmd.get("poll_ms", 50.0)) / 1000.0)
+        prev_win = self.client.hypr.active_window() if self.client.hypr.available else {}
+        prev_addr = str(prev_win.get("address") or "")
+        deadline = monotonic_ms() + timeout_ms
+        polls = 0
+        while True:
+            polls += 1
+            if self._eval_predicate(predicate, cmd, prev_window_addr=prev_addr):
+                return self._finish_action(t0, {
+                    "ok": True,
+                    "status": "verified",
+                    "type": "wait_until",
+                    "predicate": predicate,
+                    "polls": polls,
+                    "exec_ms": round(monotonic_ms() - t0, 2),
+                })
+            if monotonic_ms() >= deadline:
+                return {
+                    "ok": False,
+                    "status": "timed_out",
+                    "type": "wait_until",
+                    "predicate": predicate,
+                    "polls": polls,
+                    "error": f"wait_until_timed_out:{predicate}",
+                }
+            await asyncio.sleep(poll_s)
+
     def _finish_action(self, t0: float, res: dict[str, Any]) -> dict[str, Any]:
         self.timing.record("execution", monotonic_ms() - t0)
         self.timing.record_action()
@@ -313,9 +641,12 @@ class DesktopExecutor:
         t0 = monotonic_ms()
         kind = str(cmd.get("type", "")).lower()
 
-        if kind in ("click", "double_click", "right_click", "drag", "confirm"):
-            if not await self.pacing.gate(cmd):
-                return {"ok": False, "cancelled": "click_pacing_rejected"}
+        pol_ok, pol_reason = self.policy.check_action(kind)
+        if not pol_ok:
+            return {"ok": False, "status": "blocked", "type": kind, "error": f"policy_denied:{pol_reason}"}
+
+        if kind in ("click", "double_click", "right_click", "drag", "confirm") and not await self.pacing.gate(cmd):
+            return {"ok": False, "cancelled": "click_pacing_rejected"}
 
         if kind == "move":
             await self._guard_check("pointer")
@@ -339,13 +670,22 @@ class DesktopExecutor:
         elif kind == "text":
             if not cmd.get("_already_streamed"):
                 await self._guard_check("keyboard")
-                await self.type_text(str(cmd.get("text", "")), cmd.get("instant_paste"))
+                try:
+                    await self.type_text(str(cmd.get("text", "")), cmd.get("instant_paste"))
+                except TextInputError as exc:
+                    return {"ok": False, "status": "failed", "type": kind, "error": str(exc)}
         elif kind == "paste":
             await self._guard_check("keyboard")
-            await self.type_text(str(cmd.get("text", "")), instant_paste=True)
+            try:
+                await self.type_text(str(cmd.get("text", "")), instant_paste=True)
+            except TextInputError as exc:
+                return {"ok": False, "status": "failed", "type": kind, "error": str(exc)}
         elif kind == "text_append":
             await self._guard_check("keyboard")
-            await self.type_text(str(cmd.get("text", "")), instant_paste=False)
+            try:
+                await self.type_text(str(cmd.get("text", "")), instant_paste=False)
+            except TextInputError as exc:
+                return {"ok": False, "status": "failed", "type": kind, "error": str(exc)}
         elif kind in ("press", "key"):
             await self._guard_check("keyboard")
             await self.press_chord(str(cmd.get("key", "")), cmd.get("ms"))
@@ -371,6 +711,14 @@ class DesktopExecutor:
             return self._finish_action(t0, self.client.hypr.switch_workspace(cmd.get("workspace", 1)))
         elif kind == "launch":
             return self._finish_action(t0, self.client.hypr.launch(str(cmd.get("command", ""))))
+        elif kind == "set_value":
+            return await self._run_set_value(cmd, t0)
+        elif kind == "activate":
+            return await self._run_activate(cmd, t0)
+        elif kind == "ensure_checked":
+            return await self._run_ensure_checked(cmd, t0)
+        elif kind == "wait_until":
+            return await self._run_wait_until(cmd, t0)
         elif kind == "vfs":
             return self._finish_action(t0, self._run_vfs(cmd))
         elif kind not in ("inspect", "stop", "finish", "confirm"):
@@ -378,3 +726,91 @@ class DesktopExecutor:
 
         dt = monotonic_ms() - t0
         return self._finish_action(t0, {"ok": True, "type": kind, "exec_ms": round(dt, 2)})
+
+    async def execute_batch(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        frame_gen: int | None = None,
+        frame_epoch_ms: int | None = None,
+        coord_space: str | None = None,
+        cursor_speed: str | None = None,
+    ) -> dict[str, Any]:
+        """Preflight all actions then execute fail-fast, reporting exact prefix/suffix."""
+        total = len(actions) if isinstance(actions, list) else 0
+        valid, bad_idx, err = validate_batch(actions)
+        if not valid:
+            return make_batch_result(
+                ok=False,
+                status="failed",
+                results=[],
+                total_actions=total,
+                failed_step=bad_idx,
+                completed_prefix=0,
+                error=f"preflight_failed at step {bad_idx}: {err}",
+            )
+
+        results: list[dict[str, Any]] = []
+        all_verified = total > 0
+        for idx, act in enumerate(actions):
+            try:
+                exec_kwargs: dict[str, Any] = {}
+                if frame_gen is not None:
+                    exec_kwargs["frame_gen"] = frame_gen
+                if frame_epoch_ms is not None:
+                    exec_kwargs["frame_epoch_ms"] = frame_epoch_ms
+                if coord_space is not None:
+                    exec_kwargs["coord_space"] = coord_space
+                if cursor_speed is not None:
+                    exec_kwargs["cursor_speed"] = cursor_speed
+                res = await self.execute(act, **exec_kwargs)
+            except UserInputConflict as exc:
+                msg = str(exc)
+                results.append({"ok": False, "status": "interrupted", "interrupted": True, "error": msg})
+                return make_batch_result(
+                    ok=False,
+                    status="interrupted",
+                    results=results,
+                    total_actions=total,
+                    failed_step=idx,
+                    completed_prefix=idx,
+                    error=msg,
+                    interrupted=True,
+                    reason=msg,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                results.append({"ok": False, "status": "failed", "error": msg})
+                return make_batch_result(
+                    ok=False,
+                    status="failed",
+                    results=results,
+                    total_actions=total,
+                    failed_step=idx,
+                    completed_prefix=idx,
+                    error=msg,
+                )
+            results.append(res)
+            if not res.get("ok"):
+                step_status = str(res.get("status") or ("blocked" if res.get("skipped") or res.get("cancelled") else "failed"))
+                err_msg = str(res.get("error") or res.get("skipped") or res.get("cancelled") or "action_failed")
+                return make_batch_result(
+                    ok=False,
+                    status=step_status,
+                    results=results,
+                    total_actions=total,
+                    failed_step=idx,
+                    completed_prefix=idx,
+                    error=err_msg,
+                )
+            if res.get("status") != "verified":
+                all_verified = False
+
+        final_status = "verified" if all_verified else "executed_unverified"
+        return make_batch_result(
+            ok=True,
+            status=final_status,
+            results=results,
+            total_actions=total,
+            completed_prefix=total,
+        )

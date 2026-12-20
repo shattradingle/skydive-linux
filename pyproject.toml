@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "skydive-linux"
-version = "0.1.0"
+version = "0.2.0"
 description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
 license = "MIT"
 requires-python = ">=3.11"
@@ -9,10 +13,20 @@ dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
 [project.scripts]
 skydive = "skydive.cli:main"
 
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["skydive*"]
+exclude = ["native*", "tests*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: requires a live or headless Wayland wlroots compositor",
+    "tracking: requires optional opencv-python-headless and numpy",
+    "atspi: requires a running AT-SPI2 accessibility registry",
+]
 
 [project.optional-dependencies]
 tracking = ["opencv-python-headless", "numpy"]

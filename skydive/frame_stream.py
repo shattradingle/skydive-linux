@@ -36,8 +36,27 @@ class FrameRingBuffer:
         self._changed = asyncio.Event()
         self._running = False
 
-    def latest(self) -> FrameMeta | None:
-        return self.frames[-1] if self.frames else None
+    def latest(
+        self,
+        *,
+        scale: float | None = None,
+        quality: int | None = None,
+        max_age_ms: float | None = None,
+        generation: int | None = None,
+    ) -> FrameMeta | None:
+        if not self.frames:
+            return None
+        f = self.frames[-1]
+        expected_gen = self.fence.generation if generation is None else generation
+        if f.generation != expected_gen:
+            return None
+        if scale is not None and abs(float(f.req_scale) - float(scale)) > 1e-3:
+            return None
+        if quality is not None and int(f.req_quality) != int(quality):
+            return None
+        if max_age_ms is not None and (monotonic_ms() - f.capture_mono_ms) > max_age_ms:
+            return None
+        return f
 
     async def start(self) -> None:
         if self._running:

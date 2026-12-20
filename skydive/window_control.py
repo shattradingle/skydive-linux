@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from .ax_tree import AXTreeDiffer
+from .contracts import CONTRACT_VERSION
 from .executor import DesktopExecutor
 from .native_client import HyprIPC, NativeWaylandClient
 from .timing import FrameSubmissionFence, monotonic_ms
@@ -78,6 +80,7 @@ def plan_window_actions(
     actions: list[dict[str, Any]],
     coord_space: str = "normalized",
     target_guard: bool = True,
+    ax: AXTreeDiffer | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve every action to concrete global screen coords and validate guard bounds."""
     resolved: list[dict[str, Any]] = []
@@ -85,13 +88,33 @@ def plan_window_actions(
         a = dict(raw)
         atype = str(a.get("type") or "").lower()
         space = a.get("coord_space", coord_space)
-        if atype in {"move", "click", "double_click", "right_click", "middle_click", "scroll"} and "x" in a and "y" in a:
-            sx, sy = resolve_window_xy(win, a["x"], a["y"], space)
+        if atype == "move" and a.get("relative"):
             if target_guard:
-                guard_window_xy(win, sx, sy)
-            a["x"] = sx
-            a["y"] = sy
-            a["coord_space"] = "screen"
+                raise WindowControlError("target_guard refused relative move without resolved window destination")
+        elif atype in {"move", "click", "double_click", "right_click", "middle_click", "scroll"}:
+            if "element_id" in a and a["element_id"] is not None:
+                if ax is None:
+                    if target_guard:
+                        raise WindowControlError("target_guard refused element_id without AX tree to verify bounds")
+                else:
+                    node = ax.get_element(int(a["element_id"]))
+                    center = node.center() if node else None
+                    if center is None:
+                        raise WindowControlError(f"target_guard refused unresolved element_id {a['element_id']}")
+                    if target_guard:
+                        guard_window_xy(win, center[0], center[1])
+                    a.pop("element_id", None)
+                    a["x"], a["y"] = center[0], center[1]
+                    a["coord_space"] = "screen"
+            elif "x" in a and "y" in a:
+                sx, sy = resolve_window_xy(win, a["x"], a["y"], space)
+                if target_guard:
+                    guard_window_xy(win, sx, sy)
+                a["x"] = sx
+                a["y"] = sy
+                a["coord_space"] = "screen"
+            elif target_guard:
+                raise WindowControlError(f"target_guard refused {atype} with omitted coordinates")
         elif atype == "drag":
             if "from" in a and isinstance(a["from"], (list, tuple)) and len(a["from"]) == 2:
                 fx, fy = resolve_window_xy(win, a["from"][0], a["from"][1], space)
@@ -126,7 +149,7 @@ def plan_window_actions(
 class WindowController:
     """High-level window-scoped capture + guarded action runner on top of skydive_wl."""
 
-    def __init__(self, client: NativeWaylandClient | None = None) -> None:
+    def __init__(self, client: Any = None) -> None:
         self.client = client or NativeWaylandClient()
         self.hypr: HyprIPC = self.client.hypr
         self.fence = FrameSubmissionFence()
@@ -307,9 +330,10 @@ class WindowController:
                 await asyncio.sleep(0.05)
                 win = self._require_window(addr)
 
-        plan = plan_window_actions(win, actions, coord_space=coord_space, target_guard=target_guard)
         if dry_run:
+            plan = plan_window_actions(win, actions, coord_space=coord_space, target_guard=target_guard, ax=self.executor.ax)
             return {
+                "contract_version": CONTRACT_VERSION,
                 "ok": True,
                 "dry_run": True,
                 "window": {"address": addr, "class": win.get("class"), "at": win.get("at"), "size": win.get("size")},
@@ -328,10 +352,33 @@ class WindowController:
         elif not visible:
             raise WindowControlError(f"window_not_visible:{reason}")
 
+        # Plan AFTER focus/fit so layout changes triggered by activation are respected.
+        planned_rect = window_rect(win)
+        plan = plan_window_actions(win, actions, coord_space=coord_space, target_guard=target_guard, ax=self.executor.ax)
+
         results: list[dict[str, Any]] = []
+        failed_step: int | None = None
+        failure_error = ""
         try:
-            for step in plan:
-                results.append(await self._run_step(addr, win, step))
+            for idx, step in enumerate(plan):
+                if target_guard and focus:
+                    active_now = self.hypr.active_window()
+                    active_addr = str(active_now.get("address") or "")
+                    if active_addr and active_addr != addr:
+                        failed_step = idx
+                        failure_error = f"focus_lost_or_window_swapped:expected_{addr}_got_{active_addr}"
+                        break
+                    fresh_win = self.hypr.find_window(address=addr)
+                    if not fresh_win or window_rect(fresh_win) != planned_rect:
+                        failed_step = idx
+                        failure_error = "window_moved_or_closed_before_step"
+                        break
+                step_res = await self._run_step(addr, win, step)
+                results.append(step_res)
+                if not step_res.get("ok"):
+                    failed_step = idx
+                    failure_error = str(step_res.get("error") or "step_failed")
+                    break
         finally:
             await self.executor.release_all()
             if restore_focus and prev_addr and prev_addr != addr:
@@ -339,4 +386,26 @@ class WindowController:
                     self.hypr.switch_workspace(prev_ws)
                 self.hypr.focus_window(address=prev_addr)
 
-        return {"ok": True, "dry_run": False, "fit": fit_info, "results": results}
+        if failed_step is not None:
+            return {
+                "contract_version": CONTRACT_VERSION,
+                "ok": False,
+                "status": "blocked" if "focus" in failure_error or "window" in failure_error else "failed",
+                "error": failure_error,
+                "failed_step": failed_step,
+                "completed_prefix": failed_step,
+                "skipped_suffix": max(0, len(plan) - failed_step),
+                "rolled_back": False,
+                "dry_run": False,
+                "fit": fit_info,
+                "results": results,
+            }
+
+        return {
+            "contract_version": CONTRACT_VERSION,
+            "ok": True,
+            "status": "executed_unverified",
+            "dry_run": False,
+            "fit": fit_info,
+            "results": results,
+        }

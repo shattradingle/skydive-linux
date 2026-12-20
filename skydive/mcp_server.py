@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .agent import AgentConfig, SkydiveAgent
+from .contracts import make_batch_result
 from .input_guard import UserInputConflict
 from .runtime import build_runtime
 from .timing import monotonic_ms
@@ -41,11 +42,12 @@ TOOLS = [
     },
     {
         "name": "skydive_batch",
-        "description": "Execute an ordered batch of Skydive actions at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot + AX diff. Supported action types: move, click, double_click, right_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs.",
+        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot + AX diff. Returns contract_version '2' with ok, status (verified|executed_unverified|failed|interrupted|blocked), failed_step, completed_prefix, skipped_suffix, rolled_back=false. Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, wait_until.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "actions": {"type": "array", "items": {"type": "object"}},
+                "observation_id": {"type": "string", "description": "Optional observation_id from skydive_snapshot; batch is rejected if stale or geometry/window changed."},
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "cursor_speed": {"type": "string", "enum": ["fast", "balanced", "deliberate", "instant"], "default": "fast"},
                 "settle_ms": {"type": "number", "description": "Max ms to poll for a screen change. Defaults to 50 for visual actions and 0 for waits, clipboard reads and VFS only."},
@@ -97,6 +99,21 @@ TOOLS = [
                 "max_turns": {"type": "integer", "default": 15},
             },
             "required": ["goal"],
+        },
+    },
+    {
+        "name": "skydive_set_value",
+        "description": "Replace an editable text field's exact value with local AT-SPI readback verification (never presses Enter, never reads password/protected fields, skips write if already exact).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "value": {"type": "string", "description": "Exact untrimmed target string."},
+                "target": {"type": "string", "description": "Optional accessible label/name of the editable field."},
+                "element_id": {"type": "integer", "description": "Optional AX element_id from skydive_ax."},
+                "app": {"type": "string", "description": "Optional AT-SPI application name filter."},
+                "observation_id": {"type": "string", "description": "Optional observation_id to validate before mutating."},
+            },
+            "required": ["value"],
         },
     },
     {
@@ -191,10 +208,14 @@ class SkydiveMCPServer:
         )
         win = self.client.hypr.active_window() if self.client.hypr.available else {}
         ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
+        obs = self._rt.observations.record(frame, window=win or None, ax_revision=getattr(self.ax, "revision", 0))
         meta = {
+            "observation_id": obs.observation_id,
             "frame_id": frame.frame_id,
             "generation": frame.generation,
             "display": [frame.src_width, frame.src_height],
+            "output_scale": frame.output_scale,
+            "output_transform": frame.output_transform,
             "image": [frame.width, frame.height],
             "cursor": [self.executor.cursor_x, self.executor.cursor_y],
             "cap_ms": frame.cap_ms,
@@ -214,26 +235,35 @@ class SkydiveMCPServer:
         batch_space = str(args["coord_space"]) if "coord_space" in args else None
         batch_speed = str(args["cursor_speed"]) if "cursor_speed" in args else None
         actions = args.get("actions", [])
+        obs_id = args.get("observation_id")
+        if obs_id:
+            obs_ok, obs_err = self._rt.validate_observation(str(obs_id))
+            if not obs_ok:
+                payload = make_batch_result(
+                    ok=False,
+                    status="blocked",
+                    results=[],
+                    total_actions=len(actions) if isinstance(actions, list) else 0,
+                    failed_step=0,
+                    completed_prefix=0,
+                    error=obs_err,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(payload)}]}
         prev_hash = self._last_hash if actions else ""
         self._last_hash = ""
-        results = []
-        interrupted: str | None = None
-        for act in actions:
-            try:
-                results.append(await self.executor.execute(act, coord_space=batch_space, cursor_speed=batch_speed))
-            except UserInputConflict as exc:
-                interrupted = str(exc)
-                results.append({"ok": False, "interrupted": True, "error": interrupted})
-                break
-        payload: dict[str, Any] = {"results": results}
-        if interrupted:
-            payload["interrupted"] = True
-            payload["reason"] = interrupted
+        payload = await self.executor.execute_batch(
+            actions,
+            coord_space=batch_space,
+            cursor_speed=batch_speed,
+        )
+        interrupted = bool(payload.get("interrupted"))
         if not args.get("snapshot_after", True):
             return {"content": [{"type": "text", "text": json.dumps(payload)}]}
         quiet_actions = {"wait", "sleep", "clipboard_read", "vfs"}
-        quiet_batch = all(str(act.get("type", "")).lower() in quiet_actions for act in actions)
-        settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted else 50))
+        quiet_batch = isinstance(actions, list) and all(
+            isinstance(act, dict) and str(act.get("type", "")).lower() in quiet_actions for act in actions
+        )
+        settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted or not payload.get("ok") else 50))
         frame = await self._settle_capture(prev_hash, settle_ms)
         payload["frame"] = {
             "frame_id": frame.frame_id,
@@ -310,6 +340,24 @@ class SkydiveMCPServer:
             )
             res = await sub.run(str(args["goal"]))
             self._last_hash = ""
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_set_value":
+            obs_id = args.get("observation_id")
+            if obs_id:
+                obs_ok, obs_err = self._rt.validate_observation(str(obs_id))
+                if not obs_ok:
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "blocked", "type": "set_value", "error": obs_err,
+                    })}]}
+            cmd = {"type": "set_value", "value": str(args["value"])}
+            for k in ("target", "element_id", "app"):
+                if k in args and args[k] is not None:
+                    cmd[k] = args[k]
+            try:
+                res = await self.executor.execute(cmd)
+            except UserInputConflict as exc:
+                res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_timing":

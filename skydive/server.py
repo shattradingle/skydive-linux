@@ -2,28 +2,33 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from . import __version__
+from .contracts import make_batch_result
 from .frame_stream import FrameRingBuffer
 from .input_guard import UserInputConflict
+from .policy import SecurityPolicy, is_allowed_ws_origin
 from .runtime import build_runtime
+from .vfs import TaskVFS
 
 
 class BatchRequest(BaseModel):
     actions: list[dict[str, Any]]
     coord_space: str = "normalized"
     snapshot_after: bool = False
+    observation_id: str | None = None
 
 
 class DaemonState:
-    def __init__(self) -> None:
-        self._rt = build_runtime()
+    def __init__(self, policy: SecurityPolicy | None = None) -> None:
+        self._rt = build_runtime(policy=policy)
         self.client = self._rt.client
         self.timing = self._rt.timing
         self.fence = self._rt.fence
@@ -40,8 +45,19 @@ class DaemonState:
         self.info: dict[str, Any] = {}
 
 
-def create_app(enable_ring: bool = False) -> FastAPI:
-    state = DaemonState()
+def create_app(
+    enable_ring: bool = False,
+    auth_token: str | None = None,
+    policy: SecurityPolicy | None = None,
+) -> FastAPI:
+    state = DaemonState(policy=policy)
+
+    def _check_http_auth(request: Request) -> None:
+        if not auth_token:
+            return
+        hdr = request.headers.get("authorization", "")
+        if not hdr.startswith("Bearer ") or not hmac.compare_digest(hdr[7:], auth_token):
+            raise HTTPException(status_code=401, detail="unauthorized")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -59,12 +75,18 @@ def create_app(enable_ring: bool = False) -> FastAPI:
     app = FastAPI(title="skydive-linux", version=__version__, lifespan=lifespan)
 
     @app.get("/health")
-    async def health() -> dict[str, Any]:
+    async def health(request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
         return {"ok": True, "wayland": state.info, "timing": state.timing.summary()}
 
     @app.get("/frame.jpg")
-    async def get_frame(scale: float = 0.6667, quality: int = 75) -> Response:
-        f = state.ring.latest() if enable_ring else None
+    async def get_frame(request: Request, scale: float = 0.6667, quality: int = 75, max_age_ms: float = 250.0) -> Response:
+        _check_http_auth(request)
+        f = (
+            state.ring.latest(scale=scale, quality=quality, max_age_ms=max_age_ms, generation=state.fence.generation)
+            if enable_ring
+            else None
+        )
         if f is None:
             f = await state.client.capture(
                 frame_id=state.fence.next_frame_id(),
@@ -75,10 +97,13 @@ def create_app(enable_ring: bool = False) -> FastAPI:
                 cursor_y=state.executor.cursor_y,
                 overlay_cursor=False,
             )
+        win = state.client.hypr.active_window() if state.client.hypr.available else None
+        obs = state._rt.observations.record(f, window=win, ax_revision=getattr(state.ax, "revision", 0))
         return Response(
             content=f.jpeg_bytes,
             media_type="image/jpeg",
             headers={
+                "X-Observation-Id": obs.observation_id,
                 "X-Frame-Id": str(f.frame_id),
                 "X-Frame-Gen": str(f.generation),
                 "X-Frame-Hash": f.frame_hash,
@@ -88,24 +113,26 @@ def create_app(enable_ring: bool = False) -> FastAPI:
         )
 
     @app.get("/ax")
-    async def get_ax(app_name: str | None = None, disable_diff: bool = False) -> dict[str, Any]:
+    async def get_ax(request: Request, app_name: str | None = None, disable_diff: bool = False) -> dict[str, Any]:
+        _check_http_auth(request)
         return state.ax.snapshot_atspi(app_filter=app_name, disable_diff=disable_diff)
 
     @app.post("/batch")
-    async def run_batch(req: BatchRequest) -> dict[str, Any]:
-        results = []
-        interrupted: str | None = None
-        for act in req.actions:
-            try:
-                results.append(await state.executor.execute(act, coord_space=req.coord_space))
-            except UserInputConflict as exc:
-                interrupted = str(exc)
-                results.append({"ok": False, "interrupted": True, "error": interrupted})
-                break
-        out: dict[str, Any] = {"ok": interrupted is None, "results": results}
-        if interrupted:
-            out["interrupted"] = True
-            out["reason"] = interrupted
+    async def run_batch(req: BatchRequest, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        if req.observation_id:
+            obs_ok, obs_err = state._rt.validate_observation(req.observation_id)
+            if not obs_ok:
+                return make_batch_result(
+                    ok=False,
+                    status="blocked",
+                    results=[],
+                    total_actions=len(req.actions),
+                    failed_step=0,
+                    completed_prefix=0,
+                    error=obs_err,
+                )
+        out = await state.executor.execute_batch(req.actions, coord_space=req.coord_space)
         if req.snapshot_after:
             f = await state.client.capture(
                 frame_id=state.fence.next_frame_id(),
@@ -125,7 +152,16 @@ def create_app(enable_ring: bool = False) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws_control(ws: WebSocket) -> None:
+        if not is_allowed_ws_origin(ws.headers.get("origin")):
+            await ws.close(code=4403, reason="disallowed_origin")
+            return
+        if auth_token:
+            hdr = ws.headers.get("authorization", "")
+            if not hdr.startswith("Bearer ") or not hmac.compare_digest(hdr[7:], auth_token):
+                await ws.close(code=4401, reason="unauthorized")
+                return
         await ws.accept()
+        session_vfs = TaskVFS()
         try:
             while True:
                 raw = await ws.receive_text()
@@ -145,9 +181,12 @@ def create_app(enable_ring: bool = False) -> FastAPI:
                         cursor_y=state.executor.cursor_y,
                         overlay_cursor=False,
                     )
+                    win = state.client.hypr.active_window() if state.client.hypr.available else None
+                    obs = state._rt.observations.record(f, window=win, ax_revision=getattr(state.ax, "revision", 0))
                     await ws.send_json({
                         "envelope": "skydive_v1_event",
                         "op": "frame",
+                        "observation_id": obs.observation_id,
                         "frame_id": f.frame_id,
                         "gen": f.generation,
                         "input_video_capture_ntp_ms": f.capture_epoch_ms,
@@ -157,14 +196,31 @@ def create_app(enable_ring: bool = False) -> FastAPI:
                         "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
                     })
                 elif op == "action":
+                    obs_id = msg.get("observation_id")
+                    if obs_id:
+                        obs_ok, obs_err = state._rt.validate_observation(str(obs_id))
+                        if not obs_ok:
+                            await ws.send_json({
+                                "envelope": "skydive_v1_event",
+                                "op": "computer.command.results",
+                                "result": {"ok": False, "status": "blocked", "error": obs_err},
+                            })
+                            continue
+                    cmd = msg.get("command") or {}
+                    prev_vfs = state.executor.vfs
+                    state.executor.vfs = session_vfs
                     try:
-                        res = await state.executor.execute(msg.get("command") or {})
+                        res = await state.executor.execute(cmd)
                     except UserInputConflict as exc:
-                        res = {"ok": False, "interrupted": True, "error": str(exc)}
+                        res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
+                    finally:
+                        state.executor.vfs = prev_vfs
                     await ws.send_json({"envelope": "skydive_v1_event", "op": "computer.command.results", "result": res})
                 elif op == "timing":
                     await ws.send_json({"envelope": "skydive_v1_event", "op": "telemetry.frame", "timing": state.timing.summary()})
         except WebSocketDisconnect:
             pass
+        finally:
+            await state.executor.release_all()
 
     return app

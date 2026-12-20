@@ -5,7 +5,6 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -18,7 +17,7 @@ from skydive.input_guard import ClickPacing, InputGuard, QuietPeriods, UserInput
 from skydive.keymap import MOD_CTRL, MOD_SHIFT, parse_key_spec
 from skydive.native_client import NativeWaylandClient
 from skydive.streaming_parser import StreamingCommandParser
-from skydive.timing import AVASTiming, FrameSubmissionFence
+from skydive.timing import FrameSubmissionFence
 from skydive.vfs import TaskVFS
 
 
@@ -192,6 +191,7 @@ async def test_executor_actions_guard_and_click_pacing():
     assert rej["cancelled"] == "click_pacing_rejected"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_live_wayland_capture_and_mcp_handshake():
     client = NativeWaylandClient()
@@ -242,12 +242,13 @@ async def test_live_wayland_capture_and_mcp_handshake():
                 assert len(content[1]["data"]) > 1000
             elif req["id"] == 5:
                 data = json.loads(resp["result"]["content"][0]["text"])
-                assert data["display"] == [1920, 1080] and isinstance(data["windows"], list)
+                assert data["display"] == [client.width, client.height] and isinstance(data["windows"], list)
     finally:
         proc.terminate()
         await proc.wait()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_live_frame_ring_buffer_and_http_daemon():
     from fastapi.testclient import TestClient

@@ -144,6 +144,8 @@ async def cmd_run(args: argparse.Namespace) -> None:
     agent = SkydiveAgent(config=cfg)
     res = await agent.run(args.goal, on_event=lambda e: print(json.dumps(e), file=sys.stderr))
     print(json.dumps(res, indent=2))
+    if not res.get("ok"):
+        raise SystemExit(1)
 
 
 async def cmd_win(args: argparse.Namespace) -> None:
@@ -242,6 +244,8 @@ def main(argv: list[str] | None = None) -> None:
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8799)
     sv.add_argument("--ring", action="store_true", help="Enable background 15 FPS ring buffer")
+    sv.add_argument("--allow-remote", action="store_true", help="Explicitly allow binding non-loopback host (requires --auth-token)")
+    sv.add_argument("--auth-token", default="", help="Bearer auth token (or set SKYDIVE_AUTH_TOKEN)")
 
     args = p.parse_args(argv)
     if args.cmd == "bench":
@@ -259,9 +263,19 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "win":
         asyncio.run(cmd_win(args))
     elif args.cmd == "serve":
+        import os
         import uvicorn
+        from .policy import validate_serve_binding
         from .server import create_app
-        uvicorn.run(create_app(enable_ring=args.ring), host=args.host, port=args.port, log_level="warning")
+
+        token = args.auth_token or os.environ.get("SKYDIVE_AUTH_TOKEN", "")
+        validate_serve_binding(args.host, allow_remote=args.allow_remote, auth_token=token)
+        uvicorn.run(
+            create_app(enable_ring=args.ring, auth_token=token or None),
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+        )
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  build-and-test:
+  unit-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,21 +15,74 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config \
-            libwayland-dev wayland-protocols \
+            libwayland-dev wayland-protocols libwayland-bin \
             libxkbcommon-dev libturbojpeg0-dev
 
-      - name: Build native Wayland daemon (-Werror)
-        run: make -C native clean all
+      - name: Build native Wayland daemon from clean tree (-Werror, parallel)
+        run: make -C native clean && make -C native -j4 all
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Python package and test deps
+      - name: Install editable and build wheel cleanly
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir /tmp/dist
+          python -m pip install -e ".[bench,tracking]" pytest pytest-asyncio
+
+      - name: Verify CLI outside checkout
+        run: (cd /tmp && skydive --help >/dev/null)
+
+      - name: Run display-free unit test suite
+        run: pytest -q -m "not integration"
+
+  integration-sway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Wayland, headless Sway, AT-SPI, and test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxkbcommon-dev libturbojpeg0-dev \
+            sway wl-clipboard dbus-x11 at-spi2-core zenity \
+            python3-gi gir1.2-atspi-2.0
+
+      - name: Build native Wayland daemon
+        run: make -C native clean && make -C native -j4 all
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with tracking and bench extras
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[bench]" pytest pytest-asyncio
+          python -m pip install -e ".[bench,tracking]" pytest pytest-asyncio
 
-      - name: Run test suite
-        run: pytest -q
+      - name: Run integration suite under private headless Sway (1920x1080 and 1280x720)
+        run: |
+          for RES in "1920x1080" "1280x720"; do
+            echo "=== Testing headless Sway at $RES ==="
+            CFG=$(mktemp)
+            echo "output HEADLESS-1 resolution $RES" > "$CFG"
+            XDG_RUNTIME_DIR=$(mktemp -d)
+            export XDG_RUNTIME_DIR
+            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$CFG" &
+            SWAY_PID=$!
+            for _ in $(seq 1 50); do
+              SOCK=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -n1 || true)
+              [ -n "$SOCK" ] && break
+              sleep 0.1
+            done
+            WAYLAND_DISPLAY=$(basename "$SOCK") dbus-run-session -- pytest -q -m integration
+            kill "$SWAY_PID" 2>/dev/null || true
+            wait "$SWAY_PID" 2>/dev/null || true
+            rm -rf "$XDG_RUNTIME_DIR" "$CFG"
+          done

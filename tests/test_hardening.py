@@ -195,6 +195,7 @@ async def test_mcp_last_hash_tracks_scale_and_quality():
     assert server._settle_capture.await_args.args[0] == "h1"
 
 
+@pytest.mark.integration
 def test_http_daemon_ws_invalid_json_and_non_mutating_batch():
     app = create_app(enable_ring=False)
     with TestClient(app) as tc:
@@ -235,6 +236,7 @@ def test_streaming_parser_ignores_nested_type_text():
     assert len(ready) == 1 and ready[0]["type"] == "vfs"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_native_daemon_rejects_malformed_commands_and_handles_huge_region():
     proc = await asyncio.create_subprocess_exec(
@@ -316,6 +318,7 @@ async def test_mcp_subtask_reuses_runtime_and_clears_last_hash(monkeypatch):
     from skydive.mcp_server import SkydiveMCPServer
 
     srv = SkydiveMCPServer()
+    srv._ensure_started = AsyncMock()
     srv._last_hash = "deadbeef"
     captured = {}
 

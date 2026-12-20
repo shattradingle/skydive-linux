@@ -88,19 +88,23 @@ class TargetTemplate:
 class TrackedTarget:
     """One model selection followed by fresh, single-use visual click proposals."""
 
-    def __init__(self, frame, point, radius=16):
+    def __init__(self, frame, point, radius=16, *, window_id: str | None = None):
         self.point = point
         self._template = TargetTemplate(frame.jpeg_bytes, *point, radius=radius)
         self._generation = frame.generation
         self._geometry = frame.src_width, frame.src_height
+        self._output_scale = getattr(frame, "output_scale", 1)
+        self._output_transform = getattr(frame, "output_transform", 0)
+        self._window_id = window_id
         self._last_id = frame.frame_id
         self._last_hash = None
+        self.needs_reacquire: bool = False
 
     @classmethod
-    async def acquire(cls, frame, description, radius=16):
+    async def acquire(cls, frame, description, radius=16, *, window_id: str | None = None):
         from .pointing import locate_target
         point = await locate_target(frame.jpeg_bytes, description)
-        return cls(frame, point, radius)
+        return cls(frame, point, radius, window_id=window_id)
 
     @staticmethod
     async def capture(agent):
@@ -112,16 +116,24 @@ class TrackedTarget:
         return await agent.client.capture(agent.fence.next_frame_id(), agent.fence.generation,
                                           scale=.5, quality=86, overlay_cursor=False)
 
-    def propose(self, frame):
-        """Require a new capture and a changed display after each proposal."""
-        if (frame.generation != self._generation or
-                (frame.src_width, frame.src_height) != self._geometry or
-                frame.frame_id <= self._last_id or not frame.frame_hash or
-                frame.frame_hash == self._last_hash):
+    def propose(self, frame, *, window_id: str | None = None):
+        """Require a new capture, unchanged geometry/output/window identity, and changed display."""
+        if (
+            frame.generation != self._generation
+            or (frame.src_width, frame.src_height) != self._geometry
+            or getattr(frame, "output_scale", 1) != self._output_scale
+            or getattr(frame, "output_transform", 0) != self._output_transform
+            or (self._window_id is not None and window_id is not None and window_id != self._window_id)
+        ):
+            self.needs_reacquire = True
+            return None
+        if frame.frame_id <= self._last_id or not frame.frame_hash or frame.frame_hash == self._last_hash:
             return None
         self._last_id = frame.frame_id
         point = self._template.find(frame.jpeg_bytes)
         if point is None:
+            self.needs_reacquire = True
             return None
+        self.needs_reacquire = False
         self._last_hash = frame.frame_hash
         return dict(type="click", x=point[0], y=point[1])

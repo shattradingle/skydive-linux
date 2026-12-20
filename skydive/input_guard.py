@@ -42,6 +42,8 @@ class InputGuard:
     held_keys: set[int] = field(default_factory=set)
     held_mods: int = 0
     last_human_event_ms: float = 0.0
+    takeover_active: bool = False
+    last_resumed_observation_id: str = ""
     enabled: bool = True
 
     def mark_synthetic_cursor(self, x: int, y: int) -> None:
@@ -58,8 +60,19 @@ class InputGuard:
         dy = abs(actual_pos[1] - self.expected_cursor[1])
         if dx > self.quiet.drift_px or dy > self.quiet.drift_px:
             self.mark_human_activity()
+            self.takeover_active = True
             return True
         return False
+
+    def resume_after_takeover(self, actual_pos: tuple[int, int] | None, observation_id: str) -> None:
+        """Explicitly resume control against a fresh observation and synchronized cursor."""
+        if not observation_id:
+            raise ValueError("resume_after_takeover requires a fresh observation_id")
+        self.takeover_active = False
+        self.last_human_event_ms = 0.0
+        self.last_resumed_observation_id = observation_id
+        if actual_pos is not None:
+            self.expected_cursor = (int(actual_pos[0]), int(actual_pos[1]))
 
     def is_in_quiet_period(self, kind: str = "pointer") -> bool:
         if not self.enabled or self.last_human_event_ms <= 0:
@@ -72,6 +85,10 @@ class InputGuard:
         return (monotonic_ms() - self.last_human_event_ms) < window
 
     def check_or_raise(self, actual_pos: tuple[int, int] | None, kind: str = "pointer") -> None:
+        if not self.enabled:
+            return
+        if self.takeover_active:
+            raise UserInputConflict("Human takeover active; explicit resume with fresh observation required")
         if self.check_cursor_drift(actual_pos):
             raise UserInputConflict("Human moved pointer; yielding control")
         if self.is_in_quiet_period(kind):

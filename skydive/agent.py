@@ -18,9 +18,10 @@ from typing import Any
 
 import httpx
 
+from .contracts import CONTRACT_VERSION, validate_action
 from .executor import ExecutorSettings
-
 from .input_guard import ClickPacing, UserInputConflict
+from .policy import resolve_api_key, validate_api_endpoint
 from .runtime import SkydiveRuntime, build_runtime
 from .streaming_parser import StreamingCommandParser
 from .timing import FrameMeta, monotonic_ms
@@ -40,6 +41,10 @@ Available actions:
 {"type":"drag","from":[100,100],"to":[400,400]}
 {"type":"scroll","x":500,"y":500,"dx":0,"dy":-3}
 {"type":"text","text":"hello world"}
+{"type":"set_value","value":"exact field value"}  (replaces focused editable field and verifies exact value via AT-SPI before any Enter)
+{"type":"activate","target":"Apply","expect_predicate":"window_closed"}  (clicks unique enabled control and optionally verifies predicate)
+{"type":"ensure_checked","target":"Enable option","checked":true}  (idempotent verified checkbox toggle)
+{"type":"wait_until","predicate":"ax_node_present","target":"Save","timeout_ms":2000}
 {"type":"press","key":"enter"}
 {"type":"hotkey","name":"addressBar"}
 {"type":"hotkey","key":"ctrl+l"}
@@ -67,19 +72,19 @@ class AgentConfig:
     settle_max_ms: float = 50.0
     include_ax: bool = False
     allow_ax_inspect: bool = True
-    live_text_streaming: bool = True
+    live_text_streaming: bool = False
     history_window: int = 6
+    stall_limit: int = 3
+    max_replans: int = 1
+    allowed_api_hosts: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.api_base:
             self.api_base = os.environ.get("SKYDIVE_API_BASE", "http://127.0.0.1:8795/v1")
-        if not self.api_key:
-            self.api_key = (
-                os.environ.get("SKYDIVE_API_KEY")
-                or os.environ.get("OPENROUTER_API_KEY")
-                or os.environ.get("OPENAI_API_KEY")
-                or "local"
-            )
+        self.api_key = resolve_api_key(self.api_base, self.api_key)
+        ep_ok, ep_err = validate_api_endpoint(self.api_base, self.allowed_api_hosts)
+        if not ep_ok:
+            raise ValueError(ep_err)
 
 
 class SkydiveAgent:
@@ -192,7 +197,12 @@ class SkydiveAgent:
         inspect_cmd = None
         stop_now = False
         interrupted = False
+        failed_status = ""
+        failed_reason = ""
+        failed_cmd_type = ""
+        failed_irreversible = False
         finished_reason = ""
+        verified_any = False
         first_tok_recorded = False
         first_action = True
         t_send = monotonic_ms()
@@ -239,7 +249,18 @@ class SkydiveAgent:
 
                     updates = parser.feed(delta_txt)
                     for index, upd in enumerate(updates):
+                        if upd.op == "begin":
+                            if on_event:
+                                on_event({"turn": turn, "event": "command_begin", "command_id": upd.command_id})
+                            continue
+                        if upd.op == "cancelled":
+                            if on_event:
+                                on_event({"turn": turn, "event": "command_cancelled", "command_id": upd.command_id})
+                            continue
                         if upd.op not in ("ready", "delta"):
+                            continue
+                        # Buffer mutating commands until complete and validated; never dispatch raw deltas.
+                        if upd.op == "delta":
                             continue
                         # Drain native IPC before another action; cancelling a half-read JPEG corrupts framing.
                         if pending is not None:
@@ -256,6 +277,13 @@ class SkydiveAgent:
                         else:
                             continue
                         ctype = str(cmd.get("type", "")).lower()
+                        valid_cmd, val_err = validate_action(cmd)
+                        if not valid_cmd:
+                            turn_results.append({"ok": False, "status": "failed", "type": ctype, "error": val_err})
+                            failed_status = "failed"
+                            failed_reason = val_err
+                            stop_now = True
+                            break
                         if ctype in ("finish", "stop"):
                             finished_reason = str(cmd.get("reason", "finished"))
                             stop_now = True
@@ -265,7 +293,9 @@ class SkydiveAgent:
                             turn_results.append({"ok": True, "type": "inspect"})
                             break
                         if "element_id" in cmd and not ax_text:
-                            turn_results.append({"ok": False, "error": "Request fresh AX data first"})
+                            turn_results.append({"ok": False, "status": "blocked", "error": "Request fresh AX data first"})
+                            failed_status = "blocked"
+                            failed_reason = "missing_ax_snapshot"
                             break
                         if first_action:
                             self.timing.record("sendToFirstAction", monotonic_ms() - t_send)
@@ -280,6 +310,25 @@ class SkydiveAgent:
                             break
                         if upd.op == "ready":
                             turn_results.append(res)
+                            if not res.get("ok"):
+                                failed_status = str(
+                                    res.get("status")
+                                    or ("blocked" if res.get("skipped") or res.get("cancelled") else "failed")
+                                )
+                                failed_reason = str(
+                                    res.get("error") or res.get("skipped") or res.get("cancelled") or "action_failed"
+                                )
+                                failed_cmd_type = ctype
+                                failed_irreversible = bool(
+                                    cmd.get("irreversible")
+                                    or ctype in ("launch",)
+                                    or (ctype in ("press", "key") and str(cmd.get("key", "")).lower() in ("enter", "return"))
+                                    or "policy_denied" in failed_reason
+                                )
+                                stop_now = True
+                                break
+                            if res.get("status") == "verified":
+                                verified_any = True
                             if (index == len(updates) - 1 and turn < self.config.max_turns
                                     and ctype not in ("wait", "sleep", "vfs")):
                                 pending = asyncio.create_task(self.capture_frame())
@@ -295,6 +344,11 @@ class SkydiveAgent:
             "inspect_cmd": inspect_cmd,
             "stop_now": stop_now,
             "interrupted": interrupted,
+            "failed_status": failed_status,
+            "failed_reason": failed_reason,
+            "failed_cmd_type": failed_cmd_type,
+            "failed_irreversible": failed_irreversible,
+            "verified_any": verified_any,
             "finished_reason": finished_reason,
         }
 
@@ -307,6 +361,14 @@ class SkydiveAgent:
         last_results: list[dict[str, Any]] = []
         finished_reason = ""
         interrupted = False
+        failed_status = ""
+        failed_reason = ""
+        verified_any = False
+        replan_count = 0
+        attempts = 0
+        repeated_unchanged = 0
+        prev_sig: tuple[str, int] | None = None
+        last_checked_state: dict[str, Any] = {}
         pending: asyncio.Task | None = None
         detail = ""
         request_ax = False
@@ -314,11 +376,19 @@ class SkydiveAgent:
             frame = await self.capture_frame()
             async with httpx.AsyncClient(timeout=60.0) as http:
                 for turn in range(1, self.config.max_turns + 1):
+                    attempts = turn
                     ax_text = ""
                     if self.config.include_ax or request_ax:
                         ax_snap = self.ax.snapshot_atspi(disable_diff=(turn == 1 or request_ax))
                         ax_text = ax_snap.get("text", "")
                     request_ax = False
+                    last_checked_state = {
+                        "turn": turn,
+                        "frame_id": frame.frame_id,
+                        "frame_hash": frame.frame_hash,
+                        "generation": frame.generation,
+                        "ax_revision": getattr(self.ax, "revision", 0),
+                    }
                     user_content = self._build_turn_user_content(goal, frame, turn, last_results, ax_text, detail)
                     start = max(1, len(history) - self.config.history_window * 2)
                     turn_msgs = [history[0], *history[start:], {"role": "user", "content": user_content}]
@@ -329,11 +399,33 @@ class SkydiveAgent:
                     stop_now = outcome["stop_now"]
                     interrupted = outcome["interrupted"]
                     finished_reason = outcome["finished_reason"]
+                    failed_status = outcome["failed_status"]
+                    failed_reason = outcome["failed_reason"]
+                    if outcome["verified_any"]:
+                        verified_any = True
 
                     # Keep history text-only instead of retaining old base64 screenshots.
                     history.append({"role": "user", "content": f"[Turn {turn} frame {frame.frame_id}]"})
                     history.append({"role": "assistant", "content": outcome["raw"]})
                     last_results = outcome["results"]
+
+                    # Allow at most one automatic replan on a recoverable, non-irreversible failure.
+                    recoverable_fail = (
+                        bool(failed_status)
+                        and not interrupted
+                        and not outcome.get("failed_irreversible", False)
+                        and (
+                            failed_status in ("absent", "unverified")
+                            or "stale" in failed_reason
+                            or "focus" in failed_reason
+                            or "timed_out" in failed_status
+                        )
+                    )
+                    if recoverable_fail and replan_count < self.config.max_replans and turn < self.config.max_turns:
+                        replan_count += 1
+                        failed_status = ""
+                        failed_reason = ""
+                        stop_now = False
 
                     if stop_now or turn == self.config.max_turns:
                         break
@@ -351,10 +443,50 @@ class SkydiveAgent:
                         frame = await self.settle_after_action(baseline, first)
                         detail = ""
 
+                    sig = (frame.frame_hash, getattr(self.ax, "revision", 0))
+                    if sig == prev_sig and not outcome["verified_any"] and inspect_cmd is None:
+                        repeated_unchanged += 1
+                    else:
+                        repeated_unchanged = 0
+                    prev_sig = sig
+                    if self.config.stall_limit > 0 and repeated_unchanged >= self.config.stall_limit:
+                        failed_status = "blocked"
+                        failed_reason = "stalled_unchanged_state"
+                        break
+
+            if interrupted:
+                status = "interrupted"
+                ok = False
+                finished = False
+                reason = finished_reason or "interrupted"
+            elif failed_status:
+                status = failed_status
+                ok = False
+                finished = False
+                reason = failed_reason or failed_status
+            elif finished_reason:
+                status = "verified" if verified_any else "executed_unverified"
+                ok = True
+                finished = True
+                reason = finished_reason
+            else:
+                status = "timed_out"
+                ok = False
+                finished = False
+                reason = "max_turns_reached"
+
             return {
-                "ok": not interrupted,
-                "finished": bool(finished_reason) and not interrupted,
-                "reason": finished_reason or "max_turns_reached",
+                "contract_version": CONTRACT_VERSION,
+                "ok": ok,
+                "finished": finished,
+                "verified": status == "verified",
+                "status": status,
+                "reason": reason,
+                "blocker": "" if ok else reason,
+                "attempts": attempts,
+                "replan_count": replan_count,
+                "last_checked_state": last_checked_state,
+                "last_results": last_results,
                 "timing": self.timing.summary(),
                 "vfs_files": self.vfs.list(),
             }

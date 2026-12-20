@@ -35,7 +35,7 @@ class StreamingCommandParser:
     - Live streaming `"text"` field extraction so typing begins before the closing `}`!
     """
 
-    def __init__(self, enable_live_text_deltas: bool = True) -> None:
+    def __init__(self, enable_live_text_deltas: bool = False) -> None:
         self.enable_live_text_deltas = enable_live_text_deltas
         self._in_obj: bool = False
         self._depth: int = 0

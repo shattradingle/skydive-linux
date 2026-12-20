@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +70,12 @@ typedef struct {
 
     uint32_t out_w;
     uint32_t out_h;
+    int32_t out_x;
+    int32_t out_y;
+    int32_t out_scale;
+    int32_t out_transform;
+    char out_name[64];
+    uint64_t geom_seq;
 
     /* Reused SHM capture buffer */
     int shm_fd;
@@ -98,26 +105,76 @@ typedef struct {
     tjhandle tj;
 } AppState;
 
+static void invalidate_jpeg_cache(AppState *st) {
+    if (st->cache.jpeg) {
+        tjFree(st->cache.jpeg);
+        st->cache.jpeg = NULL;
+        st->cache.jpeg_size = 0;
+    }
+    st->cache.w = 0;
+    st->cache.h = 0;
+}
+
 /* ---------- wl_output listener ---------- */
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y,
                          int32_t pw, int32_t ph, int32_t sub, const char *mk,
                          const char *md, int32_t tr) {
-    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph;
-    (void)sub; (void)mk; (void)md; (void)tr;
+    (void)o; (void)pw; (void)ph; (void)sub; (void)mk; (void)md;
+    AppState *st = (AppState *)d;
+    if (st->out_x != x || st->out_y != y || st->out_transform != tr) {
+        st->out_x = x;
+        st->out_y = y;
+        st->out_transform = tr;
+        st->geom_seq++;
+        invalidate_jpeg_cache(st);
+    }
 }
 static void out_mode(void *d, struct wl_output *o, uint32_t flags,
                      int32_t w, int32_t h, int32_t refresh) {
     (void)o; (void)refresh;
     AppState *st = (AppState *)d;
     if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0) {
-        st->out_w = (uint32_t)w;
-        st->out_h = (uint32_t)h;
+        if (st->out_w != (uint32_t)w || st->out_h != (uint32_t)h) {
+            st->out_w = (uint32_t)w;
+            st->out_h = (uint32_t)h;
+            st->geom_seq++;
+            invalidate_jpeg_cache(st);
+        }
     }
 }
 static void out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
-static void out_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
-static void out_name(void *d, struct wl_output *o, const char *n) { (void)d; (void)o; (void)n; }
+static void out_scale(void *d, struct wl_output *o, int32_t f) {
+    (void)o;
+    AppState *st = (AppState *)d;
+    if (f > 0 && st->out_scale != f) {
+        st->out_scale = f;
+        st->geom_seq++;
+        invalidate_jpeg_cache(st);
+    }
+}
+static void out_name(void *d, struct wl_output *o, const char *n) {
+    (void)o;
+    AppState *st = (AppState *)d;
+    if (n && strncmp(st->out_name, n, sizeof(st->out_name) - 1) != 0) {
+        snprintf(st->out_name, sizeof(st->out_name), "%s", n);
+        st->geom_seq++;
+    }
+}
 static void out_desc(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
+
+static void poll_wayland_events(AppState *st) {
+    if (!st->display) return;
+    wl_display_dispatch_pending(st->display);
+    if (wl_display_prepare_read(st->display) == 0) {
+        struct pollfd pfd = { .fd = wl_display_get_fd(st->display), .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+            wl_display_read_events(st->display);
+            wl_display_dispatch_pending(st->display);
+        } else {
+            wl_display_cancel_read(st->display);
+        }
+    }
+}
 
 static const struct wl_output_listener output_listener = {
     .geometry = out_geometry,
@@ -565,8 +622,10 @@ static void handle_capture(AppState *st, double scale, int quality, int cur_x, i
     if (!compress_with_cache(st, dw, dh, 0, 0, false, tj_pf, quality, need)) return;
     uint64_t t2 = now_us();
     printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
+           "\"scale\":%d,\"transform\":%d,\"output\":\"%s\",\"geom_seq\":%" PRIu64 ","
            "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
            dw, dh, sw, sh, st->out_w, st->out_h,
+           st->out_scale, st->out_transform, st->out_name, st->geom_seq,
            cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, st->cache.jpeg_size);
     fwrite(st->cache.jpeg, 1, st->cache.jpeg_size, stdout);
     fflush(stdout);
@@ -625,8 +684,10 @@ static void handle_capture_region(AppState *st, int rx, int ry, int rw, int rh,
     if (!compress_with_cache(st, dw, dh, rx, ry, true, tj_pf, quality, need)) return;
     uint64_t t2 = now_us();
     printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"rx\":%d,\"ry\":%d,\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
+           "\"scale\":%d,\"transform\":%d,\"output\":\"%s\",\"geom_seq\":%" PRIu64 ","
            "\"ts_ms\":%" PRIu64 ",\"cap_ms\":%.2f,\"enc_ms\":%.2f,\"hash\":\"%016" PRIx64 "\",\"bytes\":%lu}\n",
            dw, dh, rx, ry, sw, sh, st->out_w, st->out_h,
+           st->out_scale, st->out_transform, st->out_name, st->geom_seq,
            cap_epoch, (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, fhash, st->cache.jpeg_size);
     fwrite(st->cache.jpeg, 1, st->cache.jpeg_size, stdout);
     fflush(stdout);
@@ -666,6 +727,8 @@ int main(void) {
     AppState st;
     memset(&st, 0, sizeof(st));
     st.shm_fd = -1;
+    st.out_scale = 1;
+    st.geom_seq = 1;
 
     st.display = wl_display_connect(NULL);
     if (!st.display) {
@@ -697,13 +760,16 @@ int main(void) {
         if (n == 0) continue;
 
         if (strcmp(line, "PING") == 0) {
-            printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"has_screencopy\":%s,\"has_pointer\":%s,\"has_keyboard\":%s}\n",
-                   st.out_w, st.out_h,
+            poll_wayland_events(&st);
+            printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"scale\":%d,\"transform\":%d,\"output\":\"%s\","
+                   "\"geom_seq\":%" PRIu64 ",\"has_screencopy\":%s,\"has_pointer\":%s,\"has_keyboard\":%s}\n",
+                   st.out_w, st.out_h, st.out_scale, st.out_transform, st.out_name, st.geom_seq,
                    st.screencopy_mgr ? "true" : "false",
                    st.vptr ? "true" : "false",
                    st.vkbd ? "true" : "false");
             fflush(stdout);
         } else if (strncmp(line, "CAP_REGION ", 11) == 0) {
+            poll_wayland_events(&st);
             int rx = 0, ry = 0, rw = 640, rh = 360, quality = 85, cx = -1, cy = -1, ov = 0;
             if (sscanf(line + 11, "%d %d %d %d %d %d %d %d", &rx, &ry, &rw, &rh, &quality, &cx, &cy, &ov) < 4) {
                 reply_error("bad_cap_region_args");
@@ -711,6 +777,7 @@ int main(void) {
             }
             handle_capture_region(&st, rx, ry, rw, rh, quality, cx, cy, ov);
         } else if (strcmp(line, "CAP") == 0 || strncmp(line, "CAP ", 4) == 0) {
+            poll_wayland_events(&st);
             double scale = 0.6667;
             int quality = 75, cx = -1, cy = -1, ov = 1;
             if (line[3] == ' ') {
