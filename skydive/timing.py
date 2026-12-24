@@ -155,6 +155,8 @@ class ObservationRegistry:
         current_window: dict[str, Any] | None = None,
         current_geometry: tuple[int, int, int, int] | None = None,
         max_age_ms: float | None = None,
+        current_ax_revision: int | None = None,
+        require_title: bool = False,
     ) -> tuple[bool, str]:
         obs = self._entries.get(observation_id)
         if obs is None:
@@ -167,13 +169,22 @@ class ObservationRegistry:
             cw, ch, cscale, ctrans = current_geometry
             if (obs.src_width, obs.src_height, obs.output_scale, obs.output_transform) != (cw, ch, cscale, ctrans):
                 return False, "geometry_changed"
-        if obs.window_address and current_window is not None:
+        if current_window is not None:
             cur_addr = str(current_window.get("address") or "")
-            if cur_addr != obs.window_address:
-                return False, f"window_identity_changed:{obs.window_address}->{cur_addr}"
-            cur_rect = _extract_window_rect(current_window)
-            if obs.window_rect is not None and cur_rect is not None and cur_rect != obs.window_rect:
-                return False, f"window_moved_or_resized:{obs.window_rect}->{cur_rect}"
+            if obs.window_address:
+                if cur_addr != obs.window_address:
+                    return False, f"window_identity_changed:{obs.window_address}->{cur_addr}"
+                cur_rect = _extract_window_rect(current_window)
+                if obs.window_rect is not None and cur_rect is not None and cur_rect != obs.window_rect:
+                    return False, f"window_moved_or_resized:{obs.window_rect}->{cur_rect}"
+                if require_title:
+                    cur_title = str(current_window.get("title") or "")
+                    if cur_title != obs.window_title:
+                        return False, f"window_title_changed:{obs.window_title!r}->{cur_title!r}"
+            elif cur_addr:
+                return False, f"window_appeared_since_observation:{cur_addr}"
+        if current_ax_revision is not None and obs.ax_revision != current_ax_revision:
+            return False, f"ax_revision_changed:{obs.ax_revision}_vs_{current_ax_revision}"
         return True, ""
 
 

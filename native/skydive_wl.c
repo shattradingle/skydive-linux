@@ -55,12 +55,32 @@ typedef struct {
     bool is_region;
 } JpegCache;
 
+#define MAX_OUTPUTS 16
+
+typedef struct AppState AppState;
+
 typedef struct {
+    AppState *app;
+    struct wl_output *wl;
+    uint32_t reg_id;
+    uint32_t w;
+    uint32_t h;
+    int32_t x;
+    int32_t y;
+    int32_t scale;
+    int32_t transform;
+    char name[64];
+    bool in_use;
+} OutputEntry;
+
+struct AppState {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_shm *shm;
     struct wl_seat *seat;
     struct wl_output *output;
+    OutputEntry outputs[MAX_OUTPUTS];
+    int active_output;
     struct zwlr_screencopy_manager_v1 *screencopy_mgr;
     uint32_t screencopy_ver;
     struct zwlr_virtual_pointer_manager_v1 *vptr_mgr;
@@ -103,7 +123,7 @@ typedef struct {
     size_t work_buf_cap;
     JpegCache cache;
     tjhandle tj;
-} AppState;
+};
 
 static void invalidate_jpeg_cache(AppState *st) {
     if (st->cache.jpeg) {
@@ -115,49 +135,93 @@ static void invalidate_jpeg_cache(AppState *st) {
     st->cache.h = 0;
 }
 
+static void sync_active_output(AppState *st) {
+    if (st->active_output >= 0 && st->active_output < MAX_OUTPUTS &&
+        st->outputs[st->active_output].in_use) {
+        OutputEntry *e = &st->outputs[st->active_output];
+        bool changed = (st->output != e->wl || st->out_w != e->w || st->out_h != e->h ||
+                        st->out_x != e->x || st->out_y != e->y ||
+                        st->out_scale != e->scale || st->out_transform != e->transform ||
+                        strncmp(st->out_name, e->name, sizeof(st->out_name) - 1) != 0);
+        st->output = e->wl;
+        st->out_w = e->w;
+        st->out_h = e->h;
+        st->out_x = e->x;
+        st->out_y = e->y;
+        st->out_scale = e->scale > 0 ? e->scale : 1;
+        st->out_transform = e->transform;
+        snprintf(st->out_name, sizeof(st->out_name), "%s", e->name);
+        if (changed) {
+            st->geom_seq++;
+            invalidate_jpeg_cache(st);
+        }
+        return;
+    }
+    st->output = NULL;
+    st->active_output = -1;
+    st->out_w = 0;
+    st->out_h = 0;
+    st->out_x = 0;
+    st->out_y = 0;
+    st->out_scale = 1;
+    st->out_transform = 0;
+    st->out_name[0] = '\0';
+    st->geom_seq++;
+    invalidate_jpeg_cache(st);
+}
+
+static int count_outputs(const AppState *st) {
+    int n = 0;
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (st->outputs[i].in_use) n++;
+    }
+    return n;
+}
+
 /* ---------- wl_output listener ---------- */
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y,
                          int32_t pw, int32_t ph, int32_t sub, const char *mk,
                          const char *md, int32_t tr) {
     (void)o; (void)pw; (void)ph; (void)sub; (void)mk; (void)md;
-    AppState *st = (AppState *)d;
-    if (st->out_x != x || st->out_y != y || st->out_transform != tr) {
-        st->out_x = x;
-        st->out_y = y;
-        st->out_transform = tr;
-        st->geom_seq++;
-        invalidate_jpeg_cache(st);
+    OutputEntry *e = (OutputEntry *)d;
+    AppState *st = e->app;
+    if (e->x != x || e->y != y || e->transform != tr) {
+        e->x = x;
+        e->y = y;
+        e->transform = tr;
+        if (st->output == e->wl) sync_active_output(st);
     }
 }
 static void out_mode(void *d, struct wl_output *o, uint32_t flags,
                      int32_t w, int32_t h, int32_t refresh) {
     (void)o; (void)refresh;
-    AppState *st = (AppState *)d;
+    OutputEntry *e = (OutputEntry *)d;
+    AppState *st = e->app;
     if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && h > 0) {
-        if (st->out_w != (uint32_t)w || st->out_h != (uint32_t)h) {
-            st->out_w = (uint32_t)w;
-            st->out_h = (uint32_t)h;
-            st->geom_seq++;
-            invalidate_jpeg_cache(st);
+        if (e->w != (uint32_t)w || e->h != (uint32_t)h) {
+            e->w = (uint32_t)w;
+            e->h = (uint32_t)h;
+            if (st->output == e->wl) sync_active_output(st);
         }
     }
 }
 static void out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 static void out_scale(void *d, struct wl_output *o, int32_t f) {
     (void)o;
-    AppState *st = (AppState *)d;
-    if (f > 0 && st->out_scale != f) {
-        st->out_scale = f;
-        st->geom_seq++;
-        invalidate_jpeg_cache(st);
+    OutputEntry *e = (OutputEntry *)d;
+    AppState *st = e->app;
+    if (f > 0 && e->scale != f) {
+        e->scale = f;
+        if (st->output == e->wl) sync_active_output(st);
     }
 }
 static void out_name(void *d, struct wl_output *o, const char *n) {
     (void)o;
-    AppState *st = (AppState *)d;
-    if (n && strncmp(st->out_name, n, sizeof(st->out_name) - 1) != 0) {
-        snprintf(st->out_name, sizeof(st->out_name), "%s", n);
-        st->geom_seq++;
+    OutputEntry *e = (OutputEntry *)d;
+    AppState *st = e->app;
+    if (n && strncmp(e->name, n, sizeof(e->name) - 1) != 0) {
+        snprintf(e->name, sizeof(e->name), "%s", n);
+        if (st->output == e->wl) sync_active_output(st);
     }
 }
 static void out_desc(void *d, struct wl_output *o, const char *s) { (void)d; (void)o; (void)s; }
@@ -193,10 +257,26 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
         st->shm = wl_registry_bind(reg, id, &wl_shm_interface, 1);
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !st->seat) {
         st->seat = wl_registry_bind(reg, id, &wl_seat_interface, 1);
-    } else if (strcmp(iface, wl_output_interface.name) == 0 && !st->output) {
-        uint32_t v = ver < 4 ? ver : 4;
-        st->output = wl_registry_bind(reg, id, &wl_output_interface, v);
-        wl_output_add_listener(st->output, &output_listener, st);
+    } else if (strcmp(iface, wl_output_interface.name) == 0) {
+        int slot = -1;
+        for (int i = 0; i < MAX_OUTPUTS; i++) {
+            if (!st->outputs[i].in_use) { slot = i; break; }
+        }
+        if (slot >= 0) {
+            uint32_t v = ver < 4 ? ver : 4;
+            OutputEntry *e = &st->outputs[slot];
+            memset(e, 0, sizeof(*e));
+            e->app = st;
+            e->reg_id = id;
+            e->scale = 1;
+            e->in_use = true;
+            e->wl = wl_registry_bind(reg, id, &wl_output_interface, v);
+            wl_output_add_listener(e->wl, &output_listener, e);
+            if (st->active_output < 0) {
+                st->active_output = slot;
+                sync_active_output(st);
+            }
+        }
     } else if (strcmp(iface, zwlr_screencopy_manager_v1_interface.name) == 0 && !st->screencopy_mgr) {
         uint32_t v = ver < 3 ? ver : 3;
         st->screencopy_ver = v;
@@ -209,7 +289,23 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
     }
 }
 static void reg_remove(void *d, struct wl_registry *reg, uint32_t id) {
-    (void)d; (void)reg; (void)id;
+    (void)reg;
+    AppState *st = (AppState *)d;
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (st->outputs[i].in_use && st->outputs[i].reg_id == id) {
+            bool was_active = (st->active_output == i);
+            if (st->outputs[i].wl) wl_output_destroy(st->outputs[i].wl);
+            memset(&st->outputs[i], 0, sizeof(st->outputs[i]));
+            if (was_active) {
+                st->active_output = -1;
+                for (int j = 0; j < MAX_OUTPUTS; j++) {
+                    if (st->outputs[j].in_use) { st->active_output = j; break; }
+                }
+                sync_active_output(st);
+            }
+            return;
+        }
+    }
 }
 static const struct wl_registry_listener reg_listener = {
     .global = reg_global,
@@ -716,7 +812,15 @@ static void cleanup_state(AppState *st) {
     if (st->vptr) zwlr_virtual_pointer_v1_destroy(st->vptr);
     if (st->vptr_mgr) zwlr_virtual_pointer_manager_v1_destroy(st->vptr_mgr);
     if (st->screencopy_mgr) zwlr_screencopy_manager_v1_destroy(st->screencopy_mgr);
-    if (st->output) wl_output_destroy(st->output);
+    for (int i = 0; i < MAX_OUTPUTS; i++) {
+        if (st->outputs[i].in_use && st->outputs[i].wl) {
+            wl_output_destroy(st->outputs[i].wl);
+            st->outputs[i].wl = NULL;
+            st->outputs[i].in_use = false;
+        }
+    }
+    st->output = NULL;
+    st->active_output = -1;
     if (st->seat) wl_seat_destroy(st->seat);
     if (st->shm) wl_shm_destroy(st->shm);
     if (st->registry) wl_registry_destroy(st->registry);
@@ -727,6 +831,7 @@ int main(void) {
     AppState st;
     memset(&st, 0, sizeof(st));
     st.shm_fd = -1;
+    st.active_output = -1;
     st.out_scale = 1;
     st.geom_seq = 1;
 
@@ -761,13 +866,32 @@ int main(void) {
 
         if (strcmp(line, "PING") == 0) {
             poll_wayland_events(&st);
-            printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"scale\":%d,\"transform\":%d,\"output\":\"%s\","
+            printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"scale\":%d,\"transform\":%d,\"output\":\"%s\",\"outputs\":%d,"
                    "\"geom_seq\":%" PRIu64 ",\"has_screencopy\":%s,\"has_pointer\":%s,\"has_keyboard\":%s}\n",
-                   st.out_w, st.out_h, st.out_scale, st.out_transform, st.out_name, st.geom_seq,
+                   st.out_w, st.out_h, st.out_scale, st.out_transform, st.out_name, count_outputs(&st), st.geom_seq,
                    st.screencopy_mgr ? "true" : "false",
                    st.vptr ? "true" : "false",
                    st.vkbd ? "true" : "false");
             fflush(stdout);
+        } else if (strncmp(line, "OUTPUT ", 7) == 0) {
+            poll_wayland_events(&st);
+            const char *want = line + 7;
+            int found = -1;
+            for (int i = 0; i < MAX_OUTPUTS; i++) {
+                if (st.outputs[i].in_use && strcmp(st.outputs[i].name, want) == 0) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < 0) {
+                reply_error("output_not_found");
+            } else {
+                st.active_output = found;
+                sync_active_output(&st);
+                printf("{\"ok\":true,\"w\":%u,\"h\":%u,\"scale\":%d,\"transform\":%d,\"output\":\"%s\",\"outputs\":%d,\"geom_seq\":%" PRIu64 "}\n",
+                       st.out_w, st.out_h, st.out_scale, st.out_transform, st.out_name, count_outputs(&st), st.geom_seq);
+                fflush(stdout);
+            }
         } else if (strncmp(line, "CAP_REGION ", 11) == 0) {
             poll_wayland_events(&st);
             int rx = 0, ry = 0, rw = 640, rh = 360, quality = 85, cx = -1, cy = -1, ov = 0;

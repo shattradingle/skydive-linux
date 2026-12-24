@@ -244,6 +244,9 @@ async def locate_target_checked(
     display_size: tuple[int, int] = (1920, 1080),
     strategy: str = "structured",  # "structured" | "two_stage"
     corroborate: bool = False,
+    corroborate_url: str | None = None,
+    corroborate_model: str | None = None,
+    corroborate_jpeg: bytes | None = None,
     url: str | None = None,
     model: str | None = None,
     use_grammar: bool = True,
@@ -298,23 +301,37 @@ async def locate_target_checked(
 
         if res.status == "found" and res.point is not None:
             if corroborate:
-                c_prompt = (
-                    f'Confirm whether "{description}" is still uniquely present. '
-                    'Output {"status":"found"} or {"status":"absent"} or {"status":"ambiguous","count":N}.'
+                c_endpoint = corroborate_url or endpoint
+                c_model = corroborate_model or model_name
+                c_jpeg = corroborate_jpeg if corroborate_jpeg is not None else jpeg
+                independent = (
+                    (c_endpoint != endpoint)
+                    or (c_model != model_name)
+                    or (c_jpeg != jpeg)
                 )
-                raw_c = await _post_vision(
-                    http, endpoint, model_name, image, c_prompt,
-                    grammar=PRESENCE_ONLY_GRAMMAR if use_grammar else None,
-                    max_tokens=24,
-                )
-                c_res = parse_pointing_response(raw_c, source=source)
-                if c_res.status != "found":
-                    return PointingResult(
-                        status=c_res.status if c_res.status in ("absent", "ambiguous") else "error",
-                        source=source,
-                        reason=f"corroboration_failed:{c_res.status}",
+                if not independent:
+                    # Do not pretend re-asking the same model on the exact same image is corroboration.
+                    res.corroborated = False
+                    res.reason = res.reason or "no_independent_corroborator"
+                else:
+                    c_image = "data:image/jpeg;base64," + base64.b64encode(c_jpeg).decode("ascii")
+                    c_prompt = (
+                        f'Confirm whether "{description}" is still uniquely present. '
+                        'Output {"status":"found"} or {"status":"absent"} or {"status":"ambiguous","count":N}.'
                     )
-                res.corroborated = True
+                    raw_c = await _post_vision(
+                        http, c_endpoint, c_model, c_image, c_prompt,
+                        grammar=PRESENCE_ONLY_GRAMMAR if use_grammar else None,
+                        max_tokens=24,
+                    )
+                    c_res = parse_pointing_response(raw_c, source=source)
+                    if c_res.status != "found":
+                        return PointingResult(
+                            status=c_res.status if c_res.status in ("absent", "ambiguous") else "error",
+                            source=source,
+                            reason=f"corroboration_failed:{c_res.status}",
+                        )
+                    res.corroborated = True
             if crop_rect is not None:
                 res.point = remap_crop_point(res.point, crop_rect, display_size)
         return res

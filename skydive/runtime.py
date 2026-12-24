@@ -88,14 +88,48 @@ class SkydiveRuntime:
             self.guard.mark_synthetic_cursor(*pos)
             self.executor._synced_cursor = True
 
-    def validate_observation(self, observation_id: str, max_age_ms: float | None = None) -> tuple[bool, str]:
+    def acquire_owner(self, owner_id: str) -> None:
+        if not self.owner.try_acquire(owner_id):
+            raise RuntimeError(f"desktop_owner_busy: lock held at {self.owner.lock_path}")
+
+    def release_owner(self) -> None:
+        self.owner.release()
+
+    def validate_observation(
+        self,
+        observation_id: str,
+        max_age_ms: float | None = None,
+        *,
+        check_ax_revision: bool = False,
+        require_title: bool = False,
+    ) -> tuple[bool, str]:
         win = self.client.hypr.active_window() if self.client.hypr.available else None
         return self.observations.validate(
             observation_id,
             current_window=win,
             current_geometry=self.client.current_geometry(),
             max_age_ms=max_age_ms,
+            current_ax_revision=getattr(self.ax, "revision", 0) if check_ax_revision else None,
+            require_title=require_title,
         )
+
+    def resume_after_takeover(self, observation_id: str) -> dict[str, Any]:
+        """Validate a fresh observation and explicitly clear human-takeover lockout."""
+        obs_ok, obs_err = self.validate_observation(observation_id)
+        if not obs_ok:
+            return {"ok": False, "status": "blocked", "error": obs_err}
+        pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
+        cur = pos if pos is not None else (self.executor.cursor_x, self.executor.cursor_y)
+        self.guard.resume_after_takeover(cur, observation_id)
+        self.executor.cursor_x, self.executor.cursor_y = cur
+        self.executor._synced_cursor = True
+        return {
+            "ok": True,
+            "status": "resumed",
+            "observation_id": observation_id,
+            "cursor": [cur[0], cur[1]],
+            "takeover_active": self.guard.takeover_active,
+        }
 
 
 def build_runtime(

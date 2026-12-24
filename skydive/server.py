@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -24,6 +25,10 @@ class BatchRequest(BaseModel):
     coord_space: str = "normalized"
     snapshot_after: bool = False
     observation_id: str | None = None
+
+
+class ResumeRequest(BaseModel):
+    observation_id: str
 
 
 class DaemonState:
@@ -61,16 +66,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        state.info = await state.client.start()
-        await state._rt.sync_cursor()
-        if enable_ring:
-            await state.ring.start()
+        state._rt.acquire_owner(f"http-{os.getpid()}-{id(_app)}")
         try:
+            state.info = await state.client.start()
+            await state._rt.sync_cursor()
+            if enable_ring:
+                await state.ring.start()
             yield
         finally:
             await state.ring.stop()
             await state.executor.release_all()
-            await state.client.close()
+            try:
+                await state.client.close()
+            finally:
+                state._rt.release_owner()
 
     app = FastAPI(title="skydive-linux", version=__version__, lifespan=lifespan)
 
@@ -97,6 +106,8 @@ def create_app(
                 cursor_y=state.executor.cursor_y,
                 overlay_cursor=False,
             )
+            state.timing.record("captureNative", f.cap_ms)
+            state.timing.record("encodeTurboJPEG", f.enc_ms)
         win = state.client.hypr.active_window() if state.client.hypr.available else None
         obs = state._rt.observations.record(f, window=win, ax_revision=getattr(state.ax, "revision", 0))
         return Response(
@@ -117,38 +128,49 @@ def create_app(
         _check_http_auth(request)
         return state.ax.snapshot_atspi(app_filter=app_name, disable_diff=disable_diff)
 
+    @app.post("/resume")
+    async def resume(req: ResumeRequest, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        async with state._rt.owner._async_lock:
+            return state._rt.resume_after_takeover(req.observation_id)
+
     @app.post("/batch")
     async def run_batch(req: BatchRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        if req.observation_id:
-            obs_ok, obs_err = state._rt.validate_observation(req.observation_id)
-            if not obs_ok:
-                return make_batch_result(
-                    ok=False,
-                    status="blocked",
-                    results=[],
-                    total_actions=len(req.actions),
-                    failed_step=0,
-                    completed_prefix=0,
-                    error=obs_err,
+        async with state._rt.owner._async_lock:
+            if req.observation_id:
+                obs_ok, obs_err = state._rt.validate_observation(req.observation_id)
+                if not obs_ok:
+                    return make_batch_result(
+                        ok=False,
+                        status="blocked",
+                        results=[],
+                        total_actions=len(req.actions),
+                        failed_step=0,
+                        completed_prefix=0,
+                        error=obs_err,
+                    )
+            out = await state.executor.execute_batch(req.actions, coord_space=req.coord_space)
+            if req.snapshot_after:
+                f = await state.client.capture(
+                    frame_id=state.fence.next_frame_id(),
+                    generation=state.fence.generation,
+                    scale=0.6667,
+                    quality=75,
+                    cursor_x=state.executor.cursor_x,
+                    cursor_y=state.executor.cursor_y,
+                    overlay_cursor=False,
                 )
-        out = await state.executor.execute_batch(req.actions, coord_space=req.coord_space)
-        if req.snapshot_after:
-            f = await state.client.capture(
-                frame_id=state.fence.next_frame_id(),
-                generation=state.fence.generation,
-                scale=0.6667,
-                quality=75,
-                cursor_x=state.executor.cursor_x,
-                cursor_y=state.executor.cursor_y,
-                overlay_cursor=False,
-            )
-            out["frame"] = {
-                "frame_id": f.frame_id,
-                "hash": f.frame_hash,
-                "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
-            }
-        return out
+                win = state.client.hypr.active_window() if state.client.hypr.available else None
+                obs = state._rt.observations.record(f, window=win, ax_revision=getattr(state.ax, "revision", 0))
+                out["frame"] = {
+                    "observation_id": obs.observation_id,
+                    "frame_id": f.frame_id,
+                    "generation": f.generation,
+                    "hash": f.frame_hash,
+                    "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
+                }
+            return out
 
     @app.websocket("/ws")
     async def ws_control(ws: WebSocket) -> None:
@@ -195,26 +217,28 @@ def create_app(
                         "enc_ms": f.enc_ms,
                         "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
                     })
+                elif op == "resume":
+                    obs_id = str(msg.get("observation_id") or "")
+                    async with state._rt.owner._async_lock:
+                        res = state._rt.resume_after_takeover(obs_id)
+                    await ws.send_json({"envelope": "skydive_v1_event", "op": "resume.result", "result": res})
                 elif op == "action":
                     obs_id = msg.get("observation_id")
-                    if obs_id:
-                        obs_ok, obs_err = state._rt.validate_observation(str(obs_id))
-                        if not obs_ok:
-                            await ws.send_json({
-                                "envelope": "skydive_v1_event",
-                                "op": "computer.command.results",
-                                "result": {"ok": False, "status": "blocked", "error": obs_err},
-                            })
-                            continue
                     cmd = msg.get("command") or {}
-                    prev_vfs = state.executor.vfs
-                    state.executor.vfs = session_vfs
-                    try:
-                        res = await state.executor.execute(cmd)
-                    except UserInputConflict as exc:
-                        res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
-                    finally:
-                        state.executor.vfs = prev_vfs
+                    async with state._rt.owner._async_lock:
+                        if obs_id:
+                            obs_ok, obs_err = state._rt.validate_observation(str(obs_id))
+                            if not obs_ok:
+                                await ws.send_json({
+                                    "envelope": "skydive_v1_event",
+                                    "op": "computer.command.results",
+                                    "result": {"ok": False, "status": "blocked", "error": obs_err},
+                                })
+                                continue
+                        try:
+                            res = await state.executor.execute(cmd, vfs=session_vfs)
+                        except UserInputConflict as exc:
+                            res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
                     await ws.send_json({"envelope": "skydive_v1_event", "op": "computer.command.results", "result": res})
                 elif op == "timing":
                     await ws.send_json({"envelope": "skydive_v1_event", "op": "telemetry.frame", "timing": state.timing.summary()})

@@ -7,8 +7,11 @@ import asyncio
 import base64
 import json
 import math
+import os
 import sys
 from typing import Any
+
+import httpx
 
 from . import __version__
 from .agent import AgentConfig, SkydiveAgent
@@ -42,7 +45,7 @@ TOOLS = [
     },
     {
         "name": "skydive_batch",
-        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot + AX diff. Returns contract_version '2' with ok, status (verified|executed_unverified|failed|interrupted|blocked), failed_step, completed_prefix, skipped_suffix, rolled_back=false. Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, wait_until.",
+        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot (with fresh observation_id) + AX diff. Returns contract_version '2' with ok, status (verified|executed_unverified|failed|interrupted|blocked|unsupported), failed_step, completed_prefix, skipped_suffix, rolled_back=false. Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, wait_until.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,6 +98,7 @@ TOOLS = [
                 "goal": {"type": "string"},
                 "model": {"type": "string", "default": "deepseek/deepseek-v4.1-flash-1214"},
                 "api_base": {"type": "string", "default": ""},
+                "api_key": {"type": "string", "default": "", "description": "Optional explicit API key override; omit to use endpoint-bound env credentials."},
                 "include_ax": {"type": "boolean", "default": False},
                 "max_turns": {"type": "integer", "default": 15},
             },
@@ -114,6 +118,17 @@ TOOLS = [
                 "observation_id": {"type": "string", "description": "Optional observation_id to validate before mutating."},
             },
             "required": ["value"],
+        },
+    },
+    {
+        "name": "skydive_resume",
+        "description": "Explicitly clear human-takeover lockout after a fresh skydive_snapshot by supplying its observation_id (syncs expected cursor to current OS pointer).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "observation_id": {"type": "string", "description": "Fresh observation_id from skydive_snapshot."},
+            },
+            "required": ["observation_id"],
         },
     },
     {
@@ -139,9 +154,14 @@ class SkydiveMCPServer:
 
     async def _ensure_started(self) -> None:
         if not self._started:
-            await self.client.start()
-            await self._rt.sync_cursor()
-            self._started = True
+            self._rt.acquire_owner(f"mcp-{os.getpid()}")
+            try:
+                await self.client.start()
+                await self._rt.sync_cursor()
+                self._started = True
+            except BaseException:
+                self._rt.release_owner()
+                raise
 
     def _resolve_crop(self, crop: Any, coord_space: str) -> tuple[int, int, int, int]:
         if not (isinstance(crop, list) and len(crop) == 4 and all(type(v) in (int, float) and math.isfinite(v) for v in crop)):
@@ -265,8 +285,12 @@ class SkydiveMCPServer:
         )
         settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted or not payload.get("ok") else 50))
         frame = await self._settle_capture(prev_hash, settle_ms)
+        win = self.client.hypr.active_window() if self.client.hypr.available else None
+        obs = self._rt.observations.record(frame, window=win, ax_revision=getattr(self.ax, "revision", 0))
         payload["frame"] = {
+            "observation_id": obs.observation_id,
             "frame_id": frame.frame_id,
+            "generation": frame.generation,
             "cap_ms": frame.cap_ms,
             "enc_ms": frame.enc_ms,
             "hash": frame.frame_hash,
@@ -338,8 +362,15 @@ class SkydiveMCPServer:
                 ),
                 runtime=self._rt,
             )
-            res = await sub.run(str(args["goal"]))
+            try:
+                res = await sub.run(str(args["goal"]))
+            except httpx.HTTPError as exc:
+                res = {"ok": False, "status": "unavailable", "error": f"subtask_endpoint_error: {exc}"}
             self._last_hash = ""
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_resume":
+            res = self._rt.resume_after_takeover(str(args["observation_id"]))
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_set_value":
@@ -412,4 +443,7 @@ class SkydiveMCPServer:
                     send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
         finally:
             if self._started:
-                await self.client.close()
+                try:
+                    await self.client.close()
+                finally:
+                    self._rt.release_owner()

@@ -21,7 +21,7 @@ import httpx
 from .contracts import CONTRACT_VERSION, validate_action
 from .executor import ExecutorSettings
 from .input_guard import ClickPacing, UserInputConflict
-from .policy import resolve_api_key, validate_api_endpoint
+from .policy import redact_for_log, resolve_api_key, validate_api_endpoint
 from .runtime import SkydiveRuntime, build_runtime
 from .streaming_parser import StreamingCommandParser
 from .timing import FrameMeta, monotonic_ms
@@ -73,12 +73,17 @@ class AgentConfig:
     include_ax: bool = False
     allow_ax_inspect: bool = True
     live_text_streaming: bool = False
+    require_verified: bool = False
     history_window: int = 6
     stall_limit: int = 3
     max_replans: int = 1
     allowed_api_hosts: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.live_text_streaming:
+            raise ValueError(
+                "live_text_streaming is disabled because mutating commands must be buffered until validated"
+            )
         if not self.api_base:
             self.api_base = os.environ.get("SKYDIVE_API_BASE", "http://127.0.0.1:8795/v1")
         self.api_key = resolve_api_key(self.api_base, self.api_key)
@@ -110,14 +115,22 @@ class SkydiveAgent:
         if not self._owns_runtime:
             await self._rt.sync_cursor()
             return {"ok": True, "shared_runtime": True}
-        info = await self.client.start()
-        await self._rt.sync_cursor()
-        return info
+        self._rt.acquire_owner(f"agent-{os.getpid()}-{id(self)}")
+        try:
+            info = await self.client.start()
+            await self._rt.sync_cursor()
+            return info
+        except BaseException:
+            self._rt.release_owner()
+            raise
 
     async def close(self) -> None:
         await self.executor.release_all()
         if self._owns_runtime:
-            await self.client.close()
+            try:
+                await self.client.close()
+            finally:
+                self._rt.release_owner()
 
     async def capture_frame(self, high_res: bool = False) -> FrameMeta:
         t0 = monotonic_ms()
@@ -190,7 +203,8 @@ class SkydiveAgent:
         ax_text: str,
         on_event: Any,
     ) -> dict[str, Any]:
-        parser = StreamingCommandParser(enable_live_text_deltas=self.config.live_text_streaming)
+        # Always buffer mutating commands until complete and validated; never dispatch raw deltas.
+        parser = StreamingCommandParser(enable_live_text_deltas=False)
         assistant_raw: list[str] = []
         turn_results: list[dict[str, Any]] = []
         pending: asyncio.Task | None = None
@@ -257,25 +271,17 @@ class SkydiveAgent:
                             if on_event:
                                 on_event({"turn": turn, "event": "command_cancelled", "command_id": upd.command_id})
                             continue
-                        if upd.op not in ("ready", "delta"):
-                            continue
-                        # Buffer mutating commands until complete and validated; never dispatch raw deltas.
-                        if upd.op == "delta":
+                        if upd.op != "ready":
                             continue
                         # Drain native IPC before another action; cancelling a half-read JPEG corrupts framing.
                         if pending is not None:
                             await pending
                             pending = None
-                        if upd.op == "delta":
-                            if upd.kind != "text" or not upd.text_delta:
-                                continue
-                            cmd = {"type": "text_append", "text": upd.text_delta}
-                        elif upd.command:
-                            cmd = upd.command
-                            if on_event:
-                                on_event({"turn": turn, "cmd": cmd})
-                        else:
+                        if not upd.command:
                             continue
+                        cmd = upd.command
+                        if on_event:
+                            on_event(redact_for_log({"turn": turn, "cmd": cmd}))
                         ctype = str(cmd.get("type", "")).lower()
                         valid_cmd, val_err = validate_action(cmd)
                         if not valid_cmd:
@@ -465,9 +471,18 @@ class SkydiveAgent:
                 finished = False
                 reason = failed_reason or failed_status
             elif finished_reason:
-                status = "verified" if verified_any else "executed_unverified"
-                ok = True
-                finished = True
+                if verified_any:
+                    status = "verified"
+                    ok = True
+                    finished = True
+                elif self.config.require_verified:
+                    status = "unverified"
+                    ok = False
+                    finished = False
+                else:
+                    status = "executed_unverified"
+                    ok = True
+                    finished = True
                 reason = finished_reason
             else:
                 status = "timed_out"

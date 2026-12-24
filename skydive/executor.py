@@ -37,6 +37,7 @@ class ExecutorSettings:
     press_ms: float = 1.0               # key/button down->up hold duration
     text_event_ms: float = 0.25         # Skydive default: 0.25ms per char
     instant_paste_threshold: int = 24   # use clipboard paste for strings >= N chars or non-ASCII
+    clipboard_restore_delay_ms: float = 120.0  # allow slow Electron/XWayland apps to read Ctrl+V before restore
     collapse_sleep_max_ms: float = 400.0
     coord_space: str = "normalized"     # "normalized" (0..1000) | "screen" (logical pixels)
     keep_below_menubar_px: int = 0
@@ -168,7 +169,9 @@ class DesktopExecutor:
             if self.client.clipboard_set(text):
                 try:
                     await self.press_chord(["ctrl", "v"])
-                    await asyncio.sleep(0.015)
+                    delay_s = max(0.0, self.settings.clipboard_restore_delay_ms / 1000.0)
+                    if delay_s > 0:
+                        await asyncio.sleep(delay_s)
                 finally:
                     if prev_clip is not None and self.client.clipboard_get() == text:
                         self.client.clipboard_set(prev_clip)
@@ -292,21 +295,28 @@ class DesktopExecutor:
         elif not down:
             await self.release_all()
 
-    def _run_vfs(self, cmd: dict[str, Any]) -> dict[str, Any]:
+    def _run_vfs(self, cmd: dict[str, Any], vfs: TaskVFS | None = None) -> dict[str, Any]:
+        target_vfs = vfs if vfs is not None else self.vfs
         op = str(cmd.get("op", "list"))
         if op == "list":
-            return {"ok": True, "files": self.vfs.list(str(cmd.get("prefix", "")))}
+            return {"ok": True, "files": target_vfs.list(str(cmd.get("prefix", "")))}
         if op == "read":
-            return self.vfs.read(str(cmd["path"]), int(cmd.get("offset", 0)), int(cmd.get("limit", 200)))
+            return target_vfs.read(str(cmd["path"]), int(cmd.get("offset", 0)), int(cmd.get("limit", 200)))
         if op == "write":
-            return self.vfs.write(str(cmd["path"]), str(cmd.get("content", "")))
+            return target_vfs.write(str(cmd["path"]), str(cmd.get("content", "")))
         if op == "append":
-            return self.vfs.append(str(cmd["path"]), str(cmd.get("content", "")))
+            return target_vfs.append(str(cmd["path"]), str(cmd.get("content", "")))
         if op == "search":
-            return {"ok": True, "hits": self.vfs.search(str(cmd.get("text", "")), int(cmd.get("limit", 20)))}
+            return {"ok": True, "hits": target_vfs.search(str(cmd.get("text", "")), int(cmd.get("limit", 20)))}
         if op == "patch":
-            return self.vfs.patch(str(cmd["path"]), str(cmd["old"]), str(cmd["new"]))
+            return target_vfs.patch(str(cmd["path"]), str(cmd["old"]), str(cmd["new"]))
         return {"ok": False, "error": f"unknown vfs op: {op}"}
+
+    def _check_geometry(self) -> tuple[bool, str]:
+        check_geom = getattr(self.client, "check_supported_geometry", None)
+        if callable(check_geom):
+            return check_geom()
+        return True, ""
 
     def _preflight_set_value(
         self,
@@ -323,11 +333,9 @@ class DesktopExecutor:
                 "error": error, "value_length": len(target_val),
             }
 
-        check_geom = getattr(self.client, "check_supported_geometry", None)
-        if callable(check_geom):
-            g_ok, g_err = check_geom()
-            if not g_ok:
-                return None, _fail("unsupported", g_err)
+        g_ok, g_err = self._check_geometry()
+        if not g_ok:
+            return None, _fail("unsupported", g_err)
 
         rb = self.ax.read_editable_value(
             app_filter=app_filter, target_name=target_name, element_id=element_id, require_focused=True,
@@ -436,12 +444,14 @@ class DesktopExecutor:
         target = cmd.get("target") or cmd.get("name")
         app_filter = cmd.get("app")
         if pred == "window_closed":
-            win = self.client.hypr.active_window() if self.client.hypr.available else {}
-            if not win:
-                return True
+            if not self.client.hypr.available:
+                return False
             if prev_window_addr:
-                return str(win.get("address") or "") != prev_window_addr
-            return False
+                find_fn = getattr(self.client.hypr, "find_window", None)
+                if callable(find_fn):
+                    return find_fn(address=prev_window_addr) is None
+            win = self.client.hypr.active_window()
+            return not win
         if pred == "window_focused":
             win = self.client.hypr.active_window() if self.client.hypr.available else {}
             if not win or not target:
@@ -467,6 +477,7 @@ class DesktopExecutor:
         return False
 
     async def _run_activate(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        await self._guard_check("click")
         target = cmd.get("target") or cmd.get("name")
         element_id = cmd.get("element_id")
         app_filter = cmd.get("app")
@@ -523,6 +534,7 @@ class DesktopExecutor:
         })
 
     async def _run_ensure_checked(self, cmd: dict[str, Any], t0: float) -> dict[str, Any]:
+        await self._guard_check("click")
         target = cmd.get("target") or cmd.get("name")
         element_id = cmd.get("element_id")
         app_filter = cmd.get("app")
@@ -622,6 +634,7 @@ class DesktopExecutor:
         *,
         coord_space: str | None = None,
         cursor_speed: str | None = None,
+        vfs: TaskVFS | None = None,
     ) -> dict[str, Any]:
         """Run a single action dict and record execution timing."""
         if (
@@ -644,6 +657,11 @@ class DesktopExecutor:
         pol_ok, pol_reason = self.policy.check_action(kind)
         if not pol_ok:
             return {"ok": False, "status": "blocked", "type": kind, "error": f"policy_denied:{pol_reason}"}
+
+        if kind in ("move", "click", "double_click", "right_click", "middle_click", "drag", "scroll", "activate", "ensure_checked"):
+            g_ok, g_err = self._check_geometry()
+            if not g_ok:
+                return {"ok": False, "status": "unsupported", "type": kind, "error": g_err}
 
         if kind in ("click", "double_click", "right_click", "drag", "confirm") and not await self.pacing.gate(cmd):
             return {"ok": False, "cancelled": "click_pacing_rejected"}
@@ -720,7 +738,7 @@ class DesktopExecutor:
         elif kind == "wait_until":
             return await self._run_wait_until(cmd, t0)
         elif kind == "vfs":
-            return self._finish_action(t0, self._run_vfs(cmd))
+            return self._finish_action(t0, self._run_vfs(cmd, vfs=vfs))
         elif kind not in ("inspect", "stop", "finish", "confirm"):
             return {"ok": False, "error": f"unknown action type: {kind}"}
 
@@ -735,6 +753,7 @@ class DesktopExecutor:
         frame_epoch_ms: int | None = None,
         coord_space: str | None = None,
         cursor_speed: str | None = None,
+        vfs: TaskVFS | None = None,
     ) -> dict[str, Any]:
         """Preflight all actions then execute fail-fast, reporting exact prefix/suffix."""
         total = len(actions) if isinstance(actions, list) else 0
@@ -763,6 +782,8 @@ class DesktopExecutor:
                     exec_kwargs["coord_space"] = coord_space
                 if cursor_speed is not None:
                     exec_kwargs["cursor_speed"] = cursor_speed
+                if vfs is not None:
+                    exec_kwargs["vfs"] = vfs
                 res = await self.execute(act, **exec_kwargs)
             except UserInputConflict as exc:
                 msg = str(exc)

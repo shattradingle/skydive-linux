@@ -219,8 +219,10 @@ def _read_editable_candidate(
 class AXTreeDiffer:
     """Maintains stable compact decimal IDs, structural diffs, and exact local readback."""
 
-    def __init__(self, max_nodes: int = 180) -> None:
+    def __init__(self, max_nodes: int = 500, max_depth: int = 16, max_children: int = 120) -> None:
         self.max_nodes = max_nodes
+        self.max_depth = max_depth
+        self.max_children = max_children
         self._native_to_id: dict[str, int] = {}
         self._id_to_node: dict[int, AXNode] = {}
         self._next_id: int = 1
@@ -258,8 +260,9 @@ class AXTreeDiffer:
         self._next_id = 1
         self.revision = 0
 
-    def ingest_nodes(self, raw_nodes: list[dict[str, Any]], disable_diff: bool = False) -> dict[str, Any]:
+    def ingest_nodes(self, raw_nodes: list[dict[str, Any]], disable_diff: bool = False, *, truncated: bool = False) -> dict[str, Any]:
         """Ingest raw node dicts, assign stable IDs, and return full render or structural diff."""
+        was_truncated = truncated or len(raw_nodes) > self.max_nodes
         sliced = raw_nodes[: self.max_nodes]
         bounds_list = [tuple(r["bounds"]) if r.get("bounds") else None for r in sliced]
         degenerate_origins = _detect_degenerate_origin(bounds_list)
@@ -287,7 +290,9 @@ class AXTreeDiffer:
 
         self._id_to_node = current
         self.revision += 1
-        return self._diff_or_full(current, ordered, disable_diff=disable_diff, bounds_valid=not degenerate_origins)
+        out = self._diff_or_full(current, ordered, disable_diff=disable_diff, bounds_valid=not degenerate_origins)
+        out["truncated"] = was_truncated
+        return out
 
     def _diff_or_full(
         self,
@@ -380,33 +385,64 @@ class AXTreeDiffer:
         if not desktop:
             return ReadbackResult(status="unavailable", error="atspi_desktop_unavailable")
 
-        candidates: list[ReadbackResult] = []
-        all_bounds: list[tuple[int, int, int, int] | None] = []
+        target_native_key: str | None = None
+        if element_id is not None:
+            known = self._id_to_node.get(int(element_id))
+            if known is None:
+                return ReadbackResult(status="absent", match_count=0, error=f"element_id_not_found:{element_id}")
+            target_native_key = known.native_key
 
-        def walk(acc: Any, depth: int) -> None:
-            if depth > 12 or acc is None or len(candidates) >= 32:
+        candidates: list[ReadbackResult] = []
+        exact_candidates: list[ReadbackResult] = []
+        all_bounds: list[tuple[int, int, int, int] | None] = []
+        tl = target_name.strip().lower() if target_name else ""
+
+        def walk(acc: Any, path: str, depth: int) -> None:
+            if depth > self.max_depth or acc is None or len(candidates) >= 128:
                 return
             try:
                 role = (acc.get_role_name() or "").lower()
                 name = (acc.get_name() or "").strip()
+                native_key = f"{path}:{role}:{name[:32]}"
                 states_set = acc.get_state_set()
                 states = [st.value_nick.lower() for st in states_set.get_states()] if states_set else []
                 bounds = _extract_atspi_bounds(atspi_mod, acc, name)
                 if bounds:
                     all_bounds.append(bounds)
                 editable = ("editable" in states) or (role in EDITABLE_ROLES)
-                if editable and (
-                    (target_name and target_name.strip().lower() in name.lower())
-                    or (not target_name and ("focused" in states or not require_focused))
-                ):
-                    candidates.append(_read_editable_candidate(atspi_mod, acc, role, name, states, bounds, max_chars))
-                for idx in range(min(acc.get_child_count(), 60)):
-                    walk(acc.get_child_at_index(idx), depth + 1)
+                if target_native_key is not None:
+                    if native_key == target_native_key:
+                        if editable:
+                            cand = _read_editable_candidate(atspi_mod, acc, role, name, states, bounds, max_chars)
+                        else:
+                            cand = ReadbackResult(
+                                status="inaccessible", focused=("focused" in states), editable=False,
+                                role=role, name=name, bounds=bounds, error="not_editable",
+                            )
+                        exact_candidates.append(cand)
+                        candidates.append(cand)
+                        return
+                elif editable:
+                    nl = name.lower()
+                    if tl:
+                        if nl == tl:
+                            cand = _read_editable_candidate(atspi_mod, acc, role, name, states, bounds, max_chars)
+                            exact_candidates.append(cand)
+                            candidates.append(cand)
+                        elif tl in nl:
+                            candidates.append(_read_editable_candidate(atspi_mod, acc, role, name, states, bounds, max_chars))
+                    elif "focused" in states or not require_focused:
+                        candidates.append(_read_editable_candidate(atspi_mod, acc, role, name, states, bounds, max_chars))
+                for idx in range(min(acc.get_child_count(), self.max_children)):
+                    walk(acc.get_child_at_index(idx), f"{path}/{idx}", depth + 1)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _log.debug("AT-SPI editable walk failed at depth %d: %s", depth, exc)
 
-        for _aname, app in _iter_atspi_apps(desktop, app_filter):
-            walk(app, 0)
+        for aname, app in _iter_atspi_apps(desktop, app_filter):
+            walk(app, f"app[{aname}]", 0)
+
+        if exact_candidates:
+            candidates = exact_candidates
 
         self.revision += 1
         if not candidates:
@@ -436,9 +472,14 @@ class AXTreeDiffer:
             return {"mode": "empty", "count": 0, "text": ""}
 
         raw: list[dict[str, Any]] = []
+        was_truncated = False
 
         def walk(acc: Any, path: str, depth: int) -> None:
-            if len(raw) >= self.max_nodes or depth > 10 or acc is None:
+            nonlocal was_truncated
+            if len(raw) >= self.max_nodes:
+                was_truncated = True
+                return
+            if depth > self.max_depth or acc is None:
                 return
             try:
                 role = (acc.get_role_name() or "").lower()
@@ -462,8 +503,12 @@ class AXTreeDiffer:
                         "raw_value": None if prot else val,
                         "protected": prot, "states": states, "bounds": bounds, "depth": depth,
                     })
-                for idx in range(min(acc.get_child_count(), 60)):
+                child_count = acc.get_child_count()
+                if child_count > self.max_children:
+                    was_truncated = True
+                for idx in range(min(child_count, self.max_children)):
                     if len(raw) >= self.max_nodes:
+                        was_truncated = True
                         break
                     walk(acc.get_child_at_index(idx), f"{path}/{idx}", depth + 1)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -472,4 +517,4 @@ class AXTreeDiffer:
         for aname, app in _iter_atspi_apps(desktop, app_filter):
             walk(app, f"app[{aname}]", 0)
 
-        return self.ingest_nodes(raw, disable_diff=disable_diff)
+        return self.ingest_nodes(raw, disable_diff=disable_diff, truncated=was_truncated)

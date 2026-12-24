@@ -1,5 +1,7 @@
 # Skydive Linux · Evaluation and build plan
 
+> **Status note (24 Dec 2026):** This report records the **`30fdb26` baseline**. Revisions `a5dee90+` subsequently implemented verified `set_value`, contract v2 status/batch preflight, `Atspi.Text.get_text` readback, `ObservationRegistry`, `DesktopSessionOwner`, `SecurityPolicy`, takeover resume (`skydive_resume` / `/resume`), multi-output hotplug handling in `skydive_wl.c`, `OUTPUT <name>` selection, and the regression suite in `tests/`. Treat remaining numbers below as historical baseline measurements.
+
 20 December 2026 · Source revision `30fdb26` · Local evaluation of the Wayland engine, CLI, MCP tools, HTTP/WS service, pointing library and streaming agent.
 
 **Keep the native engine. Build the next release around verified actions.** The engine handled 300 timed clicks across three controlled runs. The local agent reported completion on all five field-entry tasks, yet the app received the correct value once. A scripted MCP client got all five right. The highest-value engineering work is to give every caller a reliable way to identify the target, express the intended change and check the result.

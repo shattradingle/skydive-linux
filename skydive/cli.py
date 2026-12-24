@@ -12,6 +12,7 @@ from .ax_tree import AXTreeDiffer
 from .doctor import run_doctor
 from .mcp_server import SkydiveMCPServer
 from .native_client import NativeWaylandClient
+from .policy import redact_for_log
 from .streaming_parser import StreamingCommandParser
 from .timing import FrameSubmissionFence
 from .window_control import WindowController
@@ -142,7 +143,7 @@ async def cmd_run(args: argparse.Namespace) -> None:
         allow_ax_inspect=not args.no_ax,
     )
     agent = SkydiveAgent(config=cfg)
-    res = await agent.run(args.goal, on_event=lambda e: print(json.dumps(e), file=sys.stderr))
+    res = await agent.run(args.goal, on_event=lambda e: print(json.dumps(redact_for_log(e)), file=sys.stderr))
     print(json.dumps(res, indent=2))
     if not res.get("ok"):
         raise SystemExit(1)
@@ -175,6 +176,8 @@ async def cmd_win(args: argparse.Namespace) -> None:
                 restore_focus=args.restore_focus,
             )
             print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                raise SystemExit(1)
         elif args.win_cmd == "fit":
             await wc.start()
             win = wc.hypr.find_window(window=args.target)

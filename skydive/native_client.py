@@ -192,6 +192,17 @@ class NativeWaylandClient:
             self._apply_geometry_header(info)
         return info
 
+    async def select_output(self, name: str) -> dict[str, Any]:
+        """Switch active capture/input output by wl_output name (e.g. 'DP-2')."""
+        clean = (name or "").strip()
+        if not clean or any(ch.isspace() for ch in clean):
+            raise ValueError(f"invalid output name: {name!r}")
+        info = await self._cmd(f"OUTPUT {clean}")
+        if not info.get("ok"):
+            raise RuntimeError(f"OUTPUT failed: {info}")
+        self._apply_geometry_header(info)
+        return info
+
     async def _send_capture(
         self,
         cmd: str,
