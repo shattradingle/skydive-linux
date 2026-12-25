@@ -16,7 +16,8 @@
     "T0053",
     "T0054"
   ],
-  "status": "pending",
+  "status": "done",
+  "evidence": "Certified clean single git revision 94490d4a6430a695b68d3896a4757a8991ff4f01 (local tag v0.3.0-rc1, zero public push) with 0 code changes during certification. Positive (evidence/T0051/RC_CERTIFICATION.md, rc_summary.json, full_pytest.log, clean_archive_head.log, bench_gate.log, combo_slop.log, doctor.json): make -C native clean && make -C native -j4 all && make -C native asan (-Werror) clean; full pytest -q 273 passed, 2 skipped, 0 failed (163.47s); scripts/rehearse_clean_install.sh --head-only PASS; bench_report.py PASS; combo-slop PASS; skydive doctor --json ok=true mode=full_control; REQ-01..REQ-12 cross-check reqs_passed=12/12, reqs_failed=0, tests_failed=0. Negative (evidence/T0051/cert_neg.log): dry-run incomplete requirement row exited rc=1 reporting missing evidence file rather than signing off silently.",
   "title": "Day-90 Release Candidate Integration & Full Regression Certification",
   "outcome": "REQ-01..REQ-12: Certifies the complete integrated Release Candidate by running every unit, integration, contract, security, docs-parity, clean-install, and chaos check together on one single git revision with zero failures.",
   "context": "Final certification gate depending on `T0040`–`T0050` (and transitively `T0001`–`T0039`). Must certify the exact revision presented in Day-90 demo (`T0052`). Source anchors: `plans/max-computer-use/VERIFY.md`, all `tests/`.",

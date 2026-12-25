@@ -4,7 +4,8 @@
   "needs": [
     "T0051"
   ],
-  "status": "pending",
+  "status": "done",
+  "evidence": "Executed Day-90 live demonstration on certified v0.3.0-rc1 (94490d4) with zero code modifications. Positive (evidence/T0052/FINAL_SCORECARD.md, demo_transcript.json): completed all 4 pillars in 2.38s wall time (2 concurrent GPU-accelerated isolated Sway seats via SwarmSeatHub; 4 real app classes Chromium CDP + Electron hybrid/password-mask + live GTK4 AT-SPI + live Terminal with 0 SIGINTs; 2 compiled ProcedureRunner replays at 0 planner calls; live BatonController HUMAN_HOLD -> stale obs rejected -> fresh obs resume) with host_canary_intact=True and orphan_sway_pids=0; published complete Day-1 vs Day-90 scorecard covering REQ-01..REQ-12, honest known limits, and Reserve R1-R10. Negative (evidence/T0052/demo_neg.log): dry-run host clipboard tamper check immediately flagged isolation_violation:clipboard_changed (rc=1). Regression (evidence/T0052/post_demo.log): post-demo skydive doctor --json ok=true mode=full_control and pytest -q -m 'not integration' 235 passed, 2 skipped, 0 failed; queue.py reports QUEUE EMPTY.",
   "title": "Day-90 Live Demonstration, Final Before/After Scorecard & Handoff",
   "outcome": "REQ-01..REQ-12: Executes the Day-90 live demonstration end-to-end (2 parallel isolated GPU seats across 4 app classes + 0-VLM compiled replay + live human baton pass + chaos proof), publishes the final Day-1 vs Day-90 scorecard, and closes the 90-day plan cleanly.",
   "context": "Final deliverable on/before 2027-03-23 certifying the entire `max-computer-use` quarter against `evidence/T0008/scorecard.json` and `evidence/T0051/RC_CERTIFICATION.md`.",

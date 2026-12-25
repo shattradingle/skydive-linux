@@ -7,7 +7,7 @@
   "stuck_inputs": 0,
   "unhandled_exceptions": 0,
   "leaked_fds": 0,
-  "elapsed_ms": 40917.79,
+  "elapsed_ms": 40886.96,
   "per_class": {
     "output_resize": {
       "trials": 125,

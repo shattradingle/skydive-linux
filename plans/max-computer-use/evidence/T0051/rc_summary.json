@@ -1,0 +1,158 @@
+{
+  "certification": "T0051 Day-90 Release Candidate Certification",
+  "rc_tag": "v0.3.0-rc1",
+  "git_rev": "94490d4a6430a695b68d3896a4757a8991ff4f01",
+  "git_rev_short": "94490d4",
+  "certified_at_utc": "2026-12-25T03:18:31Z",
+  "reqs_total": 12,
+  "reqs_passed": 12,
+  "reqs_failed": 0,
+  "tests_failed": 0,
+  "pytest_summary": "273 passed, 2 skipped, 1 warning in 163.47s (0:02:43)",
+  "doctor_ok": true,
+  "doctor_mode": "full_control",
+  "clean_archive_rehearsal": "PASS",
+  "bench_regression_gate": "PASS",
+  "combo_slop": "PASS",
+  "negative_cert_check_rc": 1,
+  "requirements": [
+    {
+      "req_id": "REQ-01",
+      "description": "Verified jobs/human-hour >=3x & >=90% held-out completion",
+      "evidence_files": [
+        "T0008/scorecard.json",
+        "T0048/score.json",
+        "T0048/HELDOUT_REPORT.md",
+        "T0054/RL_SCORECARD.md"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-02",
+      "description": "0 false verified, 0 decoy mutations, 0 stuck inputs across 1,000 chaos trials",
+      "evidence_files": [
+        "T0041/chaos.json",
+        "T0041/CHAOS_REPORT.md",
+        "T0041/control_neg.log"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-03",
+      "description": ">=65% fewer VLM calls, >=70% fewer image bytes, 0 planner calls on compiled replays",
+      "evidence_files": [
+        "T0024/router_bench.json",
+        "T0032/PHASE4_SCORECARD.md",
+        "T0048/score.json"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-04",
+      "description": ">=2 concurrent isolated GPU Sway seats with private clipboard/AT-SPI & 0 host hijack",
+      "evidence_files": [
+        "T0006/F1_DECISION.md",
+        "T0016/seat_soak.json",
+        "T0039/hub.log"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-05",
+      "description": "Semantic router: IPC/CLI -> CDP -> AT-SPI -> local point/track -> VLM",
+      "evidence_files": [
+        "T0017/router.log",
+        "T0018/atspi_adapter.log",
+        "T0019/cdp.log",
+        "T0022/pointing_wired.log"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-06",
+      "description": "Pointer + keyboard + focus takeover (<100ms) + baton pass + observation_id resume",
+      "evidence_files": [
+        "T0005/guard.log",
+        "T0011/baton.log",
+        "T0042/takeover_cert.json",
+        "T0042/TAKEOVER_CERT.md"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-07",
+      "description": "Multi-monitor, 1.5x/2x HiDPI, 90/270 rotated outputs <=3px accuracy",
+      "evidence_files": [
+        "T0013/geometry_matrix.json"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-08",
+      "description": "<=12ms p95 full-frame (<=20% reg) & <=5ms p50 CAP_DIFF + UBSan/ASan C hardening",
+      "evidence_files": [
+        "T0014/cap_diff.json",
+        "T0033/F5_DECISION.md",
+        "T0034/latency.json",
+        "T0043/dashboard.md",
+        "T0053/c_hardening.log"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-09",
+      "description": "Verified adapters across Chromium, Electron, GTK/Qt, Terminal + 24-task RL env",
+      "evidence_files": [
+        "T0035/chromium_pack.log",
+        "T0036/gtk_term.log",
+        "T0040/4app_stress.json",
+        "T0054/rl_scorecard.json"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-10",
+      "description": "Compiled procedures: 0 coords/screenshots/secrets, drift invalidation, planner fallback",
+      "evidence_files": [
+        "T0025/proc_wired.log",
+        "T0026/compiler_audit.json"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-11",
+      "description": "0 secret leaks across logs/traces/procedures/errors; per-capability auth & password mask",
+      "evidence_files": [
+        "T0004/canary_check.log",
+        "T0038/security_v2.log",
+        "T0050/security_audit.json",
+        "T0050/SECURITY_AUDIT.md"
+      ],
+      "missing_files": [],
+      "passed": true
+    },
+    {
+      "req_id": "REQ-12",
+      "description": "Clean archive build, wheel install, doctor v2, Contract v3, SKILL.md parity, migration/rollback",
+      "evidence_files": [
+        "T0044/doctor_v2.json",
+        "T0045/contract_v3.log",
+        "T0046/docs_parity.log",
+        "T0047/migration.log",
+        "T0049/clean_install.log"
+      ],
+      "missing_files": [],
+      "passed": true
+    }
+  ]
+}

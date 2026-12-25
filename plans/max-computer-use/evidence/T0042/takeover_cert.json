@@ -1,8 +1,8 @@
 {
   "total_trials": 70,
-  "p50_abort_ms": 0.284,
-  "p95_abort_ms": 14.623,
-  "max_abort_ms": 15.097,
+  "p50_abort_ms": 0.207,
+  "p95_abort_ms": 14.608,
+  "max_abort_ms": 15.065,
   "post_takeover_writes": 0,
   "stuck_inputs": 0,
   "stale_obs_rejected": 70,
@@ -28,36 +28,36 @@
       "aborted": 20,
       "stale_rejected": 20,
       "resumed": 20,
-      "p50_ms": 0.231,
-      "p95_ms": 0.327,
-      "max_ms": 0.561
+      "p50_ms": 0.205,
+      "p95_ms": 0.237,
+      "max_ms": 0.273
     },
     "focus_steal": {
       "trials": 20,
       "aborted": 20,
       "stale_rejected": 20,
       "resumed": 20,
-      "p50_ms": 0.282,
-      "p95_ms": 0.371,
-      "max_ms": 0.445
+      "p50_ms": 0.2,
+      "p95_ms": 0.257,
+      "max_ms": 0.365
     },
     "mid_drag_cancel": {
       "trials": 20,
       "aborted": 20,
       "stale_rejected": 20,
       "resumed": 20,
-      "p50_ms": 14.451,
-      "p95_ms": 14.984,
-      "max_ms": 15.097
+      "p50_ms": 14.487,
+      "p95_ms": 14.955,
+      "max_ms": 15.065
     },
     "baton_pass": {
       "trials": 10,
       "aborted": 10,
       "stale_rejected": 10,
       "resumed": 10,
-      "p50_ms": 0.166,
-      "p95_ms": 0.254,
-      "max_ms": 0.254
+      "p50_ms": 0.127,
+      "p95_ms": 0.172,
+      "max_ms": 0.172
     }
   }
 }

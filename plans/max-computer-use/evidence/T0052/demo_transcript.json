@@ -1,0 +1,72 @@
+{
+  "demo": "T0052 Day-90 Live Demonstration",
+  "executed_at_utc": "2026-12-25T03:18:51Z",
+  "certified_rc_tag": "v0.3.0-rc1",
+  "certified_git_rev": "94490d4a6430a695b68d3896a4757a8991ff4f01",
+  "wall_seconds": 2.38,
+  "host_canary_before": {
+    "wayland_display": "wayland-1",
+    "active_window_addr": "0x5618b03e5cf0",
+    "clipboard_sha256": "200c936def2f9c911567ff21018df836f73016c365caaa7f13cfedf02f4d7003"
+  },
+  "host_canary_after": {
+    "wayland_display": "wayland-1",
+    "active_window_addr": "0x5618b03e5cf0",
+    "clipboard_sha256": "200c936def2f9c911567ff21018df836f73016c365caaa7f13cfedf02f4d7003"
+  },
+  "host_canary_intact": true,
+  "orphan_sway_pids": 0,
+  "negative_isolation_check_rc": 1,
+  "pillars": {
+    "pillar_1_parallel_isolated_seats": {
+      "ok": true,
+      "concurrent_seats": 2,
+      "seat1_socket": "/tmp/skydive-demo-web-3354785-i1x8rmsi/wayland-1",
+      "seat2_socket": "/tmp/skydive-demo-desk-3354785-qvvzd9y0/wayland-1",
+      "gpu_render_node_present": true,
+      "elapsed_ms": 170.03
+    },
+    "pillar_2_four_app_classes": {
+      "ok": true,
+      "chromium": {
+        "project": "Skydive-v0.3",
+        "track": "rc"
+      },
+      "electron_routes": [
+        "cdp",
+        "atspi_fallback"
+      ],
+      "password_masked": true,
+      "gtk4": {
+        "tag": "v0.3.0-rc1_東京",
+        "telemetry": true
+      },
+      "terminal_receipt": "DAY90_OK",
+      "sigint": false,
+      "elapsed_ms": 1550.99
+    },
+    "pillar_3_zero_vlm_compiled_replay": {
+      "ok": true,
+      "replays": 2,
+      "total_planner_calls": 0,
+      "events": [
+        {
+          "project": "Replay-Alpha",
+          "track": "beta"
+        },
+        {
+          "project": "Replay-Beta-東京",
+          "track": "rc"
+        }
+      ],
+      "elapsed_ms": 135.08
+    },
+    "pillar_4_human_baton_pass": {
+      "ok": true,
+      "hold_state": "HUMAN_HOLD",
+      "stale_obs_rejected": true,
+      "resumed_state": "ACTIVE_AGENT",
+      "elapsed_ms": 0.07
+    }
+  }
+}

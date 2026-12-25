@@ -11,11 +11,11 @@
   "image_bytes": 458.9,
   "total_image_bytes": 9178,
   "image_bytes_reduction_pct": 99.63,
-  "wall_seconds": 5.02,
-  "human_attention_seconds": 0.2404,
-  "verified_jobs_per_human_hour": 284525.8,
+  "wall_seconds": 6.18,
+  "human_attention_seconds": 0.2405,
+  "verified_jobs_per_human_hour": 284407.5,
   "baseline_verified_jobs_per_human_hour": 7578.9,
-  "jobs_per_human_hour_speedup": 37.54,
+  "jobs_per_human_hour_speedup": 37.53,
   "orphan_sway_pids": 0,
   "by_category": {
     "browser_research_form_modal": 5,
@@ -45,7 +45,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 596.7,
+      "elapsed_ms": 914.32,
       "oracle_passed": true
     },
     {
@@ -65,7 +65,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 322.51,
+      "elapsed_ms": 371.59,
       "oracle_passed": true
     },
     {
@@ -87,7 +87,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 257.76,
+      "elapsed_ms": 332.39,
       "oracle_passed": true
     },
     {
@@ -109,7 +109,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 181.37,
+      "elapsed_ms": 280.77,
       "oracle_passed": true
     },
     {
@@ -131,7 +131,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 228.36,
+      "elapsed_ms": 311.72,
       "oracle_passed": true
     },
     {
@@ -151,7 +151,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 133.39,
+      "elapsed_ms": 147.19,
       "oracle_passed": true
     },
     {
@@ -171,7 +171,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 212.33,
+      "elapsed_ms": 171.63,
       "oracle_passed": true
     },
     {
@@ -191,7 +191,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 45.73,
+      "elapsed_ms": 46.28,
       "oracle_passed": true
     },
     {
@@ -211,7 +211,7 @@
       "vlm_calls": 0,
       "image_bytes": 3778,
       "human_attention_s": 0.01,
-      "elapsed_ms": 1.4,
+      "elapsed_ms": 2.07,
       "oracle_passed": true
     },
     {
@@ -231,7 +231,7 @@
       "vlm_calls": 1,
       "image_bytes": 5400,
       "human_attention_s": 0.01,
-      "elapsed_ms": 66.88,
+      "elapsed_ms": 88.02,
       "oracle_passed": true
     },
     {
@@ -251,7 +251,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 428.62,
+      "elapsed_ms": 477.71,
       "oracle_passed": true
     },
     {
@@ -271,7 +271,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 423.97,
+      "elapsed_ms": 440.3,
       "oracle_passed": true
     },
     {
@@ -291,7 +291,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 353.8,
+      "elapsed_ms": 426.7,
       "oracle_passed": false
     },
     {
@@ -311,7 +311,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 787.39,
+      "elapsed_ms": 778.97,
       "oracle_passed": true
     },
     {
@@ -330,8 +330,8 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.0504,
-      "elapsed_ms": 370.49,
+      "human_attention_s": 0.0505,
+      "elapsed_ms": 453.28,
       "oracle_passed": true
     },
     {
@@ -351,7 +351,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 180.33,
+      "elapsed_ms": 187.42,
       "oracle_passed": true
     },
     {
@@ -369,7 +369,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 137.69,
+      "elapsed_ms": 147.97,
       "oracle_passed": true
     },
     {
@@ -389,7 +389,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 202.88,
+      "elapsed_ms": 252.61,
       "oracle_passed": true
     },
     {
@@ -403,14 +403,14 @@
       },
       "observed": {
         "kind": "ho19",
-        "path": "/tmp/pytest-of-zero/pytest-521/test_heldout20_real_world_benc0/workspace/ho19_cfg.toml",
+        "path": "/tmp/pytest-of-zero/pytest-523/test_heldout20_real_world_benc0/workspace/ho19_cfg.toml",
         "summary": "Cfg_café_19",
         "file_exists": true
       },
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 210.1,
+      "elapsed_ms": 425.27,
       "oracle_passed": true
     },
     {
@@ -432,7 +432,7 @@
       "vlm_calls": 0,
       "image_bytes": 0,
       "human_attention_s": 0.01,
-      "elapsed_ms": 196.93,
+      "elapsed_ms": 275.13,
       "oracle_passed": true
     }
   ]
