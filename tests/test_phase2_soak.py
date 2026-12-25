@@ -276,6 +276,8 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
         subprocess.run(["swaymsg", "default_border none"], env=seat1.env, check=True, timeout=5.0)
         subprocess.run(["swaymsg", "default_border none"], env=seat2.env, check=True, timeout=5.0)
 
+        from skydive.seat_apps import chromium_env_flags
+
         # Seat 1 app: Chromium on 1920x1080@1
         chrome = subprocess.Popen(
             [
@@ -286,6 +288,7 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--disable-gpu-sandbox",
+                *chromium_env_flags(),
                 f"--user-data-dir={profile_dir}",
                 url,
             ],

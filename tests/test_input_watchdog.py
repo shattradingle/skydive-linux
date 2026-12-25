@@ -326,6 +326,8 @@ def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
 
     try:
         subprocess.run(["swaymsg", "default_border none"], env=seat.env, check=True, timeout=5.0)
+        from skydive.seat_apps import chromium_env_flags
+
         chrome = subprocess.Popen(
             [
                 chromium_bin,
@@ -335,6 +337,7 @@ def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--disable-gpu-sandbox",
+                *chromium_env_flags(),
                 f"--user-data-dir={profile_dir}",
                 url,
             ],

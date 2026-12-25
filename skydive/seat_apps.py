@@ -21,11 +21,18 @@ def find_chromium_binary() -> str:
     configured = os.environ.get("SKYDIVE_CHROMIUM_BIN", "").strip()
     if configured:
         return shutil.which(configured) or ""
-    for name in ("chromium", "chromium-browser", "google-chrome"):
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome"):
         executable = shutil.which(name)
         if executable:
             return executable
     return ""
+
+
+def chromium_env_flags() -> list[str]:
+    """Optional container/CI flags (opt-in via SKYDIVE_CHROMIUM_NO_SANDBOX=1)."""
+    if os.environ.get("SKYDIVE_CHROMIUM_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        return ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+    return []
 
 
 def _free_loopback_port() -> int:
@@ -137,6 +144,7 @@ class SeatAppLauncher:
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-sync",
+            *chromium_env_flags(),
             f"--user-data-dir={prof}",
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",

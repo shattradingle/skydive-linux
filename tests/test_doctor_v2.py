@@ -72,12 +72,13 @@ def test_doctor_v2_negative_missing_binary_and_display_exits_1_no_traceback():
 
 def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
     import shutil
-    from setuptools import build_meta
 
     cfg = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = cfg.get("project", {}).get("optional-dependencies", {})
     for extra in ("bench", "tracking", "browser", "all"):
         assert extra in extras, f"missing optional extra [{extra}] in pyproject.toml"
+
+    build_meta = pytest.importorskip("setuptools.build_meta", reason="setuptools required for offline PEP 517 wheel check")
 
     # 1. Build a PEP 517 wheel offline using setuptools.build_meta (works with or without pip)
     wheel_dir = tmp_path / "wheels"

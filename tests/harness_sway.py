@@ -340,6 +340,8 @@ class HeadlessSwayHarness:
         prof = profile_dir or (self.runtime_dir / "chromium-profile")
         prof.mkdir(parents=True, exist_ok=True)
         port = cdp_port if cdp_port is not None else _free_loopback_port()
+        from skydive.seat_apps import chromium_env_flags
+
         argv = [
             chrome,
             "--ozone-platform=wayland",
@@ -348,6 +350,7 @@ class HeadlessSwayHarness:
             "--disable-background-networking",
             "--disable-sync",
             "--force-renderer-accessibility",
+            *chromium_env_flags(),
             f"--user-data-dir={prof}",
             f"--remote-debugging-port={port}",
             "--window-size=1280,720",

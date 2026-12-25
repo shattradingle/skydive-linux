@@ -187,6 +187,8 @@ async def test_cap_diff_static_and_moving_patch_benchmark():
 
     try:
         subprocess.run(["swaymsg", "default_border none"], env=seat.env, check=True, timeout=5.0)
+        from skydive.seat_apps import chromium_env_flags
+
         chrome = subprocess.Popen(
             [
                 chromium_bin,
@@ -196,6 +198,7 @@ async def test_cap_diff_static_and_moving_patch_benchmark():
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--disable-gpu-sandbox",
+                *chromium_env_flags(),
                 f"--user-data-dir={profile_dir}",
                 url,
             ],

@@ -235,6 +235,8 @@ async def test_live_sway_geometry_matrix():
         _swaymsg(seat.env, "default_border none")
         _swaymsg(seat.env, "default_floating_border none")
 
+        from skydive.seat_apps import chromium_env_flags
+
         chrome = subprocess.Popen(
             [
                 chromium_bin,
@@ -244,6 +246,7 @@ async def test_live_sway_geometry_matrix():
                 "--ozone-platform=wayland",
                 "--enable-features=UseOzonePlatform",
                 "--disable-gpu-sandbox",
+                *chromium_env_flags(),
                 f"--user-data-dir={profile_dir}",
                 url,
             ],

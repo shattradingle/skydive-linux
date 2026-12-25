@@ -47,7 +47,7 @@ class SecurityPolicy:
     allowed_upload_dirs: tuple[str | Path, ...] | None = None
     mask_protected_regions: bool = True
     audit_log_path: str | Path | None = None
-    seat_allowed_apps: tuple[str, ...] = ("chromium", "google-chrome", "zenity", "alacritty", "kitty", "foot")
+    seat_allowed_apps: tuple[str, ...] = ("chromium", "chromium-browser", "google-chrome", "chrome", "zenity", "alacritty", "kitty", "foot")
     allow_personal_browser_profile: bool = False
     audit_events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=500), repr=False)
 
