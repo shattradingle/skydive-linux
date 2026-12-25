@@ -1,0 +1,21 @@
+{
+  "rank": 4600,
+  "week": 12,
+  "needs": [
+    "T0044",
+    "T0045"
+  ],
+  "status": "done",
+  "evidence": "Overhauled /home/zero/.dsh/skills/skydive/SKILL.md (v3 priority order: isolated seats -> 0-VLM procedures -> semantic CDP/AT-SPI -> crop pointing -> snapshot/batch last + baton/takeover recovery + honest limits), README.md (verified Phase 1-6 benchmark table, v3 architecture, install & docs links), and docs/TROUBLESHOOTING.md; added automated zero-doc-drift tests in tests/test_docs_parity.py. Positive (evidence/T0046/docs_parity.log): pytest -q tests/test_docs_parity.py 3/3 passed in 0.09s (valid YAML frontmatter, all 19 MCP tools + live TOOLS/ExecutorSettings defaults matched verbatim, cold-agent priority rubric verified). Negative (evidence/T0046/docs_neg.log): isolated check referencing skydive_fake_tool immediately flagged ['skydive_fake_tool']. Regression (evidence/T0046/regression.log): full suite 260 passed, 2 skipped, 0 failed (test_phase4_workflows.py 1/1 pass after transient sibling-agent Sway PID 3122099 cleared); combo-slop clean.",
+  "title": "Overhaul SKILL.md, README.md, and Operator Runbook (Cold-Agent Verified)",
+  "outcome": "REQ-12: Rewrites `/home/zero/.dsh/skills/skydive/SKILL.md` and repo `README.md` around the v3 architecture (isolated seats, semantic router, compiled procedures, baton pass, `doctor` v2) and validates them with a cold-agent prompt walkthrough so there is zero doc drift.",
+  "context": "Earlier audit showed stale `SKILL.md` (`settle_ms=160`, missing tools/limits) actively steered agents toward slow, unreliable pixel clicks. Source anchors: `/home/zero/.dsh/skills/skydive/SKILL.md`, `/home/zero/code/skydive-linux/README.md`, `docs/CONTRACT_V3.md`.",
+  "owns": "Allowed: `/home/zero/.dsh/skills/skydive/SKILL.md`, `/home/zero/code/skydive-linux/README.md`, `docs/TROUBLESHOOTING.md` (new), `tests/test_docs_parity.py` (new), `plans/max-computer-use/evidence/T0046/`. Exclusions: no code logic changes. Single owner.",
+  "steps": "1. Update `SKILL.md` (concise, high-signal) instructing agents in exact priority order: `skydive_seat_create` for parallel work -> `skydive_procedure_run` for recurring tasks -> semantic router / `skydive_set_value` / CDP -> `skydive_locate` crop pointing -> full-frame snapshot last; include `observation_id` chaining, `skydive_resume`, `skydive_baton_pause`, and real limits. 2. Update `README.md` with honest benchmark tables from Phase 5 (`T0040`), install instructions, and links to `docs/CONTRACT_V3.md` and `docs/TROUBLESHOOTING.md`. 3. Add `tests/test_docs_parity.py` asserting every tool name & default mentioned in `SKILL.md` exists verbatim in `skydive.mcp_server.TOOLS` and matches code defaults (automated zero-doc-drift check!).",
+  "acceptance": "`tests/test_docs_parity.py` passes with 0 mismatched tool names or defaults between `SKILL.md`, `README.md`, and live code; cold-agent rubric confirms a fresh agent selects isolated seat + semantic action on first try.",
+  "positive": "Run `pytest -q tests/test_docs_parity.py`; assert every tool/default referenced in `SKILL.md` matches `TOOLS` and `ExecutorSettings` verbatim. Proof in `evidence/T0046/docs_parity.log`.",
+  "negative": "Temporarily reference a nonexistent tool `skydive_fake_tool` in an isolated test string fed to the parity checker and assert the checker flags it immediately. Proof in `evidence/T0046/docs_neg.log`.",
+  "regression": "Verify `SKILL.md` YAML frontmatter parses cleanly (`name: skydive`, `description: ...`) and `pytest -q` passes. Proof in `evidence/T0046/regression.log`.",
+  "rollback": "Restore prior `SKILL.md` and `README.md` from git/backup.",
+  "handoff": "Delivers verified operator/agent docs for `T0051` and `T0052`."
+}

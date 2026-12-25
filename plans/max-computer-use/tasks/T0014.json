@@ -1,0 +1,20 @@
+{
+  "rank": 1400,
+  "week": 4,
+  "needs": [
+    "T0013"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:04Z; native -Werror build clean; live headless Sway+Chromium CAP_DIFF: static_bytes=0 (15/15), moving 60x40 patch diff_p50_ms=4.552ms (<=5.0ms), avg_diff_bytes=2155.5 vs full_cap_bytes=419827 (99.49% byte savings, ratio 0.0051); mismatched prev_hash & live 1920x1080->1280x720 resize force clean full-frame refresh; raw CAP n=100 p50=7.36ms/p95=11.66ms (0% regression vs T0008 p95=12.64ms); proofs: evidence/T0014/cap_diff.json, evidence/T0014/cap_diff_neg.log, evidence/T0014/regression.log",
+  "title": "Native Wayland dirty-rect diff capture (CAP_DIFF) in skydive_wl.c",
+  "outcome": "REQ-03, REQ-08: Adds native `CAP_DIFF` command computing changed pixel bounding box in C against the previous SHM frame — returning 0 bytes on unchanged frames and encoding ONLY the dirty tile crop at <=5 ms p50 when changed.",
+  "context": "`native/skydive_wl.c` already holds `st->cache.pixels` and `st->work_buf` and uses TurboJPEG. Sending 1280x720 JPEGs when only a 160x40 dialog or input changed wastes ~90% of encode time and VLM image tokens. Source anchors: `native/skydive_wl.c`, `skydive/native_client.py`, `skydive/timing.py`.",
+  "owns": "Allowed: `native/skydive_wl.c`, `skydive/native_client.py`, `skydive/timing.py`, `tests/test_cap_diff.py` (new), `plans/max-computer-use/evidence/T0014/`. Exclusions: do not alter `CAP` or `CAP_REGION` behavior. Single owner.",
+  "steps": "1. Retain a persistent full-res `prev_shm_pixels` reference buffer in `AppState` (freed on cleanup, invalidated on `geom_seq` change or `OUTPUT` switch). 2. Implement SIMD/64-bit word-aligned tile diffing (e.g. 16x16 or 32x32 pixel blocks) comparing current SHM buffer vs `prev_shm_pixels` to compute exact dirty bounding box `[rx, ry, rw, rh]` (padded by 8 px, clamped to bounds). 3. Implement `CAP_DIFF <quality> <cur_x> <cur_y> <overlay> <prev_hash>`: if no pixels changed and `prev_hash` matches, return `changed:false, bytes:0` without calling TurboJPEG; if changed area >65% of screen or `prev_hash` mismatches, encode full frame; otherwise encode only the dirty bbox at 1:1 native sharpness. 4. Add `NativeWaylandClient.capture_diff()` and benchmark p50/p95 latency & byte savings in headless Sway.",
+  "acceptance": "`CAP_DIFF` compiles with `-Werror`, returns `bytes==0` on static desktop, returns accurate dirty `bbox` covering a synthetic moving 60x40 patch at <=5 ms p50 and >=80% fewer bytes than full-frame `CAP`.",
+  "positive": "Run `pytest -q -m integration tests/test_cap_diff.py` moving a 60x40 colored box in headless Sway; assert static frame returns `changed=False, bytes=0`, moved box returns `changed=True` with `bbox` containing the box, `p50_ms <= 5.0`, and JPEG size <20% of full frame. Proof in `evidence/T0014/cap_diff.json`.",
+  "negative": "Trigger a live output resize (`geom_seq` bump) or pass mismatched `prev_hash`; assert `CAP_DIFF` forces a clean full-frame refresh (`bbox == [0,0,src_w,src_h]`) with zero corrupt buffer reads. Proof in `evidence/T0014/cap_diff_neg.log`.",
+  "regression": "Run `python3 bench_latency.py -n 100` and `pytest -q`; assert full-frame `CAP` p95 has <=5% regression and all existing tests pass. Proof in `evidence/T0014/regression.log`.",
+  "rollback": "Remove `CAP_DIFF` command handler and `prev_shm_pixels` buffer; `CAP` and `CAP_REGION` unaffected.",
+  "handoff": "Delivers `capture_diff()` consumed by `T0028` (Diff-Crop Visual Context), `T0033` (F5 Capture Benchmark), and `T0034`."
+}

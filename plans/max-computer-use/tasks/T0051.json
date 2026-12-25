@@ -1,0 +1,31 @@
+{
+  "rank": 5100,
+  "week": 13,
+  "needs": [
+    "T0040",
+    "T0041",
+    "T0042",
+    "T0043",
+    "T0044",
+    "T0045",
+    "T0046",
+    "T0047",
+    "T0048",
+    "T0049",
+    "T0050",
+    "T0053",
+    "T0054"
+  ],
+  "status": "pending",
+  "title": "Day-90 Release Candidate Integration & Full Regression Certification",
+  "outcome": "REQ-01..REQ-12: Certifies the complete integrated Release Candidate by running every unit, integration, contract, security, docs-parity, clean-install, and chaos check together on one single git revision with zero failures.",
+  "context": "Final certification gate depending on `T0040`–`T0050` (and transitively `T0001`–`T0039`). Must certify the exact revision presented in Day-90 demo (`T0052`). Source anchors: `plans/max-computer-use/VERIFY.md`, all `tests/`.",
+  "owns": "Allowed: `plans/max-computer-use/evidence/T0051/RC_CERTIFICATION.md`, `evidence/T0051/rc_summary.json`, `plans/max-computer-use/RUN.md`. Exclusions: zero code changes inside `T0051`; any failure opens a repair packet ranked `5150` and re-runs `T0051`. Single owner.",
+  "steps": "1. Record exact `git rev-parse HEAD` and confirm clean tree (no untracked junk). 2. Run in order on that single revision: `make -C native clean && make -C native -j4 all`, full `pytest -q`, full private headless-Sway `-m integration` suite, `scripts/rehearse_clean_install.sh`, `bench_report.py` regression gate, `combo-slop --repo /home/zero/code/skydive-linux`, and `skydive doctor --json`. 3. Cross-check every row of `VERIFY.md` (`REQ-01`..`REQ-12`) against live evidence artifacts on disk and confirm 12/12 PASS. 4. Tag local RC (`v0.3.0-rc1` locally, no push without user approval) and log certification in `RUN.md`.",
+  "acceptance": "100% of `REQ-01`..`REQ-12` verified on a single clean git revision with 0 test failures, 0 safety/security regressions, and clean `combo-slop` + clean-archive build.",
+  "positive": "Execute full RC certification script on clean HEAD; assert exit 0 and `rc_summary.json` shows `reqs_passed==12, reqs_failed==0, tests_failed==0`. Proof in `evidence/T0051/RC_CERTIFICATION.md`.",
+  "negative": "Verify that an incomplete requirement row (missing evidence file in dry-run check) causes the certification checker to fail with non-zero exit rather than signing off silently. Proof in `evidence/T0051/cert_neg.log`.",
+  "regression": "Confirm all 163 original baseline tests + all new Phase 1–6 tests pass together on the RC revision. Proof in `evidence/T0051/full_pytest.log`.",
+  "rollback": "Do not proceed to `T0052`; open repair packet at rank `5150` and re-certify `T0051` after fix.",
+  "handoff": "Certifies the exact release candidate executed in `T0052` (Day-90 Live Demo)."
+}

@@ -1,0 +1,21 @@
+{
+  "rank": 2600,
+  "week": 7,
+  "needs": [
+    "T0004",
+    "T0025"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T00:57Z; implemented TraceCompiler (skydive/compiler.py) + skydive proc compile CLI + live end-to-end Chromium oracle audit (tests/test_trace_compiler.py); proofs: evidence/T0026/compiler_audit.json (4 compiled steps, param_keys=[customer,tier,agree], 0 occurrences of CANARY_ALICE in trace JSONL or saved procedures.json, replay with BOB_42 verified by HTTP oracle at planner_calls=0), evidence/T0026/compiler_neg.log (refuses executed_unverified, raw coord click, and password field with CompileError & 0 saved), evidence/T0026/regression.log (4/4 proc+telemetry pass); full suite 220 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Build Verified Trace Compiler (skydive/compiler.py)",
+  "outcome": "REQ-03, REQ-10, REQ-11: Automatically distills verified multi-step execution traces (`TaskTrace`) into clean, parameterized, coordinate-free, screenshot-free, secret-free `Procedure` templates ready for 0-VLM replay.",
+  "context": "Manually hand-writing procedures doesn't scale; compiling directly from verified `TaskTrace` (`T0004`) turns every recurring agent success into a permanent fast path while stripping all literals and pixels. Source anchors: `skydive/telemetry.py`, `skydive/procedures.py`, `skydive/policy.py`.",
+  "owns": "Allowed: `skydive/compiler.py` (new), `skydive/cli.py` (`skydive proc compile`), `tests/test_trace_compiler.py` (new), `plans/max-computer-use/evidence/T0026/`. Exclusions: never compile unverified (`executed_unverified` or failed) traces or raw pixel-only clicks. Single owner.",
+  "steps": "1. Implement `TraceCompiler.compile(trace, name, param_map)` reading verified semantic steps from `TaskTrace` (`set_value`, `activate`, `ensure_checked`, `wait_until`, `select_option`, `hotkey`), replacing every input value with named `param_key` placeholders and stripping all coordinates/images/literals. 2. Refuse compilation (`CompileError`) if any step was unverified, pixel-only without semantic target, or touched a `protected`/password field. 3. Run `validate_procedure()` + regex canary check before saving to `ProcedureStore`. 4. Test end-to-end: run an agent/router task once with value `'Alice'`, compile trace, replay compiled procedure with `'Bob'` at 0 planner calls, and confirm `'Alice'` never appears on disk.",
+  "acceptance": "Compiled procedures pass `validate_procedure()`, contain 0 literal values/secrets/coords/images, replay cleanly with new parameters at 0 planner calls, and refuse unverified/protected traces.",
+  "positive": "Run `pytest -q tests/test_trace_compiler.py`; execute task with `'CANARY_ALICE'`, compile to procedure, replay with `'BOB_42'` at 0 planner calls; assert `'BOB_42'` verified by oracle and grep of saved JSON finds 0 occurrences of `'CANARY_ALICE'`. Proof in `evidence/T0026/compiler_audit.json`.",
+  "negative": "Feed (a) an `executed_unverified` trace, (b) a trace with a raw coordinate click, and (c) a trace touching a password field; assert all 3 are refused with explicit `CompileError` and 0 procedures saved. Proof in `evidence/T0026/compiler_neg.log`.",
+  "regression": "Run `pytest -q tests/test_procedures_wired.py tests/test_telemetry_redaction.py`; assert 100% pass. Proof in `evidence/T0026/regression.log`.",
+  "rollback": "Remove `skydive/compiler.py` and `skydive proc compile`; manual `ProcedureStore.save` unaffected.",
+  "handoff": "Delivers automatic zero-VLM procedure compilation consumed by `T0027`, `T0032`, and `T0050`."
+}

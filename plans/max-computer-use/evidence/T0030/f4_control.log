@@ -1,0 +1,3 @@
+F4 Negative Control (FrameSubmissionFence disabled across 100 chaos trials):
+  stale_mutations_caught = 75 (required >= 10)
+  status = PASS_HARNESS_CATCHES_RACES

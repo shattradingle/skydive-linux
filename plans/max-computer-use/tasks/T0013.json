@@ -1,0 +1,21 @@
+{
+  "rank": 1300,
+  "week": 4,
+  "needs": [
+    "T0002",
+    "T0009"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-24T23:59Z; native -Werror build clean; live headless Sway+Chromium 6-config matrix all <=2.24px click error (1x: 2.236px, 1.5x+CAP_REGION: 1.414px, 2x: 1.414px, rot90: 1.414px, rot270: 2.0px, dual-output HEADLESS-2: 2.236px) in 2.12s; transform=99/scale=0 rejected with 0 input events; proofs: evidence/T0013/geometry_matrix.json, evidence/T0013/geom_neg.log, evidence/T0013/regression.log",
+  "title": "Multi-monitor, fractional HiDPI scale, and rotated output coordinate engine",
+  "outcome": "REQ-07: Replaces the `unsupported` block on HiDPI/rotated displays with mathematically verified logical↔physical coordinate transforms across multi-monitor, 1.5×/2× scale, and 90°/180°/270° rotated Wayland outputs.",
+  "context": "`native/skydive_wl.c` tracks `out_w/out_h/out_scale/out_transform` and supports `OUTPUT <name>`, but `executor.py` currently blocks `scale != 1` or `transform != 0`, and `wl_output` integer scale doesn't cover fractional scale (need `xdg-output-unstable-v1` logical size vs buffer pixel size!). Source anchors: `native/skydive_wl.c`, `native/Makefile`, `skydive/native_client.py`, `skydive/executor.py`.",
+  "owns": "Allowed: `native/protocols/xdg-output-unstable-v1.xml` (new), `native/Makefile`, `native/skydive_wl.c`, `skydive/native_client.py`, `skydive/executor.py`, `tests/test_geometry_transforms.py` (new), `plans/max-computer-use/evidence/T0013/`. Exclusions: do not break existing `CAP`/`CAP_REGION`/`MOVE` wire format. Single owner.",
+  "steps": "1. Bind `zxdg_output_manager_v1` in `native/skydive_wl.c` (with graceful fallback when absent) to obtain exact logical output position `(logical_x, logical_y)` and logical size `(logical_w, logical_h)` for fractional HiDPI (e.g. 1.5×) and rotated outputs. 2. Apply inverse transform rotation/flip when mapping captured buffer pixels ↔ logical screen coordinates and pointer `motion_absolute` extents, including `CAP_REGION` crop clamping and cursor crosshair projection. 3. Expose `logical_w/logical_h/buf_w/buf_h/transform` in `PING`/`CAP` JSON headers and update `check_supported_geometry()` to allow verified scales/transforms while still rejecting unknown/unmapped transforms. 4. Verify live on private headless Sway across 5 configs: `1920x1080@1`, `1920x1080@1.5`, `1920x1080@2`, `1920x1080 transform 90`, and dual-output `HEADLESS-1` + `HEADLESS-2` using a clickable hitbox window asserting <=3 px click error.",
+  "acceptance": "`make -C native -j4` compiles clean with `-Werror`, and live headless Sway matrix clicks hit within <=3 px on 1×, 1.5×, 2×, 90° rotated, 270° rotated, and dual-output setups.",
+  "positive": "Run `pytest -q -m integration tests/test_geometry_transforms.py`; assert click accuracy <=3 px across all 5 display configs and `OUTPUT HEADLESS-2` switches cleanly. Proof in `evidence/T0013/geometry_matrix.json`.",
+  "negative": "Pass an unmapped/corrupt transform enum value (e.g. `transform=99`) in a unit header test and verify `check_supported_geometry()` rejects it (`status='unsupported'`) with 0 input events. Proof in `evidence/T0013/geom_neg.log`.",
+  "regression": "Run `pytest -q tests/test_target_and_ownership.py tests/test_audit_fixes.py` (updating only tests that assumed scale=2 was unsupported if needed while keeping unknown-transform rejection). Proof in `evidence/T0013/regression.log`.",
+  "rollback": "Revert `skydive_wl.c`/`Makefile`/`native_client.py` to unit-scale-only guard; rebuild with `make -C native`.",
+  "handoff": "Delivers exact multi-monitor + HiDPI + rotation coordinate transforms consumed by `T0014`, `T0016`, `T0022`, and `T0041`."
+}

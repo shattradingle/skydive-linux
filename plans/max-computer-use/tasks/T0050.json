@@ -1,0 +1,22 @@
+{
+  "rank": 5000,
+  "week": 13,
+  "needs": [
+    "T0026",
+    "T0038",
+    "T0045"
+  ],
+  "status": "done",
+  "evidence": "Implemented adversarial end-to-end security, privacy & secret-redaction final audit in tests/test_security_final_audit.py injecting 4 unique canaries (CANARY_PW_991, CANARY_TOK_772, CANARY_CLIP_883, CANARY_VAL_664) across password visual masking, executor/TaskTrace JSONL, policy audit JSONL, redact_for_log, compiled TraceCompiler procedures.json, HTTP 401/WS 4403/malformed WS JSON errors, CLI non-loopback serve refusal, and external API host credential isolation, plus static shell=True scan across skydive/. Positive (evidence/T0050/SECURITY_AUDIT.md, security_audit.json): 2/2 passed in 0.61s with canary_leaks==0 across 10 surfaces, policy_bypasses==0 (allow_launch defaults to False, external host receives placeholder 'local' never env secrets), auth_failures_caught==4/4 (100.0%), password mask max interior luma==0 (<=5), and unsafe_shell_true_count==0. Negative (evidence/T0050/scanner_neg.log): intentionally unredacted canary fed to scan_artifacts_for_canaries() immediately flagged 1 leak. Regression (evidence/T0050/regression.log): 11/11 security regression passed in 0.48s; full suite 273 passed, 2 skipped, 0 failed; combo-slop clean.",
+  "title": "Security, Privacy & Secret-Redaction Final Audit",
+  "outcome": "REQ-11: Runs an end-to-end adversarial privacy/security audit across all code paths (MCP, HTTP/WS, CLI, JSONL traces, compiled procedures, masked screenshots, error messages) verifying 0 canary secret leaks and 0 policy bypasses.",
+  "context": "Final security sign-off before RC certification (`T0051`). Source anchors: `skydive/policy.py`, `skydive/privacy_mask.py`, `skydive/telemetry.py`, `skydive/compiler.py`, `skydive/server.py`.",
+  "owns": "Allowed: `tests/test_security_final_audit.py` (new), `plans/max-computer-use/evidence/T0050/security_audit.json`, `evidence/T0050/SECURITY_AUDIT.md`. Exclusions: no unapproved relaxation of `SecurityPolicy` defaults. Single owner.",
+  "steps": "1. Inject unique canary secrets (`CANARY_PW_991`, `CANARY_TOK_772`, `CANARY_CLIP_883`, `CANARY_VAL_664`) across every surface: password field, `set_value`, `paste`, HTTP `Authorization`, `AgentConfig.api_key`, `launch` denied command, and failed WS payload. 2. Run full workflows, trigger deliberate errors/crashes, compile procedures, and capture masked screenshots; scan ALL output logs, JSONL traces, `procedures.json`, HTTP/WS error bodies, and stderr output for any canary substring. 3. Verify `allow_launch` defaults to `False`, non-loopback `serve` refuses without `--allow-remote` + token, cross-origin WS returns 4403, and external API hosts never receive wrong env credentials. 4. Run `combo-slop` and static grep for unsafe `shell=True`/unredacted logging.",
+  "acceptance": "0 occurrences of any canary secret across all persisted/emitted artifacts, 100% policy/auth enforcement pass, and 0 unsafe `shell=True` or unredacted credential sinks.",
+  "positive": "Run `pytest -q tests/test_security_final_audit.py`; assert `evidence/T0050/security_audit.json` reports `canary_leaks==0`, `policy_bypasses==0`, `auth_failures_caught==100%`. Proof in `evidence/T0050/SECURITY_AUDIT.md`.",
+  "negative": "Verify the audit's leak detector itself by feeding an intentionally unredacted string into the scanner unit test and asserting the scanner immediately catches it and fails. Proof in `evidence/T0050/scanner_neg.log`.",
+  "regression": "Run `pytest -q tests/test_security_v2.py tests/test_security_and_lifecycle.py tests/test_telemetry_redaction.py`; assert 100% pass. Proof in `evidence/T0050/regression.log`.",
+  "rollback": "Any leak or policy bypass blocks `T0051` and triggers an immediate repair packet at rank `5050`.",
+  "handoff": "Provides `REQ-11` final security certificate for `T0051`."
+}

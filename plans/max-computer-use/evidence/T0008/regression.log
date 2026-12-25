@@ -1,0 +1,23 @@
+make: Entering directory '/home/zero/code/skydive-linux/native'
+make: Nothing to be done for 'all'.
+make: Leaving directory '/home/zero/code/skydive-linux/native'
+........................................................................ [ 40%]
+.............................................................s.......... [ 80%]
+...................................                                      [100%]
+=============================== warnings summary ===============================
+../../.local/lib/python3.14/site-packages/fastapi/testclient.py:1
+  /home/zero/.local/lib/python3.14/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+178 passed, 2 skipped, 1 warning in 13.79s
+Semantic clones (286 Python funcs scanned, >= 0.88): 12
+  - sim=0.983  plans/max-computer-use/evidence/T0006/run_f1.py:56 _wait_cdp  <->  plans/max-computer-use/evidence/T0007/run_f2.py:193 _wait_cdp
+  - sim=0.967  skydive/job_suite.py:153 _make_field_reader  <->  skydive/job_suite.py:154 _read
+  - sim=0.958  skydive/window_control.py:159 start  <->  skydive/window_control.py:164 close
+  - sim=0.957  skydive/hypr_ipc.py:183 move_window_px  <->  skydive/hypr_ipc.py:192 resize_window_px
+  - sim=0.957  skydive/native_client.py:314 move_rel  <->  skydive/native_client.py:324 scroll
+  - sim=0.95  bench_jobs.py:23 _git_rev  <->  skydive/job_suite.py:438 _git_revision
+  - sim=0.949  skydive/tracking.py:91 __init__  <->  skydive/tracking.py:119 propose
+  - sim=0.944  plans/max-computer-use/evidence/T0006/run_f1.py:122 do_GET  <->  plans/max-computer-use/evidence/T0007/run_f2.py:146 do_GET
+zero_orphan_sway=ok

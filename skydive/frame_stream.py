@@ -43,12 +43,16 @@ class FrameRingBuffer:
         quality: int | None = None,
         max_age_ms: float | None = None,
         generation: int | None = None,
+        geometry_seq: int | None = None,
     ) -> FrameMeta | None:
         if not self.frames:
             return None
         f = self.frames[-1]
         expected_gen = self.fence.generation if generation is None else generation
         if f.generation != expected_gen:
+            return None
+        cur_geom = getattr(self.client, "geometry_seq", None) if geometry_seq is None else geometry_seq
+        if cur_geom is not None and int(f.geometry_seq) != int(cur_geom):
             return None
         if scale is not None and abs(float(f.req_scale) - float(scale)) > 1e-3:
             return None
@@ -57,6 +61,9 @@ class FrameRingBuffer:
         if max_age_ms is not None and (monotonic_ms() - f.capture_mono_ms) > max_age_ms:
             return None
         return f
+
+    def clear(self) -> None:
+        self.frames.clear()
 
     async def start(self) -> None:
         if self._running:
@@ -88,6 +95,10 @@ class FrameRingBuffer:
                     cursor_y=cy,
                     overlay_cursor=False,
                 )
+                if f.generation != self.fence.generation:
+                    self.fence.advance()
+                    self.frames.clear()
+                    continue
                 self.frames.append(f)
                 if f.frame_hash != last_hash:
                     last_hash = f.frame_hash

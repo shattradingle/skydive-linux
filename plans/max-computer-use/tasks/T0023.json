@@ -1,0 +1,21 @@
+{
+  "rank": 2300,
+  "week": 6,
+  "needs": [
+    "T0017",
+    "T0022"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:46Z; refactored skydive/tracking.py with precomputed-FFT + int64-cumsum coarse-to-fine pure-NumPy/PIL backend (preserving cv2 fast path), implemented VisualTrackerAdapter in skydive/adapters/visual_tracker.py, and added optional.tracking_backend ('numpy') in skydive/doctor.py; verified 4/4 tests in 0.42 s (1 acquisition + 19 tracked repeat clicks on moving 640x360 target with 0 extra pointing calls, <=3 px accuracy, <15 ms median track time; window/generation/duplicate guards return None + needs_reacquire=True + 0 clicks); regression + skydive doctor --json pass; proofs: evidence/T0023/tracking.log, evidence/T0023/tracking_neg.log, evidence/T0023/regression.log",
+  "title": "Wire Visual Template Tracker with pure-NumPy/PIL fallback into Router & MCP",
+  "outcome": "REQ-03, REQ-05: Makes sub-10 ms repeat-click target tracking (`skydive/tracking.py`) usable out of the box even when `cv2` is not installed (using host's installed `numpy` + `PIL`), wired into `ActionRouter` with strict geometry/window invalidation and auto-reacquire.",
+  "context": "Observed 2026-12-24: `numpy` and `PIL` are installed on host, while `cv2` is MISSING (`tracking_cv2=false`, 2 tests skipped). `skydive/tracking.py` currently fails to import without `cv2`. Source anchors: `skydive/tracking.py`, `skydive/doctor.py`, `skydive/router.py`, `tests/test_tracking.py`.",
+  "owns": "Allowed: `skydive/tracking.py`, `skydive/adapters/visual_tracker.py` (new), `skydive/doctor.py`, `tests/test_tracking_numpy_and_wired.py` (new), `plans/max-computer-use/evidence/T0023/`. Exclusions: keep `cv2` fast path whenever `cv2` IS installed. Single owner.",
+  "steps": "1. Refactor `skydive/tracking.py` to support two backends: `cv2` (fast path when available) and `numpy`+`PIL` normalized cross-correlation (coarse-to-fine pyramid so search runs in <15 ms on 640x360 frames with zero OpenCV dependency). 2. Wire `VisualTrackerAdapter` into `ActionRouter` ahead of `VisionPointingAdapter` for repeated visual targets: acquire once via `T0022`, cache `TrackedTarget` keyed by `(seat_id, window_addr, description)`, invalidate immediately on `needs_reacquire=True` / window swap / geometry change, and reacquire cleanly. 3. Update `doctor.py` to report `tracking_backend: 'cv2' | 'numpy' | 'unavailable'` so `skydive doctor` accurately reflects live tracking availability. 4. Unskip/mirror `test_tracking.py` assertions under the pure-NumPy backend.",
+  "acceptance": "Tracking works out of the box on host with `cv2` absent (`tracking_backend=='numpy'`), tracks a moving target across 20 repeat frames with <=3 px error and 0 extra VLM calls, and invalidates immediately on window/geometry mismatch.",
+  "positive": "Run `pytest -q tests/test_tracking_numpy_and_wired.py`; assert 1 acquisition call + 19 tracked repeat clicks with 0 extra pointing calls, <=3 px accuracy, and <15 ms median track time. Proof in `evidence/T0023/tracking.log`.",
+  "negative": "Change `window_id`, change `generation`, or present 2 identical distractor patches; assert `propose()` returns `None`, sets `needs_reacquire=True`, and emits 0 clicks. Proof in `evidence/T0023/tracking_neg.log`.",
+  "regression": "Run `pytest -q tests/test_tracking.py tests/test_presence_and_pointing.py` and `skydive doctor --json`; assert 0 failures and accurate `tracking_backend`. Proof in `evidence/T0023/regression.log`.",
+  "rollback": "Revert `tracking.py` to optional `cv2`-only import and unregister `VisualTrackerAdapter`.",
+  "handoff": "Delivers zero-VLM repeat visual tracking consumed by `T0024`, `T0027`, and `T0044`."
+}

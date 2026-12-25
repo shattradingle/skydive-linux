@@ -1,0 +1,21 @@
+{
+  "rank": 1800,
+  "week": 5,
+  "needs": [
+    "T0003",
+    "T0017"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:17Z; implemented skydive/adapters/atspi_adapter.py (AtspiSemanticAdapter) + explicit PyGObject Selection/Value/Component/Action/EditableText bindings & libatspi cache invalidation (_clear_atspi_cache) in skydive/ax_tree.py; verified 3/3 unit + live headless Sway GTK4 fixture tests (Entry, Switch + idempotency, ListBox, SpinButton, Button, plus truthful unsupported on actionless GTK4 CheckButton) with 0 pointer/key/clipboard/VLM calls in 1.29 s; negative guards (out-of-range slider, disabled checkbox, protected password, duplicate label) halt with 0 fallthrough clicks; 15/15 targeted regression + 202/202 full suite pass; proofs: evidence/T0018/atspi_adapter.log, evidence/T0018/atspi_neg.log, evidence/T0018/regression.log",
+  "title": "Full Direct AT-SPI2 Semantic Adapter (Action, Selection, Value, EditableText)",
+  "outcome": "REQ-05: Expands Week-1's `EditableText`/`Action` slice into a complete AT-SPI2 semantic adapter supporting checkboxes/toggles, dropdown/list `Selection`, slider/spin `Value`, and `Component.grab_focus` with exact post-condition readback.",
+  "context": "Builds on `T0003` (`Atspi.EditableText.set_text_contents` + `Action.do_action`) and `T0017` (`ActionAdapter`). Source anchors: `skydive/ax_tree.py`, `skydive/router.py`, `skydive/executor.py`.",
+  "owns": "Allowed: `skydive/adapters/atspi_adapter.py` (new), `skydive/ax_tree.py`, `tests/test_atspi_adapter.py` (new), `plans/max-computer-use/evidence/T0018/`. Exclusions: do not touch `skydive/browser_cdp.py` or `native/`. Single owner.",
+  "steps": "1. Implement `AtspiSemanticAdapter` in `skydive/adapters/atspi_adapter.py` plugging into `ActionRouter`. 2. Add explicit PyGObject interface bindings (avoiding dispatch bugs as in `_read_atspi_text`): `Atspi.EditableText.set_text_contents`, `Atspi.Action.do_action`, `Atspi.Selection.select_child`, `Atspi.Value.set_current_value`, and `Atspi.Component.grab_focus`. 3. Verify every semantic mutation with a fresh local AT-SPI readback (`exact_value_match`, `checked_state`, `selected_child`, `numeric_value_match`) before returning `status='verified'`. 4. Test against both unit mock AT-SPI trees and real headless-Sway GTK widgets (entry, checkbox, combo/list, button).",
+  "acceptance": "All 4 AT-SPI semantic primitives (`set_value`, `activate`, `ensure_checked`, `select_option`/`set_numeric`) execute with 0 mouse/keyboard/clipboard calls and pass independent readback verification.",
+  "positive": "Run `pytest -q tests/test_atspi_adapter.py` (unit + headless Sway GTK fixture); assert 0 pointer/key/clipboard events and `status=='verified'` with exact readback across all 4 control types. Proof in `evidence/T0018/atspi_adapter.log`.",
+  "negative": "Pass out-of-range slider value, disabled checkbox, protected password entry, and duplicate label; assert explicit `blocked`/`protected`/`ambiguous`/`failed` receipts and 0 state corruption. Proof in `evidence/T0018/atspi_neg.log`.",
+  "regression": "Run `pytest -q tests/test_atspi_direct.py tests/test_ax_readback_and_set_value.py tests/test_outcome_driven_agent.py`; assert 100% pass. Proof in `evidence/T0018/regression.log`.",
+  "rollback": "Unregister `AtspiSemanticAdapter` from `ActionRouter`; `T0003` direct `set_value` remains intact.",
+  "handoff": "Delivers full AT-SPI2 adapter consumed by `T0020`, `T0024`, `T0036`, and `T0040`."
+}

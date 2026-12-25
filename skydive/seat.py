@@ -1,0 +1,316 @@
+"""Isolated Headed Seat Manager (T0009, F1 Candidate A: Private Headless Sway).
+
+Provisions a private Wayland display, private D-Bus session bus, private AT-SPI2
+bus + registry, and private wl-clipboard with zero global os.environ mutation and
+zero impact on the host desktop.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+_ATSPI_CONF_CANDIDATES = (
+    "/usr/share/defaults/at-spi2/accessibility.conf",
+    "/usr/share/dbus-1/accessibility.conf",
+)
+_ATSPI_REG_CANDIDATES = (
+    "/usr/lib/at-spi2-registryd",
+    "/usr/libexec/at-spi2-registryd",
+    "/usr/lib/at-spi2-core/at-spi2-registryd",
+)
+
+
+def _first_existing(paths: tuple[str, ...]) -> str:
+    for p in paths:
+        if p and os.path.exists(p):
+            return p
+    return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _reap_processes(procs: list[subprocess.Popen[Any]], wait_s: float = 1.0, *, leader_first: bool = False) -> None:
+    for p in reversed(procs):
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                if leader_first:
+                    # Signal main process first (e.g. Chromium browser process) so child storage/network services flush cleanly.
+                    p.terminate()
+                else:
+                    os.killpg(p.pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.1, wait_s)
+    for p in reversed(procs):
+        rem = max(0.0, deadline - time.monotonic())
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=rem)
+    for p in reversed(procs):
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        if p.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=0.5)
+
+
+@dataclass
+class SeatConfig:
+    width: int = 1920
+    height: int = 1080
+    scale: float = 1.0
+    transform: str = "normal"
+    startup_timeout_s: float = 5.0
+    enable_atspi: bool = True
+    sway_bin: str | None = None
+    seat_id: str | None = None
+
+
+@dataclass
+class SeatHandle:
+    seat_id: str
+    backend: str
+    wayland_display: str
+    dbus_address: str
+    atspi_address: str
+    swaysock: str
+    runtime_dir: Path
+    owner_lock: Path
+    env: dict[str, str]
+    output: dict[str, Any]
+    boot_ms: float
+    status: str = "ready"
+    cdp_port: int | None = None
+    _procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
+    _app_procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
+    _pids: list[int] = field(default_factory=list, repr=False)
+    _sway_proc: subprocess.Popen[Any] | None = field(default=None, repr=False)
+
+    def track_process(self, proc: subprocess.Popen[Any]) -> None:
+        self._app_procs.append(proc)
+        self._pids.append(proc.pid)
+
+    def tracked_pids(self) -> list[int]:
+        return list(self._pids)
+
+    def any_alive(self) -> bool:
+        return any(_pid_alive(pid) for pid in self._pids)
+
+    def is_healthy(self) -> bool:
+        if self.status != "ready":
+            return False
+        if self._sway_proc is not None and self._sway_proc.poll() is not None:
+            return False
+        sock = self.runtime_dir / self.wayland_display
+        return sock.exists()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_id": self.seat_id,
+            "backend": self.backend,
+            "wayland_display": self.wayland_display,
+            "dbus_address": self.dbus_address,
+            "atspi_address": self.atspi_address,
+            "output": dict(self.output),
+            "cdp_port": self.cdp_port,
+            "owner_lock": str(self.owner_lock),
+            "boot_ms": self.boot_ms,
+            "status": self.status if self.is_healthy() else "stopped",
+        }
+
+
+def _build_seat_env(runtime_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in (
+        "WAYLAND_DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SWAYSOCK",
+        "I3SOCK",
+        "DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "AT_SPI_BUS_ADDRESS",
+    ):
+        env.pop(key, None)
+    env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    env["WLR_BACKENDS"] = "headless"
+    env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+    env["XDG_SESSION_TYPE"] = "wayland"
+    env["GDK_BACKEND"] = "wayland"
+    env["QT_QPA_PLATFORM"] = "wayland"
+    env["GTK_A11Y"] = "atspi"
+    env["ACCESSIBILITY_ENABLED"] = "1"
+    env["NO_AT_BRIDGE"] = "0"
+    return env
+
+
+def _wait_for_path(path: Path, timeout_s: float) -> bool:
+    deadline = time.monotonic() + max(0.01, timeout_s)
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.015)
+    return path.exists()
+
+
+class SeatManager:
+    """Lifecycle manager for isolated headed Sway seats (`create`, `attach`, `health`, `list`, `stop`)."""
+
+    def __init__(self) -> None:
+        self._seats: dict[str, SeatHandle] = {}
+
+    def create(self, config: SeatConfig | None = None) -> dict[str, Any]:
+        cfg = config or SeatConfig()
+        seat_id = cfg.seat_id or f"seat_{uuid.uuid4().hex[:8]}"
+        if seat_id in self._seats:
+            return {"ok": False, "status": "blocked", "error": f"seat_already_exists:{seat_id}"}
+
+        sway_bin = cfg.sway_bin if cfg.sway_bin is not None else (shutil.which("sway") or "")
+        if not sway_bin or not os.path.exists(sway_bin):
+            return {"ok": False, "status": "unavailable", "error": f"seat_start_failed:sway_not_found:{sway_bin}"}
+
+        t0 = time.perf_counter()
+        runtime_dir = Path(tempfile.mkdtemp(prefix=f"skydive-{seat_id}-"))
+        os.chmod(runtime_dir, 0o700)
+        env = _build_seat_env(runtime_dir)
+        procs: list[subprocess.Popen[Any]] = []
+        pids: list[int] = []
+
+        def _spawn(argv: list[str]) -> subprocess.Popen[Any]:
+            p = subprocess.Popen(
+                argv,
+                env=dict(env),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            procs.append(p)
+            pids.append(p.pid)
+            return p
+
+        try:
+            deadline = time.monotonic() + max(0.01, float(cfg.startup_timeout_s))
+            dbus_addr = ""
+            atspi_addr = ""
+            dbus_bin = shutil.which("dbus-daemon")
+            if dbus_bin:
+                bus_sock = runtime_dir / "bus"
+                dbus_addr = f"unix:path={bus_sock}"
+                _spawn([dbus_bin, "--session", "--nofork", f"--address={dbus_addr}"])
+                rem = max(0.01, deadline - time.monotonic())
+                if not _wait_for_path(bus_sock, min(2.0, rem)):
+                    raise RuntimeError("private_dbus_timeout")
+                env["DBUS_SESSION_BUS_ADDRESS"] = dbus_addr
+
+                atspi_conf = _first_existing(_ATSPI_CONF_CANDIDATES)
+                atspi_reg = _first_existing(_ATSPI_REG_CANDIDATES)
+                if cfg.enable_atspi and atspi_conf:
+                    atspi_sock = runtime_dir / "atspi.sock"
+                    atspi_addr = f"unix:path={atspi_sock}"
+                    _spawn([dbus_bin, f"--config-file={atspi_conf}", "--nofork", f"--address={atspi_addr}"])
+                    rem = max(0.01, deadline - time.monotonic())
+                    if not _wait_for_path(atspi_sock, min(2.0, rem)):
+                        raise RuntimeError("private_atspi_timeout")
+                    env["AT_SPI_BUS_ADDRESS"] = atspi_addr
+                    if atspi_reg:
+                        _spawn([atspi_reg])
+
+            sway_cfg = runtime_dir / "sway.cfg"
+            sway_cfg.write_text(
+                f"output HEADLESS-1 resolution {int(cfg.width)}x{int(cfg.height)} "
+                f"scale {cfg.scale} transform {cfg.transform}\n"
+                "focus_follows_mouse yes\n"
+                "default_border none\n",
+                encoding="utf-8",
+            )
+            sway_proc = _spawn([sway_bin, "-c", str(sway_cfg)])
+
+            sock_path: Path | None = None
+            while time.monotonic() < deadline:
+                if sway_proc.poll() is not None:
+                    raise RuntimeError(f"sway_exited_early:{sway_proc.returncode}")
+                matches = [m for m in sorted(runtime_dir.glob("wayland-[0-9]*")) if not m.name.endswith(".lock")]
+                if matches:
+                    sock_path = matches[0]
+                    break
+                time.sleep(0.015)
+
+            if sock_path is None:
+                raise RuntimeError("sway_wayland_socket_timeout")
+
+            wayland_display = sock_path.name
+            env["WAYLAND_DISPLAY"] = wayland_display
+            sway_socks = sorted(runtime_dir.glob("sway-ipc.*.sock"))
+            swaysock = str(sway_socks[0]) if sway_socks else ""
+            if swaysock:
+                env["SWAYSOCK"] = swaysock
+
+            owner_lock = runtime_dir / f"skydive-owner-{wayland_display}.lock"
+            boot_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            handle = SeatHandle(
+                seat_id=seat_id,
+                backend="sway_headless",
+                wayland_display=wayland_display,
+                dbus_address=dbus_addr,
+                atspi_address=atspi_addr,
+                swaysock=swaysock,
+                runtime_dir=runtime_dir,
+                owner_lock=owner_lock,
+                env=env,
+                output={"name": "HEADLESS-1", "w": int(cfg.width), "h": int(cfg.height), "scale": float(cfg.scale), "transform": cfg.transform},
+                boot_ms=boot_ms,
+                status="ready",
+                _procs=procs,
+                _pids=pids,
+                _sway_proc=sway_proc,
+            )
+            self._seats[seat_id] = handle
+            return {"ok": True, "status": "ready", "seat": handle.to_dict(), "handle": handle}
+        except Exception as exc:
+            _reap_processes(procs, wait_s=1.0)
+            shutil.rmtree(runtime_dir, ignore_errors=True)
+            return {"ok": False, "status": "unavailable", "error": f"seat_start_failed:{exc}"}
+
+    def attach(self, seat_id: str) -> SeatHandle | None:
+        return self._seats.get(seat_id)
+
+    def list(self) -> list[dict[str, Any]]:
+        return [h.to_dict() for h in self._seats.values()]
+
+    def health(self, seat_id: str) -> dict[str, Any]:
+        h = self._seats.get(seat_id)
+        if h is None:
+            return {"ok": False, "status": "absent", "error": f"seat_not_found:{seat_id}"}
+        ok = h.is_healthy()
+        return {"ok": ok, "status": "ready" if ok else "stopped", "seat": h.to_dict()}
+
+    def stop(self, seat_id: str) -> dict[str, Any]:
+        h = self._seats.pop(seat_id, None)
+        if h is None:
+            return {"ok": False, "status": "absent", "error": f"seat_not_found:{seat_id}"}
+        h.status = "stopped"
+        # Gracefully stop GUI apps FIRST (leader SIGTERM) while Wayland/D-Bus are alive so browsers flush profiles/cookies!
+        if h._app_procs:
+            _reap_processes(h._app_procs, wait_s=2.5, leader_first=True)
+            h._app_procs.clear()
+        _reap_processes(h._procs, wait_s=1.0)
+        h._procs.clear()
+        shutil.rmtree(h.runtime_dir, ignore_errors=True)
+        return {"ok": True, "status": "stopped", "seat_id": seat_id, "orphans_alive": h.any_alive()}
+
+    def stop_all(self) -> None:
+        for sid in list(self._seats.keys()):
+            self.stop(sid)

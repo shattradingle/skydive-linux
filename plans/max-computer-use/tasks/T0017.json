@@ -1,0 +1,22 @@
+{
+  "rank": 1700,
+  "week": 5,
+  "needs": [
+    "T0007",
+    "T0012",
+    "T0016"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:09Z; implemented skydive/router.py (ActionAdapter, ActionContext, ActionRouter, strict LADDER_ORDER, SKYDIVE_ROUTER_MODE=auto|semantic_only|vlm_only, strict ambiguous/protected/blocked/failed stop rule) and Contract v3 make_v3_receipt() in skydive/contracts.py; 3/3 router unit tests + 23/23 v2 regression tests pass; proofs: evidence/T0017/router.log, evidence/T0017/router_neg.log, evidence/T0017/regression.log",
+  "title": "Implement Unified Semantic Action Router (skydive/router.py)",
+  "outcome": "REQ-03, REQ-05: Introduces the strict semantic-first fallback ladder (`ipc_cli` -> `browser_cdp` -> `atspi_direct` -> `visual_tracked` -> `visual_pointed` -> `vlm_fallback`) so pixels become the last resort instead of the default.",
+  "context": "Currently callers manually choose between pixel clicks, `set_value`, or raw `skydive_batch`. Fork F2 (`T0007`) verified browser CDP vs AT-SPI tradeoffs. Source anchors: `skydive/executor.py`, `skydive/contracts.py`, `skydive/mcp_server.py`.",
+  "owns": "Allowed: `skydive/router.py` (new), `skydive/contracts.py` (v3 receipt `route` field), `tests/test_router.py` (new), `plans/max-computer-use/evidence/T0017/`. Exclusions: adapter internals belong to `T0018`, `T0019`, `T0022`, `T0023`. Single owner.",
+  "steps": "1. Define `ActionAdapter` protocol (`name`, `supports(intent, ctx)`, `execute(intent, ctx) -> Receipt`) and `ActionRouter` executing adapters in strict priority order with per-seat routing. 2. Enforce the ambiguity stop rule: if a higher-priority semantic adapter returns `status in ('ambiguous', 'protected', 'blocked')`, HALT immediately — NEVER silently fall through to blind pixel clicking! Only fall through on `unsupported` or `absent` (when adapter cannot see that surface). 3. Support `SKYDIVE_ROUTER_MODE` (`auto` | `semantic_only` | `vlm_only`) for shadow testing and rollback. 4. Record exact `route`, `attempts`, `planner_calls`, and `image_bytes` on every Contract v3 receipt.",
+  "acceptance": "Router dispatches intents in strict priority order, halts cleanly on `ambiguous`/`protected`/`blocked` with 0 fallthrough clicks, falls through cleanly on `unsupported`, and honors `SKYDIVE_ROUTER_MODE`.",
+  "positive": "Run `pytest -q tests/test_router.py` with stub adapters for CDP, AT-SPI, and Vision; assert CDP handles browser intent (0 AT-SPI/vision calls), AT-SPI handles GTK intent (0 vision calls), and Vision handles custom canvas (`unsupported` above). Proof in `evidence/T0017/router.log`.",
+  "negative": "Make AT-SPI return `status='ambiguous'` (2 matching buttons) and `status='protected'` (password field); assert router returns that exact status immediately and NEVER invokes vision/click adapters. Proof in `evidence/T0017/router_neg.log`.",
+  "regression": "Run `pytest -q tests/test_truthful_status_and_batches.py tests/test_audit_fixes.py`; assert all existing v2 receipts stay green. Proof in `evidence/T0017/regression.log`.",
+  "rollback": "Set `SKYDIVE_ROUTER_MODE=vlm_only` or remove `skydive/router.py`; `DesktopExecutor` remains directly callable.",
+  "handoff": "Delivers `ActionRouter` & `ActionAdapter` interface plugged into by `T0018`, `T0019`, `T0022`, `T0023`, `T0024`, and `T0027`."
+}

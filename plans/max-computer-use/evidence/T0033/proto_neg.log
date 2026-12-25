@@ -1,0 +1,1 @@
+{"ok":true,"total_globals":73,"ext_image_copy_capture_v1":{"status":"unsupported","version":0},"ext_output_image_capture_source_v1":{"supported":true,"version":1},"zwp_linux_dmabuf_v1":{"supported":true,"version":5},"zwlr_screencopy_manager_v1":{"supported":true,"version":3,"copy_with_damage":true},"selected_fallback":"wlr_screencopy_shm"}

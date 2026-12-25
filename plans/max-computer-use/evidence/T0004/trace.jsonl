@@ -1,0 +1,2 @@
+{"ts_utc":"2026-12-24T23:34:25.923708Z","task_id":"task_889ca6cb80e1","elapsed_ms":0.05,"kind":"action","data":{"turn":0,"route":"atspi_editable_text","cmd":{"type":"set_value","target":"T","value":"<redacted len=13>"},"result":{"ok":true,"status":"verified","route":"atspi_editable_text"}}}
+{"ts_utc":"2026-12-24T23:34:25.923856Z","task_id":"task_889ca6cb80e1","elapsed_ms":0.19,"kind":"auth","data":{"api_key":"<redacted len=12>"}}

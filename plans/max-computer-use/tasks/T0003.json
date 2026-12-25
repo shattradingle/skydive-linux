@@ -1,0 +1,20 @@
+{
+  "rank": 300,
+  "week": 1,
+  "needs": [
+    "T0002"
+  ],
+  "status": "done",
+  "evidence": "skydive/ax_tree.py + skydive/executor.py + tests/test_atspi_direct.py: direct Atspi.EditableText.set_text_contents + Atspi.Action.do_action wired with GTK4 'button' role + actionable preference; live headless-Sway Zenity set 'café 東京' & 'Grüße' + clicked 'OK' with 0 keys, 0 clicks, 0 clipboard writes (4 passed in 1.17s); protected/disabled/ambiguous refused (0 mutations); 31 regression tests passed; proofs in plans/max-computer-use/evidence/T0003/",
+  "title": "Week-1 E2E slice: direct AT-SPI EditableText and Action.do_action fast path",
+  "outcome": "REQ-05: Enables clipboard-free, focus-free direct semantic `set_value` (`Atspi.EditableText.set_text_contents`) and `activate` (`Atspi.Action.do_action`) with exact untrimmed readback verification and clean fallback to keyboard/paste.",
+  "context": "Currently `skydive/executor.py:_run_set_value` always sends `ctrl+a` -> `backspace` -> `ctrl+v` (120 ms restore delay) and `_run_activate` always clicks coordinates. Source anchors: `skydive/ax_tree.py` (`_read_atspi_text`, `read_editable_value`), `skydive/executor.py` (`_run_set_value`, `_run_activate`).",
+  "owns": "Allowed: `skydive/ax_tree.py`, `skydive/executor.py`, `tests/test_atspi_direct.py` (new), `plans/max-computer-use/evidence/T0003/`. Exclusions: do not break existing `ReadbackResult` fields or `test_ax_readback_and_set_value.py`. Single owner.",
+  "steps": "1. Add `set_editable_text(target_name/element_id/app_filter, value)` and `do_default_action(target_name/element_id/app_filter)` helpers to `AXTreeDiffer` using explicit `Atspi.EditableText.set_text_contents(iface, value)` and `Atspi.Action.do_action(iface, 0)`, refusing protected/password/disabled/ambiguous nodes. 2. Update `DesktopExecutor._run_set_value` to attempt direct `EditableText` first when supported, then verify exact untrimmed readback; on `unsupported`/`inaccessible` fall back seamlessly to the existing `ctrl+a` + `type_text` path and record `route: 'atspi_editable_text' | 'keyboard_paste'`. 3. Update `DesktopExecutor._run_activate` to try `Action.do_action` when bounds are degenerate or `prefer_semantic=True`, falling back to coordinate click. 4. Add unit + live headless-Sway GTK Zenity tests proving zero clipboard touches and <15 ms execution for `café 東京` and `Grüße`.",
+  "acceptance": "Direct AT-SPI `set_value` sets exact Unicode strings (`café 東京`, `Grüße`, leading/trailing whitespace) with 0 clipboard writes, 0 key events, verified exact readback, and clean fallback when `EditableText` is absent.",
+  "positive": "Run `pytest -q tests/test_atspi_direct.py` (including headless Sway GTK Zenity fixture) and assert `route=='atspi_editable_text'`, `status=='verified'`, 0 clipboard mutations, and exact stdout bytes from Zenity. Proof in `evidence/T0003/atspi_direct.log`.",
+  "negative": "Target a `password text` field, a `disabled` button, and a duplicate-label control; assert `status` is `protected` / `blocked` / `ambiguous`, zero mutations occur, and no fallback paste/click runs. Proof in `evidence/T0003/atspi_neg.log`.",
+  "regression": "Run `pytest -q tests/test_ax_readback_and_set_value.py tests/test_outcome_driven_agent.py tests/test_complete_command_input.py`; assert 100% pass. Proof in `evidence/T0003/regression.log`.",
+  "rollback": "Gate direct path behind `ExecutorSettings.prefer_atspi_direct: bool = True` so setting `False` or reverting `ax_tree.py`/`executor.py` restores keyboard/paste `set_value` cleanly.",
+  "handoff": "Delivers direct AT-SPI mutation primitives consumed by `T0017` (Action Router) and `T0018` (full AT-SPI semantic adapter). Recheck PyGObject `Atspi.EditableText` dispatch on GTK4 in `T0036`."
+}

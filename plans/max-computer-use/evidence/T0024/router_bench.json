@@ -1,0 +1,42 @@
+{
+  "gate": "PHASE_3_SEMANTIC_ROUTER_EFFICIENCY",
+  "verdict": "PASS",
+  "auto": {
+    "mode": "auto",
+    "total_tasks": 20,
+    "verified": 20,
+    "verified_rate": 1.0,
+    "vlm_calls": 0,
+    "image_bytes": 33952,
+    "wall_ms": 1226.75,
+    "routes": {
+      "browser_cdp": 10,
+      "atspi_direct": 5,
+      "visual_tracked": 5,
+      "vlm_fallback": 0
+    },
+    "breakdown_ms": {
+      "web_10_tasks_ms": 290.06,
+      "gtk4_5_tasks_ms": 217.44,
+      "canvas_5_tasks_ms": 719.24
+    },
+    "ambiguous_fallthrough_clicks": 0
+  },
+  "vlm_only": {
+    "mode": "vlm_only",
+    "total_tasks": 20,
+    "verified": 20,
+    "verified_rate": 1.0,
+    "vlm_calls": 15,
+    "image_bytes": 169382,
+    "wall_ms": 9664.46,
+    "ambiguous_fallthrough_clicks": 0
+  },
+  "comparison": {
+    "verified_rate": 1.0,
+    "vlm_call_reduction_pct": 100.0,
+    "wall_time_speedup": 7.88,
+    "image_byte_reduction_pct": 79.96,
+    "ambiguous_fallthrough_clicks": 0
+  }
+}

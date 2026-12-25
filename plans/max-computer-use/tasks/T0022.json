@@ -1,0 +1,22 @@
+{
+  "rank": 2200,
+  "week": 6,
+  "needs": [
+    "T0013",
+    "T0017",
+    "T0021"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:40Z; implemented skydive/adapters/vision_pointing.py (VisionPointingAdapter, resolve_window_crop, compute_zoom_crop multi-view zoomed CAP_REGION corroboration), locate_target_ocr() & unreachable->status='unavailable' handling in skydive/pointing.py, skydive_locate MCP tool in skydive/mcp_server.py, and activate(visual_target=...) wiring in skydive/executor.py; verified 3/3 unit + mock-HTTP zoomed corroboration + live headless-Sway HTML5 <canvas> tests (found+corroborated<=3px + real canvas click oracle, 0 clicks on absent/ambiguous/connection-refused) in 2.59 s; 19/19 targeted regression + 210/210 full suite pass; proofs: evidence/T0022/pointing_wired.log, evidence/T0022/pointing_neg.log, evidence/T0022/regression.log",
+  "title": "Wire Presence-First Visual Pointing into ActionRouter, Executor, and MCP",
+  "outcome": "REQ-05: Promotes `skydive/pointing.py` from a standalone library to a live `ActionRouter` adapter and MCP `skydive_locate` tool with automatic native window-crop extraction, HiDPI remap, and honest independent corroboration.",
+  "context": "Implements F3 winner from `T0021`. `pointing.py` already supports `locate_target_checked`, `remap_crop_point`, and independent corroboration (`corroborate_url`/`corroborate_model`/`corroborate_jpeg`). Source anchors: `skydive/pointing.py`, `skydive/router.py`, `skydive/mcp_server.py`, `skydive/window_control.py`.",
+  "owns": "Allowed: `skydive/adapters/vision_pointing.py` (new), `skydive/pointing.py`, `skydive/mcp_server.py` (`skydive_locate`), `tests/test_pointing_wired.py` (new), `plans/max-computer-use/evidence/T0022/`. Exclusions: never click when status is `absent`, `ambiguous`, or `error`. Single owner.",
+  "steps": "1. Implement `VisionPointingAdapter` plugging into `ActionRouter` (after CDP and AT-SPI) that automatically crops the target window via native `CAP_REGION` (`T0013`), invokes `locate_target_checked()`, remaps to full-display coordinates, and optionally requests an independent zoomed re-crop around the predicted bbox as `corroborate_jpeg` (true multi-view corroboration!). 2. Expose `skydive_locate(description, window=..., corroborate=..., observation_id=...)` MCP tool returning `PointingResult` (`found|absent|ambiguous|error|unavailable`) without clicking. 3. Allow `activate(visual_target=...)` in `DesktopExecutor` to route through `VisionPointingAdapter` and refuse dispatch on non-`found` results. 4. Add unit + mock-HTTP + headless-Sway crop tests covering present, absent, ambiguous, and zoomed corroboration.",
+  "acceptance": "`skydive_locate` and `ActionRouter` locate visible custom-drawn targets via window crop, pass multi-view zoomed corroboration, return 0 clicks on absent/ambiguous targets, and handle unreachable grounder cleanly (`status='unavailable'`).",
+  "positive": "Run `pytest -q tests/test_pointing_wired.py`; assert window crop + zoomed corroboration returns `status=='found', corroborated==True` and clicks exact hitbox center within <=3 px. Proof in `evidence/T0022/pointing_wired.log`.",
+  "negative": "Test absent target, ambiguous target (2 identical icons), and connection-refused grounder; assert 0 pointer/click events emitted and distinct statuses (`absent`, `ambiguous`, `unavailable`). Proof in `evidence/T0022/pointing_neg.log`.",
+  "regression": "Run `pytest -q tests/test_presence_and_pointing.py tests/test_audit_fixes.py`; assert 100% pass. Proof in `evidence/T0022/regression.log`.",
+  "rollback": "Unregister `VisionPointingAdapter` from `ActionRouter` and remove `skydive_locate` tool; `pointing.py` library functions stay intact.",
+  "handoff": "Delivers live visual pointing consumed by `T0023`, `T0024`, `T0027`, and `T0037`."
+}

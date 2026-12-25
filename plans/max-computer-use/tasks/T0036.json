@@ -1,0 +1,21 @@
+{
+  "rank": 3600,
+  "week": 9,
+  "needs": [
+    "T0018",
+    "T0020"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:38Z; hardened AtspiSemanticAdapter (skydive/adapters/atspi_adapter.py) to bypass degenerate (0,0) bounds via direct AT-SPI Action/EditableText and refuse origin clicks with degenerate_bounds_needs_window_crop; added TerminalAdapter (skydive/adapters/terminal_adapter.py) recognizing Linux terminal classes with bracketed-paste-safe ctrl+shift+v / ctrl+shift+c chords, marker-file output verification, and non-editable set_value refusal; proofs: evidence/T0036/gtk_term.log (2/2 in 5.11s: 15 live GTK4 + 10 live Terminal tasks = 25/25 verified inside SeatManager with 0 (0,0) misclicks and 0 unintended SIGINTs), evidence/T0036/gtk_term_neg.log (ctrl+shift+v/c enforced, set_value refused with 0 keystrokes, degenerate bounds never click origin), evidence/T0036/regression.log (13/13 pass); full suite 236 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Real-App Adapter Pack: Native GTK4/Qt6 & Terminal/TUI Fast Path",
+  "outcome": "REQ-05, REQ-09: Completes the 4-app coverage matrix with hardened GTK/Qt AT-SPI quirk handling (degenerate `(0,0)` bounds auto-fallback to window crop + `Action.do_action`) and a direct Terminal/TUI adapter (clipboard/OSC/PTY-aware, zero OCR needed).",
+  "context": "`EVALUATION.md` noted GTK/Sway AT-SPI nodes often report degenerate `(0,0)` bounds, and terminal windows expose poor AT-SPI trees while supporting fast structured copy/paste/title/PTY checks. Source anchors: `skydive/adapters/atspi_adapter.py`, `skydive/ax_tree.py`, `skydive/router.py`.",
+  "owns": "Allowed: `skydive/adapters/terminal_adapter.py` (new), `skydive/adapters/atspi_adapter.py`, `tests/test_gtk_terminal_pack.py` (new), `plans/max-computer-use/evidence/T0036/`. Exclusions: never bypass `allow_launch=False` to run arbitrary shell commands outside an already-open authorized terminal window. Single owner.",
+  "steps": "1. Harden `AtspiSemanticAdapter` for GTK4/Qt6 quirks: when `bounds_valid==False` (degenerate `(0,0)` origin), automatically prefer `Action.do_action` / `EditableText.set_text_contents` before ever requesting visual window-crop pointing (`T0022`). 2. Implement `TerminalAdapter` recognizing common Linux terminal window classes (`kitty`, `foot`, `alacritty`, `wezterm`, `gnome-terminal`, `xterm`) using bracketed-paste-safe `ctrl+shift+v` / `ctrl+shift+c` chords (instead of `ctrl+v`/`ctrl+c` which send SIGINT in terminals!) and marker-based output readback. 3. Verify 15 GTK/dialog + 10 Terminal/TUI tasks inside `SeatManager` with independent file/stdout oracles.",
+  "acceptance": "GTK dialogs with degenerate `(0,0)` bounds complete via semantic AT-SPI without misclicking `(0,0)`; Terminal tasks use `ctrl+shift+v`/`ctrl+shift+c` cleanly (never accidentally sending `Ctrl+C` SIGINT) and verify exact command output.",
+  "positive": "Run `pytest -q -m integration tests/test_gtk_terminal_pack.py`; assert 25/25 GTK + Terminal tasks pass independent oracles with 0 `(0,0)` misclicks and 0 unintended SIGINTs. Proof in `evidence/T0036/gtk_term.log`.",
+  "negative": "Verify that sending `paste` to a terminal window uses `ctrl+shift+v` (not `ctrl+v`) and targeting a non-editable terminal with `set_value` refuses safely (`status='unsupported'`) rather than blindly sending `ctrl+a` + `backspace`. Proof in `evidence/T0036/gtk_term_neg.log`.",
+  "regression": "Run `pytest -q tests/test_atspi_adapter.py tests/test_atspi_direct.py tests/test_ax_readback_and_set_value.py`; assert 100% pass. Proof in `evidence/T0036/regression.log`.",
+  "rollback": "Unregister `TerminalAdapter` from `ActionRouter` and revert GTK4/Qt6 degenerate-bounds branch.",
+  "handoff": "Completes all 4 real-app classes certified in `T0040` and `T0048`."
+}

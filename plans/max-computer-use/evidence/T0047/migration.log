@@ -1,0 +1,12 @@
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python
+cachedir: .pytest_cache
+rootdir: /home/zero/code/skydive-linux
+configfile: pyproject.toml
+plugins: asyncio-1.5.0, anyio-4.16.0, platformdirs-4.14.10
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 2 items / 1 deselected / 1 selected
+
+tests/test_upgrade_migration.py::test_upgrade_migration_idempotent_rollback_and_v2_client_parity PASSED [100%]
+
+======================= 1 passed, 1 deselected in 0.24s ========================

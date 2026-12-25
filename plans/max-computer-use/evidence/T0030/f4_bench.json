@@ -1,0 +1,42 @@
+{
+  "experiment": "F4_speculative_prefetch_safety",
+  "trials": 200,
+  "clean_trials": 100,
+  "chaos_trials": 100,
+  "chaos_breakdown": {
+    "focus_steal": 25,
+    "window_move": 25,
+    "geometry_resize": 25,
+    "ipc_timeout": 25
+  },
+  "candidate_b_sequential": {
+    "total_p50_ms": 283.349,
+    "total_p95_ms": 415.312,
+    "turnaround_p50_ms": 27.355,
+    "turnaround_p95_ms": 39.652,
+    "stale_mutations": 0,
+    "framing_errors": 0
+  },
+  "candidate_a_speculative_fenced": {
+    "total_p50_ms": 269.012,
+    "total_p95_ms": 398.665,
+    "turnaround_p50_ms": 10.205,
+    "turnaround_p95_ms": 32.224,
+    "stale_mutations": 0,
+    "framing_errors": 0,
+    "prefetched_hits": 100,
+    "prefetched_invalidated_and_refreshed": 100,
+    "ipc_timeouts_recovered": 25
+  },
+  "deltas": {
+    "total_turn_p50_savings_pct": 5.06,
+    "client_turnaround_p50_savings_pct": 62.69,
+    "meets_25pct_total_turn_gate": false
+  },
+  "negative_control_fence_disabled": {
+    "chaos_trials": 100,
+    "stale_mutations_caught": 75,
+    "control_detected_races_gte_10": true
+  },
+  "decision": "FAIL_TOTAL_LATENCY_GATE_KEEP_STRICT_SEQUENTIAL_DEFAULT"
+}

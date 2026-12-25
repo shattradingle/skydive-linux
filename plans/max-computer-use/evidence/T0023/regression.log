@@ -1,0 +1,57 @@
+.....s                                                                   [100%]
+5 passed, 2 skipped in 0.14s
+{
+  "binary": {
+    "path": "/home/zero/code/skydive-linux/native/skydive_wl",
+    "exists": true,
+    "source": "repo"
+  },
+  "wayland": {
+    "ok": true,
+    "w": 1920,
+    "h": 1080,
+    "out_w": 1920,
+    "out_h": 1080,
+    "logical_w": 1920,
+    "logical_h": 1080,
+    "logical_x": 0,
+    "logical_y": 0,
+    "scale": 1,
+    "transform": 0,
+    "output": "DP-2",
+    "outputs": 1,
+    "geom_seq": 4,
+    "has_screencopy": true,
+    "has_pointer": true,
+    "has_keyboard": true
+  },
+  "hyprland_ipc": {
+    "available": true,
+    "socket": "/run/user/1000/hypr/11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1797782521_2030981498/.socket.sock",
+    "event_socket_available": true,
+    "lua_dispatch": true
+  },
+  "clipboard": {
+    "wl_copy": true,
+    "wl_paste": true
+  },
+  "optional": {
+    "atspi": true,
+    "atspi_bus": true,
+    "tracking_backend": "numpy",
+    "tracking_cv2": false,
+    "pillow": true
+  },
+  "input_guard": {
+    "pointer_drift": true,
+    "focus_watch": true,
+    "event_socket": true,
+    "keyboard_signal": false,
+    "isolated_seat_recommended": true
+  },
+  "degraded": [
+    "keyboard_takeover_signal_unavailable_use_isolated_seat"
+  ],
+  "mode": "full_control",
+  "ok": true
+}

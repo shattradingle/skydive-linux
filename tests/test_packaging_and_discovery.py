@@ -91,7 +91,8 @@ def test_pyproject_setuptools_package_discovery_clean():
         include=find_cfg.get("include", ["*"]),
         exclude=find_cfg.get("exclude", []),
     )
-    assert pkgs == ["skydive"]
+    assert "skydive" in pkgs
+    assert all(p == "skydive" or p.startswith("skydive.") for p in pkgs), f"unexpected packages: {pkgs}"
 
 
 def test_cli_works_outside_checkout_with_pythonpath(tmp_path):

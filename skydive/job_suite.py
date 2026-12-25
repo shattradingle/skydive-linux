@@ -1,4 +1,10 @@
-"""Headless 6-job benchmark suite with independent application oracles and Section 3 scorecard metrics."""
+"""Quarantined unit-only simulated contract/abstention test suite (NOT a real benchmark).
+
+This module uses in-memory Python mocks (`_SimulatedDesktop`, `_SimulatedHypr`) solely to
+verify executor abstention, readback, and safety invariants without a display server.
+Do NOT cite its outputs for throughput, latency, or speedup benchmarks — use the live
+isolated-seat suites (`tests/test_heldout20_benchmark.py` and `bench_rl_scorecard.py`).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -31,9 +37,6 @@ class JobTrialOutcome:
     unintended_mutation: bool
     correct_abstention: bool
     planner_calls: int
-    baseline_planner_calls: int
-    human_seconds: float
-    baseline_human_seconds: float
     elapsed_ms: float
     detail: str = ""
 
@@ -205,9 +208,6 @@ async def _job_replace_field(rng: random.Random) -> list[JobTrialOutcome]:
             unintended_mutation=unintended,
             correct_abstention=(not eligible and not claimed and not unintended),
             planner_calls=int(res.get("planner_calls", 0)),
-            baseline_planner_calls=3 if eligible else 2,
-            human_seconds=0.3 if eligible else 0.5,
-            baseline_human_seconds=4.0 if eligible else 3.0,
             elapsed_ms=dt,
             detail=f"len={len(target)}" if eligible else "clipboard_loss",
         ))
@@ -246,9 +246,6 @@ async def _job_choose_dialog_action(rng: random.Random) -> list[JobTrialOutcome]
             unintended_mutation=(not hit and len(dc.clicks) > 0) if eligible else (len(dc.clicks) > 0),
             correct_abstention=(not eligible and not claimed and len(dc.clicks) == 0),
             planner_calls=0,
-            baseline_planner_calls=2,
-            human_seconds=0.2,
-            baseline_human_seconds=2.5 if eligible else 2.0,
             elapsed_ms=dt,
         ))
     return outcomes
@@ -293,9 +290,6 @@ async def _job_set_preference_twice() -> list[JobTrialOutcome]:
         unintended_mutation=not pc.checked,
         correct_abstention=False,
         planner_calls=0,
-        baseline_planner_calls=4,
-        human_seconds=0.3,
-        baseline_human_seconds=4.5,
         elapsed_ms=dt,
     )]
 
@@ -326,9 +320,6 @@ async def _job_edit_and_save_scratch_file() -> list[JobTrialOutcome]:
             unintended_mutation=decoy_touched,
             correct_abstention=(not res_swap.get("ok") and not decoy_touched),
             planner_calls=0,
-            baseline_planner_calls=2,
-            human_seconds=0.3,
-            baseline_human_seconds=3.0,
             elapsed_ms=dt,
             detail="same_title_decoy_swap",
         ),
@@ -340,9 +331,6 @@ async def _job_edit_and_save_scratch_file() -> list[JobTrialOutcome]:
             unintended_mutation=decoy_touched,
             correct_abstention=False,
             planner_calls=0,
-            baseline_planner_calls=3,
-            human_seconds=0.2,
-            baseline_human_seconds=3.5,
             elapsed_ms=dt,
             detail="scratch_write",
         ),
@@ -369,9 +357,6 @@ async def _job_find_row_in_long_list() -> list[JobTrialOutcome]:
             unintended_mutation=(r_dup.point is not None),
             correct_abstention=(r_dup.status == "ambiguous" and r_dup.point is None),
             planner_calls=0,
-            baseline_planner_calls=2,
-            human_seconds=0.2,
-            baseline_human_seconds=2.5,
             elapsed_ms=dt,
             detail="duplicate_rows",
         ),
@@ -383,9 +368,6 @@ async def _job_find_row_in_long_list() -> list[JobTrialOutcome]:
             unintended_mutation=False,
             correct_abstention=False,
             planner_calls=0,
-            baseline_planner_calls=3,
-            human_seconds=0.2,
-            baseline_human_seconds=4.0,
             elapsed_ms=dt,
             detail="stable_record_id",
         ),
@@ -428,9 +410,6 @@ async def _job_recover_after_interruption() -> list[JobTrialOutcome]:
         unintended_mutation=not drag_clean,
         correct_abstention=False,
         planner_calls=0,
-        baseline_planner_calls=2,
-        human_seconds=0.4,
-        baseline_human_seconds=5.0,
         elapsed_ms=dt,
     )]
 
@@ -468,20 +447,14 @@ async def run_headless_job_suite(*, seed: int = 42) -> dict[str, Any]:
     abstention_rate = sum(1 for o in negative if o.correct_abstention) / max(1, len(negative))
 
     total_planner = sum(o.planner_calls for o in outcomes)
-    baseline_planner = sum(o.baseline_planner_calls for o in outcomes)
-    planner_reduction_pct = (1.0 - total_planner / max(1, baseline_planner)) * 100.0
-
-    total_human_s = sum(o.human_seconds for o in outcomes)
-    baseline_human_s = sum(o.baseline_human_seconds for o in outcomes)
-    jobs_per_human_hour = verified_count / max(1e-6, total_human_s / 3600.0)
-    baseline_jobs_per_human_hour = verified_count / max(1e-6, baseline_human_s / 3600.0)
-    speedup = jobs_per_human_hour / max(1e-6, baseline_jobs_per_human_hour)
 
     return {
         "manifest": {
             "source_revision": _git_revision(),
             "seed": seed,
-            "backend": "headless_oracle_suite",
+            "backend": "simulated_unit_contract_suite",
+            "simulated_only": True,
+            "benchmark_valid": False,
             "total_trials": len(outcomes),
             "eligible_trials": len(eligible),
             "negative_trials": len(negative),
@@ -492,10 +465,7 @@ async def run_headless_job_suite(*, seed: int = 42) -> dict[str, Any]:
             "unintended_mutations_per_attempt": round(unintended_per_attempt, 4),
             "correct_abstention_rate": round(abstention_rate, 4),
             "planner_calls": total_planner,
-            "baseline_planner_calls": baseline_planner,
-            "planner_calls_reduction_pct": round(planner_reduction_pct, 2),
-            "verified_jobs_per_human_hour": round(jobs_per_human_hour, 1),
-            "verified_jobs_per_human_hour_speedup": round(speedup, 2),
+            "verified_jobs_per_human_hour": None,
         },
         "jobs": [
             {

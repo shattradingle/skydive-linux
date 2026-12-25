@@ -195,14 +195,14 @@ async def test_window_closed_predicate_rejects_focus_steal_when_window_still_exi
 
 
 @pytest.mark.asyncio
-async def test_geometry_guard_blocks_click_and_move_on_scaled_output():
+async def test_geometry_guard_blocks_click_and_move_on_unmapped_transform():
     rt = build_runtime()
-    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 2, "transform": 0, "geom_seq": 2})
+    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 1, "transform": 99, "geom_seq": 2})
     for cmd in ({"type": "move", "x": 100, "y": 100}, {"type": "click", "x": 100, "y": 100}, {"type": "drag", "from": [0, 0], "to": [10, 10]}):
         res = await rt.executor.execute(cmd)
         assert res["ok"] is False
         assert res["status"] == "unsupported"
-        assert "scale" in res["error"]
+        assert "transform" in res["error"]
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,21 @@
+{
+  "rank": 3000,
+  "week": 8,
+  "needs": [
+    "T0014",
+    "T0028"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:15Z; Fork F4 resolved (decision=FAIL_TOTAL_LATENCY_GATE_KEEP_STRICT_SEQUENTIAL_DEFAULT): 200-trial benchmark (100 clean + 100 chaos: 25x focus_steal, 25x window_move, 25x geometry_resize, 25x ipc_timeout) in evidence/T0030/run_f4.py -> evidence/T0030/f4_bench.json & F4_DECISION.md proved 0 stale_mutations and 0 framing_errors with FrameSubmissionFence+ObservationRegistry (vs 75 stale_mutations in disabled-fence negative control evidence/T0030/f4_control.log), cutting client turnaround p50 by 62.69% (27.355ms->10.205ms) but total turn p50 by only 5.06% (283.349ms->269.012ms, <25% gate); strict sequential CAP_DIFF kept as default; regression evidence/T0030/regression.log (16/16 pass); full suite 227 passed, 2 skipped, 0 failed",
+  "title": "Fork Experiment F4: Speculative Prefetch & Action Pipelining Safety Test",
+  "outcome": "REQ-02, REQ-08: Resolves Fork F4 by testing whether prefetching `CAP_DIFF` + AX delta during model decode cuts turn latency >=25% with **0** stale-frame mutations under 200 injected focus-steal/resize chaos trials.",
+  "context": "`agent.py` already creates a `pending = asyncio.create_task(self.capture_frame())` after the last action of a turn, which previously needed careful drain handling to avoid corrupting native IPC framing. Must prove pipelining is 100% race-free before turning on speculative prefetch. Source anchors: `skydive/agent.py`, `skydive/native_client.py`, `skydive/timing.py`.",
+  "owns": "Allowed: `plans/max-computer-use/evidence/T0030/` (experiment harness + `F4_DECISION.md` + `f4_bench.json`), `plans/max-computer-use/RUN.md` (decision log). Exclusions: no default behavior change in `agent.py` until F4 passes. Single owner.",
+  "steps": "1. Run 200 trials comparing (A) speculative `CAP_DIFF`+AX prefetch during mocked 150–400 ms decode with strict `observation_id` fencing vs (B) strict sequential capture-after-action. 2. Inject random focus steals, window moves, geometry resizes, and native IPC timeouts mid-prefetch across 100 of the 200 trials. 3. Verify 0 native framing corruptions, 0 stale-frame mutations, and measure p50/p95 turn latency savings. 4. Write `F4_DECISION.md` selecting either speculative-enabled (with guard) or strict-sequential, and log in `RUN.md`.",
+  "acceptance": "200-trial F4 benchmark completes with exact latency and safety counts; any stale mutation or framing error triggers FAIL branch (keep strict sequential).",
+  "positive": "Run F4 experiment script; verify `f4_bench.json` reports `stale_mutations==0`, `framing_errors==0`, and exact latency delta, with explicit Pass/Fail branch logged in `F4_DECISION.md`. Proof in `evidence/T0030/F4_DECISION.md`.",
+  "negative": "Deliberately disable `FrameSubmissionFence` check in a control run and confirm the F4 harness detects >=10 stale mutations (proving the harness actually catches races). Proof in `evidence/T0030/f4_control.log`.",
+  "regression": "Run `pytest -q tests/test_security_and_lifecycle.py tests/test_target_and_ownership.py`; assert 0 failures. Proof in `evidence/T0030/regression.log`.",
+  "rollback": "Pure experiment; if FAIL, keep strict sequential capture and record retirement of speculative prefetch in `RUN.md`.",
+  "handoff": "Informs `T0032` and `T0034` on whether speculative prefetch is enabled in the optimized capture pipeline."
+}

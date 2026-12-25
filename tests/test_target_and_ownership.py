@@ -65,13 +65,22 @@ def test_geometry_change_advances_fence_and_updates_client_dimensions():
 
 def test_unsupported_output_scale_or_transform_rejected():
     rt = build_runtime()
-    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 2, "transform": 0, "geom_seq": 2})
-    ok, reason = rt.client.check_supported_geometry()
-    assert ok is False and "scale" in reason
+    # Valid HiDPI scale=2 and Wayland transforms 0..7 are supported by default since T0013
+    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "logical_w": 960, "logical_h": 540, "scale": 2, "transform": 0, "geom_seq": 2})
+    assert rt.client.check_supported_geometry()[0] is True
+    assert (rt.client.width, rt.client.height) == (960, 540)
+    # Explicit opt-out flags still reject scaled/rotated outputs
+    ok_opt, reason_opt = rt.client.check_supported_geometry(allow_scaled=False)
+    assert ok_opt is False and "scale" in reason_opt
 
-    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 1, "transform": 1, "geom_seq": 3})
-    ok2, reason2 = rt.client.check_supported_geometry()
-    assert ok2 is False and "transform" in reason2
+    # Invalid scale (<=0) and unmapped/corrupt transform (e.g. 99) MUST always be rejected
+    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 0, "transform": 0, "geom_seq": 3})
+    ok_s, reason_s = rt.client.check_supported_geometry()
+    assert ok_s is False and "scale" in reason_s
+
+    rt.client._apply_geometry_header({"out_w": 1920, "out_h": 1080, "scale": 1, "transform": 99, "geom_seq": 4})
+    ok_t, reason_t = rt.client.check_supported_geometry()
+    assert ok_t is False and "transform" in reason_t
 
 
 def test_observation_registry_rejects_stale_and_window_swap():

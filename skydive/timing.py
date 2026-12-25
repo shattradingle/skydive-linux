@@ -40,6 +40,10 @@ class FrameMeta:
     output_name: str = ""
     geometry_seq: int = 1
     observation_id: str = ""
+    changed: bool = True
+    full_frame: bool = True
+    diff_bbox: tuple[int, int, int, int] | None = None
+    logical_diff_bbox: tuple[int, int, int, int] | None = None
 
 
 class FrameSubmissionFence:

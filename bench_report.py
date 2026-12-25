@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Performance regression & cost dashboard + CI threshold gate (T0043, REQ-01/03/08).
+
+Compares a current Skydive benchmark/stress JSON against a baseline JSON (e.g. the
+Day-1 frozen scorecard at `plans/max-computer-use/evidence/T0008/scorecard.json`),
+renders a reproducible Markdown + JSON comparison table, and exits non-zero when:
+  - p95 capture/diff latency regresses beyond `--max-p95-regression` (default 0.20 = +20%)
+  - `verified_rate` drops below `--min-verified-rate` (default 0.95)
+  - `false_verified` / `false_verified_rate` is > 0
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+METRICS: tuple[tuple[str, str, str], ...] = (
+    ("cap_p50_ms", "Capture p50 (ms)", "lower"),
+    ("cap_p95_ms", "Capture p95 (ms)", "lower"),
+    ("diff_p50_ms", "CAP_DIFF p50 (ms)", "lower"),
+    ("diff_p95_ms", "CAP_DIFF p95 (ms)", "lower"),
+    ("vlm_calls", "VLM / Planner Calls", "lower"),
+    ("image_bytes", "Avg Image Bytes", "lower"),
+    ("verified_rate", "Verified Completion Rate", "higher"),
+    ("verified_jobs_per_human_hour", "Verified Jobs / Human-Hour", "higher"),
+)
+
+
+def _num(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if f == f else None  # reject NaN
+    except (TypeError, ValueError):
+        return None
+
+
+def _first_num(*vals: Any) -> float | None:
+    for v in vals:
+        n = _num(v)
+        if n is not None:
+            return n
+    return None
+
+
+def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
+    """Normalize heterogeneous Skydive benchmark/gate JSON files into a common metric dict."""
+    live = data.get("live_capture") if isinstance(data.get("live_capture"), dict) else {}
+    suite = data.get("suite") if isinstance(data.get("suite"), dict) else {}
+    s_metrics = suite.get("metrics") if isinstance(suite.get("metrics"), dict) else {}
+    cap_block = data.get("capture") if isinstance(data.get("capture"), dict) else {}
+    diff_block = data.get("diff") if isinstance(data.get("diff"), dict) else {}
+
+    cap_p50 = _first_num(
+        data.get("cap_p50_ms"),
+        cap_block.get("p50_ms"),
+        live.get("p50_ms"),
+        data.get("p50_ms"),
+    )
+    cap_p95 = _first_num(
+        data.get("cap_p95_ms"),
+        cap_block.get("p95_ms"),
+        live.get("p95_ms"),
+        data.get("p95_ms"),
+    )
+    diff_p50 = _first_num(
+        data.get("diff_p50_ms"),
+        data.get("cap_diff_p50_ms"),
+        diff_block.get("p50_ms"),
+    )
+    diff_p95 = _first_num(
+        data.get("diff_p95_ms"),
+        data.get("cap_diff_p95_ms"),
+        diff_block.get("p95_ms"),
+    )
+    vlm_calls = _first_num(
+        data.get("vlm_calls"),
+        data.get("planner_calls"),
+        s_metrics.get("planner_calls"),
+    )
+    image_bytes = _first_num(
+        data.get("image_bytes"),
+        data.get("avg_image_bytes"),
+        data.get("avg_diff_bytes"),
+        live.get("avg_image_bytes"),
+    )
+    verified_rate = _first_num(
+        data.get("verified_rate"),
+        s_metrics.get("verified_completion_rate"),
+    )
+    if verified_rate is None:
+        v_jobs = _num(data.get("verified_jobs"))
+        t_jobs = _num(data.get("total_jobs"))
+        if v_jobs is not None and t_jobs and t_jobs > 0:
+            verified_rate = v_jobs / t_jobs
+
+    jphh = _first_num(
+        data.get("verified_jobs_per_human_hour"),
+        s_metrics.get("verified_jobs_per_human_hour"),
+    )
+    if jphh is None:
+        v_jobs = _num(data.get("verified_jobs"))
+        wall_s = _num(data.get("wall_seconds"))
+        if v_jobs is not None and wall_s and wall_s > 0:
+            jphh = round(v_jobs / (wall_s / 3600.0), 1)
+
+    false_verified = _first_num(
+        data.get("false_verified"),
+        data.get("false_verified_rate"),
+        s_metrics.get("false_completions_per_claimed_success"),
+    )
+
+    return {
+        "cap_p50_ms": cap_p50,
+        "cap_p95_ms": cap_p95,
+        "diff_p50_ms": diff_p50,
+        "diff_p95_ms": diff_p95,
+        "vlm_calls": vlm_calls,
+        "image_bytes": image_bytes,
+        "verified_rate": verified_rate,
+        "verified_jobs_per_human_hour": jphh,
+        "false_verified": false_verified,
+    }
+
+
+def compare_reports(
+    baseline_data: dict[str, Any],
+    current_data: dict[str, Any],
+    *,
+    max_p95_regression: float = 0.20,
+    min_verified_rate: float = 0.95,
+) -> dict[str, Any]:
+    """Compare normalized current metrics against baseline and evaluate CI gate rules."""
+    base = extract_metrics(baseline_data)
+    cur = extract_metrics(current_data)
+    rows: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    for key, label, direction in METRICS:
+        b = base.get(key)
+        c = cur.get(key)
+        delta: float | None = None
+        pct_change: float | None = None
+        status = "N/A"
+
+        if b is not None and c is not None:
+            delta = round(c - b, 4)
+            pct_change = round(((c - b) / b) * 100.0, 2) if b != 0 else (0.0 if c == 0 else None)
+            if direction == "lower":
+                status = "IMPROVED" if c < b else ("UNCHANGED" if c == b else "SLOWER/HIGHER")
+            else:
+                status = "IMPROVED" if c > b else ("UNCHANGED" if c == b else "LOWER")
+        elif c is not None:
+            status = "CURRENT_ONLY"
+        elif b is not None:
+            status = "BASELINE_ONLY"
+
+        # Latency p95 regression gate (> max_p95_regression)
+        if key in ("cap_p95_ms", "diff_p95_ms") and b is not None and c is not None and b > 0:
+            ratio = (c - b) / b
+            if ratio > max_p95_regression:
+                status = "REGRESSION"
+                regressions.append(
+                    f"REGRESSION: {key} regressed by +{ratio * 100.0:.1f}% "
+                    f"({c:.3f} ms vs baseline {b:.3f} ms; max allowed +{max_p95_regression * 100.0:.1f}%)"
+                )
+
+        # Verified rate gate
+        if key == "verified_rate" and c is not None and c < min_verified_rate:
+            status = "REGRESSION"
+            regressions.append(
+                f"REGRESSION: verified_rate {c:.4f} dropped below minimum threshold {min_verified_rate:.4f}"
+            )
+
+        rows.append({
+            "key": key,
+            "label": label,
+            "direction": direction,
+            "baseline": b,
+            "current": c,
+            "delta": delta,
+            "pct_change": pct_change,
+            "status": status,
+        })
+
+    fv = cur.get("false_verified")
+    if fv is not None and fv > 0:
+        regressions.append(f"REGRESSION: false_verified={fv} (must be 0)")
+
+    return {
+        "ok": len(regressions) == 0,
+        "verdict": "PASS" if not regressions else "REGRESSION",
+        "max_p95_regression": max_p95_regression,
+        "min_verified_rate": min_verified_rate,
+        "baseline_metrics": base,
+        "current_metrics": cur,
+        "rows": rows,
+        "regressions": regressions,
+    }
+
+
+def _fmt_val(key: str, val: float | None) -> str:
+    if val is None:
+        return "—"
+    if key == "verified_rate":
+        return f"{val * 100.0:.2f}%"
+    if key in ("vlm_calls", "image_bytes"):
+        return f"{int(round(val)):,}"
+    return f"{val:.2f}"
+
+
+def _fmt_delta(row: dict[str, Any]) -> str:
+    d = row["delta"]
+    pct = row["pct_change"]
+    if d is None:
+        return "—"
+    sign = "+" if d > 0 else ""
+    if pct is not None:
+        return f"{sign}{d:.2f} ({sign}{pct:.1f}%)"
+    return f"{sign}{d:.2f}"
+
+
+def render_markdown(
+    report: dict[str, Any],
+    *,
+    baseline_path: str = "",
+    current_path: str = "",
+) -> str:
+    lines = [
+        "# Skydive Performance Regression & Cost Dashboard",
+        "",
+        f"- **Verdict:** **`{report['verdict']}`**",
+        f"- **Baseline:** `{baseline_path}`",
+        f"- **Current:** `{current_path}`",
+        f"- **Max Allowed p95 Regression:** `+{report['max_p95_regression'] * 100.0:.0f}%`",
+        f"- **Min Verified Rate:** `{report['min_verified_rate'] * 100.0:.1f}%`",
+        "",
+        "| Metric | Baseline | Current | Delta | Status |",
+        "|---|---:|---:|---:|---|",
+    ]
+    for row in report["rows"]:
+        lines.append(
+            f"| {row['label']} (`{row['key']}`) | "
+            f"{_fmt_val(row['key'], row['baseline'])} | "
+            f"{_fmt_val(row['key'], row['current'])} | "
+            f"{_fmt_delta(row)} | **{row['status']}** |"
+        )
+    if report["regressions"]:
+        lines.extend(["", "## Regressions Detected", ""])
+        for msg in report["regressions"]:
+            lines.append(f"- {msg}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Compare Skydive benchmark JSONs and enforce CI regression gates.")
+    ap.add_argument("--baseline", required=True, help="Path to baseline JSON (e.g. evidence/T0008/scorecard.json)")
+    ap.add_argument("--current", required=True, help="Path to current benchmark/stress JSON")
+    ap.add_argument("--out", default="", help="Optional Markdown report output path")
+    ap.add_argument("--json-out", default="", help="Optional JSON diff output path")
+    ap.add_argument("--max-p95-regression", type=float, default=0.20, help="Max allowed p95 latency regression fraction (default 0.20)")
+    ap.add_argument("--min-verified-rate", type=float, default=0.95, help="Min allowed verified completion rate (default 0.95)")
+    args = ap.parse_args(argv)
+
+    base_path = Path(args.baseline)
+    cur_path = Path(args.current)
+    base_data = json.loads(base_path.read_text(encoding="utf-8"))
+    cur_data = json.loads(cur_path.read_text(encoding="utf-8"))
+
+    report = compare_reports(
+        base_data,
+        cur_data,
+        max_p95_regression=args.max_p95_regression,
+        min_verified_rate=args.min_verified_rate,
+    )
+    md = render_markdown(report, baseline_path=str(base_path), current_path=str(cur_path))
+
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(md, encoding="utf-8")
+    if args.json_out:
+        jp = Path(args.json_out)
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(md)
+    if not report["ok"]:
+        for msg in report["regressions"]:
+            print(msg, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

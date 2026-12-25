@@ -1,0 +1,22 @@
+{
+  "rank": 2800,
+  "week": 7,
+  "needs": [
+    "T0014",
+    "T0020",
+    "T0027"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:05Z; wired native CAP_DIFF dirty-rect crops, 0-byte unchanged turns, full-display 0..1000 bbox metadata, automatic full-frame escalation on window switch/stall/inspect/replan, and TaskTrace full_frames/diff_crops/unchanged_turns accounting in skydive/agent.py and skydive/telemetry.py (use_diff_crops rollback toggle); proofs: evidence/T0028/diff_ctx.json (6-turn dialog cut JPEG bytes 83.18%: 405,825 vs 2,413,358 baseline [ratio 0.1682 <= 0.30], 1 full + 4 diff crops + 1 unchanged 0-byte turn, exact full-display click coords preserved), evidence/T0028/diff_neg.log (window focus switch and stall turn both auto-escalate to full-frame refresh), evidence/T0028/regression.log (26/26 pass); full suite 225 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Diff-Crop & Adaptive Visual Context Compression in SkydiveAgent",
+  "outcome": "REQ-03: Cuts VLM image bytes/tokens by >=70% during active visual turns by sending native `CAP_DIFF` dirty-rect crops + compressed AX/DOM diffs by default, escalating to full-frame high-res ONLY on turn 1, explicit `inspect`, or stall.",
+  "context": "`SkydiveAgent._build_turn_user_content()` currently sends a full 1280x720 JPEG on EVERY turn even when only a small input or popup changed. `T0014` provides native `CAP_DIFF` and `T0020` provides active-window AX scoping. Source anchors: `skydive/agent.py`, `skydive/native_client.py`, `skydive/telemetry.py`.",
+  "owns": "Allowed: `skydive/agent.py`, `tests/test_diff_crop_context.py` (new), `plans/max-computer-use/evidence/T0028/`. Exclusions: keep `detail='low'` / full-frame fallback when `CAP_DIFF` is unavailable or `changed_area > 65%`. Single owner.",
+  "steps": "1. On turn 2+ (when not inspecting), call `client.capture_diff()` first: if `changed==False`, skip attaching a duplicate image and inform the model `(display unchanged since last turn)`; if `changed==True` with a dirty `bbox`, attach ONLY the native dirty-rect crop with explicit `bbox` full-display coordinate metadata. 2. Auto-escalate to full-frame capture if the model emits `inspect`, if `repeated_unchanged >= 1`, or after a window focus switch. 3. Track `image_bytes` and `full_frames` vs `diff_crops` in `TaskTrace` (`T0004`). 4. Verify >=70% image-byte reduction on a 6-turn simulated dialog workflow while preserving exact full-display coordinate accuracy.",
+  "acceptance": "6-turn visual workflow cuts transmitted JPEG bytes by >=70% vs full-frame-every-turn, sends 0 image bytes on unchanged frames, and auto-escalates to full frame on window change or stall.",
+  "positive": "Run `pytest -q tests/test_diff_crop_context.py`; assert total `image_bytes <= 0.30 * full_frame_baseline` across 6 turns and exact full-display coordinates preserved. Proof in `evidence/T0028/diff_ctx.json`.",
+  "negative": "Simulate an active-window switch and a stall turn; assert agent automatically escalates to a full-frame image (never stays stuck staring at a tiny old crop). Proof in `evidence/T0028/diff_neg.log`.",
+  "regression": "Run `pytest -q tests/test_complete_command_input.py tests/test_outcome_driven_agent.py`; assert 100% pass. Proof in `evidence/T0028/regression.log`.",
+  "rollback": "Set `AgentConfig.use_diff_crops: bool = True` toggle to `False` to restore full-frame every turn.",
+  "handoff": "Delivers adaptive visual context compression certified in `T0032` and `T0043`."
+}

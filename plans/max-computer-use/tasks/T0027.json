@@ -1,0 +1,22 @@
+{
+  "rank": 2700,
+  "week": 7,
+  "needs": [
+    "T0017",
+    "T0025",
+    "T0026"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:05Z; implemented HierarchicalPlanner (skydive/planner.py) and wired ProcedureStore + ActionRouter + bounded visual-motor micro-loop (micro_max_turns=6, stall_limit=3, max_replans=1, enable_hierarchy toggle) into SkydiveAgent (skydive/agent.py); proofs: evidence/T0027/hierarchical.log (3/3 pass: Run 1 verifies+compiles with 0 literal leaks, Run 2 replays at planner_calls=0, Run 3 button-rename drift replans in <=2 turns with replan_count=1 and re-compiles, Run 4 replays at planner_calls=0; structured intents run at 0 VLM), evidence/T0027/hierarchical_neg.log (irreversible step/intent failure never retries with replan_count=0 & vlm_calls=0; stalled micro-loop bounds cleanly; enable_hierarchy=False bypasses store), evidence/T0027/regression.log (28/28 outcome/truthful/audit pass); full suite 225 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Hierarchical Planner + Visual-Motor Micro-Loop Split in SkydiveAgent",
+  "outcome": "REQ-01, REQ-03: Splits `SkydiveAgent` into a high-level outcome planner (tries compiled procedures & semantic router first) and a bounded fast visual-motor micro-loop (invoked only for unfamiliar UI subgoals), slashing expensive planner calls.",
+  "context": "Currently `SkydiveAgent.run()` runs a flat turn-by-turn VLM loop emitting raw low-level actions every turn, never checking `ProcedureStore` or `ActionRouter`. Source anchors: `skydive/agent.py`, `skydive/router.py`, `skydive/procedures.py`.",
+  "owns": "Allowed: `skydive/agent.py`, `skydive/planner.py` (new), `tests/test_hierarchical_agent.py` (new), `plans/max-computer-use/evidence/T0027/`. Exclusions: preserve `SkydiveAgent(config=...)` public API and all existing `test_outcome_driven_agent.py` behavior. Single owner.",
+  "steps": "1. Implement `HierarchicalPlanner` in `skydive/planner.py` that checks matching non-invalidated procedures in `ProcedureStore` first, then dispatches outcome-level intents (`set_value`, `activate`, `ensure_checked`, `wait_until`) through `ActionRouter` before invoking the VLM turn loop. 2. Bound the visual-motor micro-loop (`micro_max_turns=6`, `stall_limit=3`, `max_replans=1`) and surface structured progress receipts back to the outer planner. 3. Wire optional `procedure_store` and `router` into `SkydiveAgent` (defaulting safely when absent so existing unit mocks work unchanged). 4. Test a 3-run sequence: Run 1 uses planner + router -> compiles procedure -> Runs 2 & 3 finish with `planner_calls==0`.",
+  "acceptance": "Recurring goals dispatch via compiled procedure with 0 VLM calls; unfamiliar goals route semantic actions without full-frame VLM loops; stalled micro-loops terminate cleanly within budget.",
+  "positive": "Run `pytest -q tests/test_hierarchical_agent.py`; assert Run 1 verifies and compiles, Run 2 replays with `planner_calls==0`, and fallback on drift replans cleanly in <=2 turns. Proof in `evidence/T0027/hierarchical.log`.",
+  "negative": "Trigger drift on Run 3 (renamed button) + irreversible action failure; assert automatic replan fires for recoverable drift (`replan_count==1`) and NEVER auto-retries an irreversible action (`replan_count==0`). Proof in `evidence/T0027/hierarchical_neg.log`.",
+  "regression": "Run `pytest -q tests/test_outcome_driven_agent.py tests/test_truthful_status_and_batches.py tests/test_audit_fixes.py`; assert 100% pass. Proof in `evidence/T0027/regression.log`.",
+  "rollback": "Bypass `HierarchicalPlanner` via `AgentConfig.enable_hierarchy=False` or revert `planner.py` hook.",
+  "handoff": "Delivers hierarchical execution consumed by `T0028`, `T0031`, `T0032`, and `T0048`."
+}

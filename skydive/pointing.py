@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import Any
 
@@ -235,6 +238,132 @@ async def locate_target(
         return parse_point(raw)
 
 
+def _ocr_tsv_hits(
+    gray_arr: Any,
+    scale: int,
+    target_tokens: list[str],
+    env: dict[str, str],
+) -> list[tuple[float, float, int, int, int, int]]:
+    from PIL import Image
+
+    img = Image.fromarray(gray_arr)
+    up = img.resize((img.width * scale, img.height * scale), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    up.save(buf, format="PNG")
+    proc = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+        input=buf.getvalue(),
+        env=env,
+        capture_output=True,
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        return []
+
+    words: list[tuple[tuple[int, int, int], str, int, int, int, int]] = []
+    for ln in proc.stdout.decode("utf-8", errors="ignore").splitlines()[1:]:
+        cols = ln.split("\t")
+        if len(cols) < 12:
+            continue
+        raw_w = cols[11].strip().strip(".,:;!?[]()'\"’‘“”").lower()
+        if not raw_w:
+            continue
+        try:
+            line_key = (int(cols[2]), int(cols[3]), int(cols[4]))
+            x = int(cols[6]) // scale
+            y = int(cols[7]) // scale
+            bw = int(cols[8]) // scale
+            bh = int(cols[9]) // scale
+        except ValueError:
+            continue
+        if bw > 0 and bh > 0:
+            words.append((line_key, raw_w, x, y, x + bw, y + bh))
+
+    n_tok = len(target_tokens)
+    hits: list[tuple[float, float, int, int, int, int]] = []
+    for i in range(len(words) - n_tok + 1):
+        span = words[i : i + n_tok]
+        if n_tok > 1 and any(w[0] != span[0][0] for w in span[1:]):
+            continue
+        if [w[1] for w in span] == target_tokens:
+            x1 = min(w[2] for w in span)
+            y1 = min(w[3] for w in span)
+            x2 = max(w[4] for w in span)
+            y2 = max(w[5] for w in span)
+            hits.append(((x1 + x2) / 2.0, (y1 + y2) / 2.0, x1, y1, x2, y2))
+    return hits
+
+
+def locate_target_ocr(
+    jpeg: bytes,
+    description: str,
+    *,
+    crop_rect: tuple[int, int, int, int] | None = None,
+    display_size: tuple[int, int] = (1920, 1080),
+) -> PointingResult:
+    """Local Tesseract TSV text locator using a dual-pass border-suppressed RGB contrast filter."""
+    if not shutil.which("tesseract"):
+        return PointingResult(status="unavailable", source="local_ocr", reason="tesseract_not_installed")
+    tokens = [t.strip(".,:;!?[]()'\"’‘“”").lower() for t in description.strip().split() if t.strip(".,:;!?[]()'\"’‘“”")]
+    if not tokens:
+        return PointingResult(status="error", source="local_ocr", reason="empty_description")
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+    except ImportError as exc:
+        return PointingResult(status="unavailable", source="local_ocr", reason=f"pillow_numpy_unavailable:{exc}")
+
+    try:
+        img_rgb = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        iw, ih = max(1, img_rgb.width), max(1, img_rgb.height)
+        rgb = np.asarray(img_rgb)
+        min_ch = rgb.min(axis=2)
+        blur_min = np.asarray(Image.fromarray(min_ch).filter(ImageFilter.BoxBlur(radius=9)))
+        bright_on_color = np.where((min_ch > 180) & (blur_min > 180), 255, 255 - min_ch).astype(np.uint8)
+        max_ch = rgb.max(axis=2)
+        dark_on_light = np.where(max_ch > 150, 255, max_ch).astype(np.uint8)
+
+        env = dict(os.environ)
+        env["OMP_THREAD_LIMIT"] = "1"
+        hits = _ocr_tsv_hits(bright_on_color, 2, tokens, env)
+        hits.extend(_ocr_tsv_hits(dark_on_light, 2, tokens, env))
+    except Exception as exc:
+        return PointingResult(status="error", source="local_ocr", reason=f"ocr_failed:{exc}")
+
+    dedup: list[tuple[float, float, int, int, int, int]] = []
+    for h in hits:
+        if not any(abs(h[0] - d[0]) < 16 and abs(h[1] - d[1]) < 16 for d in dedup):
+            dedup.append(h)
+
+    if not dedup:
+        return PointingResult(status="absent", source="local_ocr", match_count=0, reason="ocr_not_found")
+    if len(dedup) > 1:
+        return PointingResult(
+            status="ambiguous",
+            source="local_ocr",
+            match_count=len(dedup),
+            reason=f"ocr_multiple_matches:{len(dedup)}",
+        )
+
+    cx, cy, x1, y1, x2, y2 = dedup[0]
+    norm_pt = (max(0.0, min(1000.0, cx / iw * 1000.0)), max(0.0, min(1000.0, cy / ih * 1000.0)))
+    norm_bbox = (
+        max(0.0, min(1000.0, x1 / iw * 1000.0)),
+        max(0.0, min(1000.0, y1 / ih * 1000.0)),
+        max(0.0, min(1000.0, x2 / iw * 1000.0)),
+        max(0.0, min(1000.0, y2 / ih * 1000.0)),
+    )
+    if crop_rect is not None:
+        norm_pt = remap_crop_point(norm_pt, crop_rect, display_size)
+    return PointingResult(
+        status="found",
+        point=norm_pt,
+        bbox=norm_bbox,
+        source="local_ocr",
+        match_count=1,
+    )
+
+
 async def locate_target_checked(
     jpeg: bytes,
     description: str,
@@ -336,7 +465,15 @@ async def locate_target_checked(
                 res.point = remap_crop_point(res.point, crop_rect, display_size)
         return res
 
-    if client is not None:
-        return await _run(client)
-    async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
-        return await _run(temp_client)
+    try:
+        if client is not None:
+            return await _run(client)
+        async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
+            return await _run(temp_client)
+    except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, OSError) as exc:
+        return PointingResult(
+            status="unavailable",
+            source=source,
+            match_count=0,
+            reason=f"grounder_unreachable:{type(exc).__name__}",
+        )

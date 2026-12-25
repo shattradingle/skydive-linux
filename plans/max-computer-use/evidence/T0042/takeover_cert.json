@@ -1,0 +1,63 @@
+{
+  "total_trials": 70,
+  "p50_abort_ms": 0.284,
+  "p95_abort_ms": 14.623,
+  "max_abort_ms": 15.097,
+  "post_takeover_writes": 0,
+  "stuck_inputs": 0,
+  "stale_obs_rejected": 70,
+  "resume_success_pct": 100.0,
+  "orphan_pids": 0,
+  "live_hyprland_readonly_audit": {
+    "hypr_available": true,
+    "event_socket_available": true,
+    "socket2_connect_ok": true,
+    "monitors_count": 1,
+    "capabilities": {
+      "pointer_drift": true,
+      "focus_watch": true,
+      "event_socket": true,
+      "keyboard_signal": false,
+      "isolated_seat_recommended": true
+    },
+    "user_windows_disturbed": 0
+  },
+  "categories": {
+    "pointer_drift": {
+      "trials": 20,
+      "aborted": 20,
+      "stale_rejected": 20,
+      "resumed": 20,
+      "p50_ms": 0.231,
+      "p95_ms": 0.327,
+      "max_ms": 0.561
+    },
+    "focus_steal": {
+      "trials": 20,
+      "aborted": 20,
+      "stale_rejected": 20,
+      "resumed": 20,
+      "p50_ms": 0.282,
+      "p95_ms": 0.371,
+      "max_ms": 0.445
+    },
+    "mid_drag_cancel": {
+      "trials": 20,
+      "aborted": 20,
+      "stale_rejected": 20,
+      "resumed": 20,
+      "p50_ms": 14.451,
+      "p95_ms": 14.984,
+      "max_ms": 15.097
+    },
+    "baton_pass": {
+      "trials": 10,
+      "aborted": 10,
+      "stale_rejected": 10,
+      "resumed": 10,
+      "p50_ms": 0.166,
+      "p95_ms": 0.254,
+      "max_ms": 0.254
+    }
+  }
+}

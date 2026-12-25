@@ -4,8 +4,9 @@ structural diffing, and exact untrimmed local text readback.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 _log = logging.getLogger(__name__)
@@ -13,6 +14,23 @@ _log = logging.getLogger(__name__)
 PROTECTED_ROLES: frozenset[str] = frozenset({"password text"})
 PROTECTED_STATES: frozenset[str] = frozenset({"protected", "secret"})
 EDITABLE_ROLES: frozenset[str] = frozenset({"entry", "text", "spin button", "combo box", "password text"})
+TOGGLE_ROLES: frozenset[str] = frozenset({"check box", "toggle button", "radio button", "check menu item", "switch"})
+SELECTION_ROLES: frozenset[str] = frozenset({"combo box", "list", "list box", "menu", "tree", "page tab list"})
+VALUE_ROLES: frozenset[str] = frozenset({"slider", "spin button", "scroll bar"})
+
+
+@dataclass
+class SemanticActionResult:
+    """Result of a direct AT-SPI2 semantic mutation (EditableText, Action, Selection, Value, Component)."""
+
+    status: str  # "verified" | "ok" | "protected" | "blocked" | "absent" | "ambiguous" | "unsupported" | "unavailable" | "failed"
+    ok: bool = False
+    route: str = ""
+    role: str = ""
+    name: str = ""
+    match_count: int = 0
+    error: str = ""
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -76,11 +94,16 @@ class AXNode:
 
 
 INTERESTING_ROLES = {
-    "push button", "toggle button", "check box", "radio button", "menu item",
+    "button", "push button", "toggle button", "check box", "radio button", "check menu item", "switch", "menu item",
     "menu", "menu bar", "text", "entry", "password text", "combo box",
-    "link", "page tab", "list item", "table cell", "tree item", "slider",
+    "link", "page tab", "page tab list", "list", "list box", "list item", "table cell", "tree", "tree item", "slider",
     "spin button", "heading", "label", "frame", "dialog", "alert",
     "document web", "tool bar", "scroll bar", "icon", "image",
+}
+
+ACTIONABLE_ROLES = {
+    "button", "push button", "toggle button", "check box", "radio button", "check menu item", "switch",
+    "menu item", "link", "page tab", "list item", "tree item", "combo box",
 }
 
 KEEP_STATES = {
@@ -142,6 +165,128 @@ def _read_atspi_text(atspi_mod: Any, text_iface: Any, max_chars: int = 65536) ->
     get_text_fn = getattr(text_cls, "get_text", None) if text_cls is not None else None
     raw = get_text_fn(text_iface, 0, limit) if callable(get_text_fn) else text_iface.get_text(0, limit)
     return ("" if raw is None else str(raw)), nch, truncated
+
+
+def _set_atspi_editable_text(atspi_mod: Any, edit_iface: Any, value: str) -> bool:
+    """Invoke explicit Atspi.EditableText.set_text_contents to avoid PyGObject dispatch quirks."""
+    et_cls = getattr(atspi_mod, "EditableText", None)
+    fn = getattr(et_cls, "set_text_contents", None) if et_cls is not None else None
+    res = fn(edit_iface, value) if callable(fn) else edit_iface.set_text_contents(value)
+    return bool(res)
+
+
+def _do_atspi_default_action(atspi_mod: Any, action_iface: Any) -> bool:
+    """Invoke explicit Atspi.Action.do_action preferring primary interactive actions over index 0."""
+    act_cls = getattr(atspi_mod, "Action", None)
+    n_fn = getattr(act_cls, "get_n_actions", None) if act_cls is not None else None
+    n_actions = int(n_fn(action_iface) if callable(n_fn) else action_iface.get_n_actions())
+    if n_actions <= 0:
+        return False
+    chosen_idx = 0
+    if n_actions > 1:
+        name_fn = None
+        use_cls = False
+        for attr in ("get_name", "get_action_name"):
+            cand = getattr(act_cls, attr, None) if act_cls is not None else None
+            if callable(cand):
+                name_fn = cand
+                use_cls = True
+                break
+            cand_inst = getattr(action_iface, attr, None)
+            if callable(cand_inst):
+                name_fn = cand_inst
+                use_cls = False
+                break
+        if callable(name_fn):
+            preferred = ("toggle", "click", "press", "activate", "open")
+            names: list[str] = []
+            for idx in range(min(n_actions, 16)):
+                try:
+                    raw_name = name_fn(action_iface, idx) if use_cls else name_fn(idx)
+                    names.append(str(raw_name or "").strip().lower())
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    names.append("")
+            for pref in preferred:
+                if pref in names:
+                    chosen_idx = names.index(pref)
+                    break
+    do_fn = getattr(act_cls, "do_action", None) if act_cls is not None else None
+    res = do_fn(action_iface, chosen_idx) if callable(do_fn) else action_iface.do_action(chosen_idx)
+    return bool(res)
+
+
+def _select_atspi_child(atspi_mod: Any, sel_iface: Any, child_index: int) -> bool:
+    """Invoke explicit Atspi.Selection.select_child to avoid PyGObject dispatch quirks."""
+    sel_cls = getattr(atspi_mod, "Selection", None)
+    fn = getattr(sel_cls, "select_child", None) if sel_cls is not None else None
+    res = fn(sel_iface, int(child_index)) if callable(fn) else sel_iface.select_child(int(child_index))
+    return bool(res)
+
+
+def _is_atspi_child_selected(atspi_mod: Any, sel_iface: Any, child_index: int) -> bool:
+    """Query explicit Atspi.Selection.is_child_selected."""
+    sel_cls = getattr(atspi_mod, "Selection", None)
+    fn = getattr(sel_cls, "is_child_selected", None) if sel_cls is not None else None
+    res = fn(sel_iface, int(child_index)) if callable(fn) else sel_iface.is_child_selected(int(child_index))
+    return bool(res)
+
+
+def _get_atspi_value_bounds(atspi_mod: Any, val_iface: Any) -> tuple[float, float, float]:
+    """Read (min, max, current) via explicit Atspi.Value interface methods."""
+    val_cls = getattr(atspi_mod, "Value", None)
+    min_fn = getattr(val_cls, "get_minimum_value", None) if val_cls is not None else None
+    max_fn = getattr(val_cls, "get_maximum_value", None) if val_cls is not None else None
+    cur_fn = getattr(val_cls, "get_current_value", None) if val_cls is not None else None
+    min_v = float(min_fn(val_iface) if callable(min_fn) else val_iface.get_minimum_value())
+    max_v = float(max_fn(val_iface) if callable(max_fn) else val_iface.get_maximum_value())
+    cur_v = float(cur_fn(val_iface) if callable(cur_fn) else val_iface.get_current_value())
+    return min_v, max_v, cur_v
+
+
+def _set_atspi_current_value(atspi_mod: Any, val_iface: Any, value: float) -> bool:
+    """Write numeric value via explicit Atspi.Value.set_current_value."""
+    val_cls = getattr(atspi_mod, "Value", None)
+    fn = getattr(val_cls, "set_current_value", None) if val_cls is not None else None
+    res = fn(val_iface, float(value)) if callable(fn) else val_iface.set_current_value(float(value))
+    return bool(res)
+
+
+def _grab_atspi_focus(atspi_mod: Any, comp_iface: Any) -> bool:
+    """Focus accessible control via explicit Atspi.Component.grab_focus."""
+    comp_cls = getattr(atspi_mod, "Component", None)
+    fn = getattr(comp_cls, "grab_focus", None) if comp_cls is not None else None
+    res = fn(comp_iface) if callable(fn) else comp_iface.grab_focus()
+    return bool(res)
+
+
+def _clear_atspi_cache(acc: Any) -> None:
+    """Invalidate libatspi client-side state cache so post-mutation readback fetches fresh D-Bus state."""
+    for meth in ("clear_cache_single", "clear_cache"):
+        fn = getattr(acc, meth, None)
+        if callable(fn):
+            try:
+                fn()
+                return
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                continue
+
+
+def _read_states(acc: Any, *, fresh: bool = False) -> list[str]:
+    if fresh:
+        _clear_atspi_cache(acc)
+    states_set = acc.get_state_set()
+    return [st.value_nick.lower() for st in states_set.get_states()] if states_set else []
+
+
+def _is_disabled(role: str, states: list[str]) -> bool:
+    if "disabled" in states:
+        return True
+    if "sensitive" not in states and role in (
+        "button", "push button", "toggle button", "check box", "radio button",
+        "check menu item", "switch", "menu item", "slider", "spin button", "combo box",
+    ):
+        return True
+    return False
 
 
 def _detect_degenerate_origin(bounds_list: list[tuple[int, int, int, int] | None]) -> bool:
@@ -230,6 +375,27 @@ class AXTreeDiffer:
         self.revision: int = 0
         self._exact_reader: Callable[..., ReadbackResult] | None = None
         self._snapshot_provider: Callable[..., dict[str, Any]] | None = None
+        self._editable_writer: Callable[..., SemanticActionResult] | None = None
+        self._action_invoker: Callable[..., SemanticActionResult] | None = None
+        self._desktop_provider: Callable[[], tuple[Any, Any]] | None = None
+
+    def set_desktop_provider(self, provider: Callable[[], tuple[Any, Any]] | None) -> None:
+        """Inject a mock (atspi_mod, desktop) provider for deterministic AT-SPI tree testing."""
+        self._desktop_provider = provider
+
+    def _get_atspi_desktop(self) -> tuple[Any | None, Any | None, str]:
+        if self._desktop_provider is not None:
+            mod, desk = self._desktop_provider()
+            if mod is None or desk is None:
+                return None, None, "atspi_desktop_unavailable"
+            return mod, desk, ""
+        atspi_mod, err = _load_atspi()
+        if atspi_mod is None:
+            return None, None, f"atspi_unavailable: {err}"
+        desktop = atspi_mod.get_desktop(0)
+        if not desktop:
+            return None, None, "atspi_desktop_unavailable"
+        return atspi_mod, desktop, ""
 
     def set_exact_reader(self, reader: Callable[..., ReadbackResult] | None) -> None:
         """Inject a local exact-readback function (used by fixtures and custom app adapters)."""
@@ -238,6 +404,14 @@ class AXTreeDiffer:
     def set_snapshot_provider(self, provider: Callable[..., dict[str, Any]] | None) -> None:
         """Inject a snapshot provider for headless fixtures and custom desktop adapters."""
         self._snapshot_provider = provider
+
+    def set_editable_writer(self, writer: Callable[..., SemanticActionResult] | None) -> None:
+        """Inject a direct EditableText writer for fixtures and custom app adapters."""
+        self._editable_writer = writer
+
+    def set_action_invoker(self, invoker: Callable[..., SemanticActionResult] | None) -> None:
+        """Inject a direct Action.do_action invoker for fixtures and custom app adapters."""
+        self._action_invoker = invoker
 
     def _alloc_id(self, native_key: str) -> int:
         if native_key in self._native_to_id:
@@ -378,12 +552,9 @@ class AXTreeDiffer:
                 require_focused=require_focused, max_chars=max_chars,
             )
 
-        atspi_mod, err = _load_atspi()
-        if atspi_mod is None:
-            return ReadbackResult(status="unavailable", error=f"atspi_unavailable: {err}")
-        desktop = atspi_mod.get_desktop(0)
-        if not desktop:
-            return ReadbackResult(status="unavailable", error="atspi_desktop_unavailable")
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return ReadbackResult(status="unavailable", error=derr)
 
         target_native_key: str | None = None
         if element_id is not None:
@@ -459,62 +630,870 @@ class AXTreeDiffer:
         chosen.bounds_valid = bool(chosen.bounds and chosen.bounds[2] > 0 and chosen.bounds[3] > 0 and not degenerate)
         return chosen
 
-    def snapshot_atspi(self, app_filter: str | None = None, disable_diff: bool = False) -> dict[str, Any]:
-        """Extract live AT-SPI2 accessibility tree on Linux (safe fallback if AT-SPI2 unavailable)."""
-        if self._snapshot_provider is not None:
-            return self._snapshot_provider(app_filter=app_filter, disable_diff=disable_diff)
+    def set_editable_text(
+        self,
+        *,
+        value: str,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+        require_focused: bool = True,
+    ) -> SemanticActionResult:
+        """Directly replace editable field text via Atspi.EditableText.set_text_contents (zero clipboard/keys)."""
+        if self._editable_writer is not None:
+            return self._editable_writer(
+                value=value, app_filter=app_filter, target_name=target_name,
+                element_id=element_id, require_focused=require_focused,
+            )
+        if self._exact_reader is not None:
+            return SemanticActionResult(
+                status="unsupported", ok=False, error="no_editable_writer_for_custom_reader",
+            )
 
-        atspi_mod, err = _load_atspi()
-        if atspi_mod is None:
-            return {"mode": "unavailable", "error": err, "text": ""}
-        desktop = atspi_mod.get_desktop(0)
-        if not desktop:
-            return {"mode": "empty", "count": 0, "text": ""}
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
 
-        raw: list[dict[str, Any]] = []
-        was_truncated = False
+        target_native_key: str | None = None
+        if element_id is not None:
+            known = self._id_to_node.get(int(element_id))
+            if known is None:
+                return SemanticActionResult(status="absent", ok=False, error=f"element_id_not_found:{element_id}")
+            target_native_key = known.native_key
+
+        matches: list[tuple[Any, str, str, list[str]]] = []
+        exact_matches: list[tuple[Any, str, str, list[str]]] = []
+        tl = target_name.strip().lower() if target_name else ""
 
         def walk(acc: Any, path: str, depth: int) -> None:
-            nonlocal was_truncated
-            if len(raw) >= self.max_nodes:
-                was_truncated = True
-                return
-            if depth > self.max_depth or acc is None:
+            if depth > self.max_depth or acc is None or len(matches) >= 128:
                 return
             try:
                 role = (acc.get_role_name() or "").lower()
                 name = (acc.get_name() or "").strip()
+                native_key = f"{path}:{role}:{name[:32]}"
                 states_set = acc.get_state_set()
-                states = [st.value_nick.lower() for st in states_set.get_states() if st.value_nick.lower() in KEEP_STATES] if states_set else []
-                prot = _is_protected(role, states)
-                val = ""
-                if not prot:
-                    try:
-                        ti = acc.get_text_iface()
-                        if ti:
-                            val, _, _ = _read_atspi_text(atspi_mod, ti, max_chars=4096)
-                    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                        _log.debug("AT-SPI text iface failed at %s: %s", path, exc)
-                bounds = _extract_atspi_bounds(atspi_mod, acc, path)
-                if role in INTERESTING_ROLES and (name or val or bounds or prot):
-                    raw.append({
-                        "native_key": f"{path}:{role}:{name[:32]}",
-                        "role": role, "name": name, "value": val,
-                        "raw_value": None if prot else val,
-                        "protected": prot, "states": states, "bounds": bounds, "depth": depth,
-                    })
-                child_count = acc.get_child_count()
-                if child_count > self.max_children:
-                    was_truncated = True
-                for idx in range(min(child_count, self.max_children)):
-                    if len(raw) >= self.max_nodes:
-                        was_truncated = True
-                        break
+                states = [st.value_nick.lower() for st in states_set.get_states()] if states_set else []
+                editable = ("editable" in states) or (role in EDITABLE_ROLES)
+                if target_native_key is not None:
+                    if native_key == target_native_key:
+                        entry = (acc, role, name, states)
+                        exact_matches.append(entry)
+                        matches.append(entry)
+                        return
+                elif editable:
+                    nl = name.lower()
+                    if tl:
+                        if nl == tl:
+                            entry = (acc, role, name, states)
+                            exact_matches.append(entry)
+                            matches.append(entry)
+                        elif tl in nl:
+                            matches.append((acc, role, name, states))
+                    elif "focused" in states or not require_focused:
+                        matches.append((acc, role, name, states))
+                for idx in range(min(acc.get_child_count(), self.max_children)):
                     walk(acc.get_child_at_index(idx), f"{path}/{idx}", depth + 1)
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-                _log.debug("AT-SPI node walk failed at %s: %s", path, exc)
+                _log.debug("AT-SPI editable write walk failed at depth %d: %s", depth, exc)
 
         for aname, app in _iter_atspi_apps(desktop, app_filter):
             walk(app, f"app[{aname}]", 0)
 
-        return self.ingest_nodes(raw, disable_diff=disable_diff, truncated=was_truncated)
+        if exact_matches:
+            matches = exact_matches
+        if not matches:
+            return SemanticActionResult(status="absent", ok=False, match_count=0, error="no_matching_editable_node")
+        if len(matches) > 1:
+            focused_only = [m for m in matches if "focused" in m[3]]
+            if len(focused_only) == 1 and not target_name:
+                matches = focused_only
+            else:
+                return SemanticActionResult(
+                    status="ambiguous", ok=False, match_count=len(matches), error="multiple_matching_editable_nodes",
+                )
+
+        acc, role, name, states = matches[0]
+        if _is_protected(role, states):
+            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
+        if "disabled" in states:
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error="target_disabled")
+        editable = ("editable" in states) or (role in EDITABLE_ROLES)
+        if not editable:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="not_editable")
+        if require_focused and "focused" not in states:
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error="target_not_focused")
+        try:
+            eti = acc.get_editable_text_iface()
+            if eti is None:
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_editable_text_interface")
+            applied = _set_atspi_editable_text(atspi_mod, eti, value)
+            if not applied:
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="set_text_contents_returned_false")
+            self.revision += 1
+            return SemanticActionResult(
+                status="ok", ok=True, route="atspi_editable_text", role=role, name=name, match_count=1,
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("AT-SPI set_text_contents failed for %s: %s", name, exc)
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def do_default_action(
+        self,
+        *,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+    ) -> SemanticActionResult:
+        """Directly trigger an AT-SPI2 control's default action via Atspi.Action.do_action(iface, 0)."""
+        if self._action_invoker is not None:
+            return self._action_invoker(app_filter=app_filter, target_name=target_name, element_id=element_id)
+        if self._snapshot_provider is not None:
+            return SemanticActionResult(
+                status="unsupported", ok=False, error="no_action_invoker_for_custom_provider",
+            )
+
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
+
+        target_native_key: str | None = None
+        if element_id is not None:
+            known = self._id_to_node.get(int(element_id))
+            if known is None:
+                return SemanticActionResult(status="absent", ok=False, error=f"element_id_not_found:{element_id}")
+            target_native_key = known.native_key
+
+        tl = target_name.strip().lower() if target_name else ""
+        if target_native_key is None and not tl:
+            return SemanticActionResult(status="failed", ok=False, error="do_default_action requires target_name or element_id")
+
+        matches: list[tuple[Any, str, str, list[str]]] = []
+        exact_matches: list[tuple[Any, str, str, list[str]]] = []
+
+        def walk(acc: Any, path: str, depth: int) -> None:
+            if depth > self.max_depth or acc is None or len(matches) >= 128:
+                return
+            try:
+                role = (acc.get_role_name() or "").lower()
+                name = (acc.get_name() or "").strip()
+                native_key = f"{path}:{role}:{name[:32]}"
+                states_set = acc.get_state_set()
+                states = [st.value_nick.lower() for st in states_set.get_states()] if states_set else []
+                if target_native_key is not None:
+                    if native_key == target_native_key:
+                        entry = (acc, role, name, states)
+                        exact_matches.append(entry)
+                        matches.append(entry)
+                        return
+                elif role in INTERESTING_ROLES and name:
+                    nl = name.lower()
+                    if nl == tl:
+                        entry = (acc, role, name, states)
+                        exact_matches.append(entry)
+                        matches.append(entry)
+                    elif tl in nl:
+                        matches.append((acc, role, name, states))
+                for idx in range(min(acc.get_child_count(), self.max_children)):
+                    walk(acc.get_child_at_index(idx), f"{path}/{idx}", depth + 1)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _log.debug("AT-SPI action walk failed at depth %d: %s", depth, exc)
+
+        for aname, app in _iter_atspi_apps(desktop, app_filter):
+            walk(app, f"app[{aname}]", 0)
+
+        if exact_matches:
+            matches = exact_matches
+        if len(matches) > 1:
+            actionable = [m for m in matches if m[1] in ACTIONABLE_ROLES]
+            if actionable:
+                matches = actionable
+        if not matches:
+            return SemanticActionResult(status="absent", ok=False, match_count=0, error=f"target_absent:{target_name or element_id}")
+        if len(matches) > 1:
+            return SemanticActionResult(
+                status="ambiguous", ok=False, match_count=len(matches), error=f"target_ambiguous:{target_name}",
+            )
+
+        acc, role, name, states = matches[0]
+        if "disabled" in states or ("sensitive" not in states and role in ("button", "push button", "toggle button", "check box", "menu item")):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
+        try:
+            ai = acc.get_action_iface()
+            if ai is None:
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_action_interface")
+            if not _do_atspi_default_action(atspi_mod, ai):
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="do_action_returned_false")
+            self.revision += 1
+            return SemanticActionResult(
+                status="ok", ok=True, route="atspi_action", role=role, name=name, match_count=1,
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            _log.debug("AT-SPI do_action failed for %s: %s", name, exc)
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def _find_matching_nodes(
+        self,
+        desktop: Any,
+        *,
+        app_filter: str | None,
+        target_name: str | None,
+        element_id: int | None,
+        preferred_roles: frozenset[str] | set[str],
+    ) -> tuple[list[tuple[Any, str, str, list[str]]], SemanticActionResult | None]:
+        target_native_key: str | None = None
+        if element_id is not None:
+            known = self._id_to_node.get(int(element_id))
+            if known is None:
+                return [], SemanticActionResult(status="absent", ok=False, error=f"element_id_not_found:{element_id}")
+            target_native_key = known.native_key
+
+        tl = target_name.strip().lower() if target_name else ""
+        matches: list[tuple[Any, str, str, list[str]]] = []
+        exact_matches: list[tuple[Any, str, str, list[str]]] = []
+
+        def walk(acc: Any, path: str, depth: int) -> None:
+            if depth > self.max_depth or acc is None or len(matches) >= 128:
+                return
+            try:
+                role = (acc.get_role_name() or "").lower()
+                name = (acc.get_name() or "").strip()
+                native_key = f"{path}:{role}:{name[:32]}"
+                states = _read_states(acc)
+                if target_native_key is not None:
+                    if native_key == target_native_key:
+                        entry = (acc, role, name, states)
+                        exact_matches.append(entry)
+                        matches.append(entry)
+                        return
+                elif tl:
+                    if role in INTERESTING_ROLES or role in preferred_roles:
+                        nl = name.lower()
+                        if nl == tl:
+                            entry = (acc, role, name, states)
+                            exact_matches.append(entry)
+                            matches.append(entry)
+                        elif tl in nl:
+                            matches.append((acc, role, name, states))
+                elif role in preferred_roles:
+                    matches.append((acc, role, name, states))
+                for idx in range(min(acc.get_child_count(), self.max_children)):
+                    walk(acc.get_child_at_index(idx), f"{path}/{idx}", depth + 1)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _log.debug("AT-SPI semantic walk failed at depth %d: %s", depth, exc)
+
+        for aname, app in _iter_atspi_apps(desktop, app_filter):
+            walk(app, f"app[{aname}]", 0)
+
+        if exact_matches:
+            matches = exact_matches
+        if len(matches) > 1 and preferred_roles:
+            pref = [m for m in matches if m[1] in preferred_roles]
+            if pref:
+                matches = pref
+        if not matches:
+            return [], SemanticActionResult(status="absent", ok=False, match_count=0, error=f"target_absent:{target_name or element_id or 'control'}")
+        if len(matches) > 1:
+            return [], SemanticActionResult(status="ambiguous", ok=False, match_count=len(matches), error=f"target_ambiguous:{target_name or 'control'}")
+        return matches, None
+
+    def ensure_checked_state(
+        self,
+        *,
+        checked: bool,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+    ) -> SemanticActionResult:
+        """Directly set a checkbox/toggle to `checked` via AT-SPI Action and verify fresh state readback."""
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
+        matches, err_res = self._find_matching_nodes(
+            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=TOGGLE_ROLES,
+        )
+        if err_res is not None:
+            return err_res
+        acc, role, name, states = matches[0]
+        if _is_protected(role, states):
+            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
+        if _is_disabled(role, states):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
+        if role not in TOGGLE_ROLES and "checked" not in states:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=f"not_toggleable:{role}")
+
+        cur_checked = "checked" in states
+        if cur_checked == checked:
+            return SemanticActionResult(
+                status="verified", ok=True, route="atspi_action", role=role, name=name, match_count=1,
+                evidence={"checked_state": cur_checked, "already_satisfied": True},
+            )
+        try:
+            ai = acc.get_action_iface()
+            if ai is None or not _do_atspi_default_action(atspi_mod, ai):
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="toggle_action_unsupported")
+            now_checked = "checked" in _read_states(acc, fresh=True)
+            if now_checked != checked:
+                import time
+                for _ in range(5):
+                    time.sleep(0.03)
+                    now_checked = "checked" in _read_states(acc, fresh=True)
+                    if now_checked == checked:
+                        break
+            self.revision += 1
+            if now_checked != checked:
+                return SemanticActionResult(
+                    status="failed", ok=False, route="atspi_action", role=role, name=name, match_count=1,
+                    error=f"checked_readback_mismatch:expected={checked},got={now_checked}",
+                    evidence={"checked_state": now_checked},
+                )
+            return SemanticActionResult(
+                status="verified", ok=True, route="atspi_action", role=role, name=name, match_count=1,
+                evidence={"checked_state": now_checked, "already_satisfied": False},
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def select_option(
+        self,
+        *,
+        option: str | None = None,
+        index: int | None = None,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+    ) -> SemanticActionResult:
+        """Directly select a child option via AT-SPI Selection.select_child and verify selected readback."""
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
+        if option is None and index is None:
+            return SemanticActionResult(status="failed", ok=False, error="select_option requires option or index")
+
+        matches, err_res = self._find_matching_nodes(
+            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=SELECTION_ROLES,
+        )
+        if err_res is not None:
+            return err_res
+        acc, role, name, states = matches[0]
+        if _is_protected(role, states):
+            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
+        if _is_disabled(role, states):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
+
+        def _child_label(ch: Any) -> str:
+            lbl = (ch.get_name() or "").strip()
+            if lbl:
+                return lbl
+            parts: list[str] = []
+            for ci in range(min(ch.get_child_count(), 16)):
+                sub = ch.get_child_at_index(ci)
+                if sub is not None:
+                    sn = (sub.get_name() or "").strip()
+                    if sn:
+                        parts.append(sn)
+            return " ".join(parts).strip()
+
+        try:
+            n_children = int(acc.get_child_count())
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+        chosen_idx: int | None = None
+        chosen_label = ""
+        if index is not None:
+            if index < 0 or index >= n_children:
+                return SemanticActionResult(
+                    status="failed", ok=False, role=role, name=name, match_count=1,
+                    error=f"option_index_out_of_range:{index}_not_in_[0,{n_children - 1}]",
+                )
+            chosen_idx = int(index)
+            chosen_child = acc.get_child_at_index(chosen_idx)
+            chosen_label = _child_label(chosen_child) if chosen_child is not None else ""
+        else:
+            want = (option or "").strip().lower()
+            exact_hits: list[tuple[int, str]] = []
+            sub_hits: list[tuple[int, str]] = []
+            for idx in range(min(n_children, self.max_children)):
+                ch = acc.get_child_at_index(idx)
+                if ch is None:
+                    continue
+                clbl = _child_label(ch)
+                cl = clbl.lower()
+                if cl == want:
+                    exact_hits.append((idx, clbl))
+                elif want and want in cl:
+                    sub_hits.append((idx, clbl))
+            hits = exact_hits if exact_hits else sub_hits
+            if not hits:
+                return SemanticActionResult(status="absent", ok=False, role=role, name=name, match_count=0, error=f"option_absent:{option}")
+            if len(hits) > 1:
+                return SemanticActionResult(status="ambiguous", ok=False, role=role, name=name, match_count=len(hits), error=f"option_ambiguous:{option}")
+            chosen_idx, chosen_label = hits[0]
+
+        assert chosen_idx is not None
+        chosen_child = acc.get_child_at_index(chosen_idx)
+        if chosen_child is not None and _is_disabled((chosen_child.get_role_name() or "").lower(), _read_states(chosen_child)):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=chosen_label or name, match_count=1, error=f"option_disabled:{chosen_label}")
+
+        try:
+            si = acc.get_selection_iface()
+            if si is not None:
+                ok_sel = _select_atspi_child(atspi_mod, si, chosen_idx)
+                is_sel = _is_atspi_child_selected(atspi_mod, si, chosen_idx)
+                if not is_sel and chosen_child is not None:
+                    is_sel = "selected" in _read_states(chosen_child, fresh=True)
+                if ok_sel and not is_sel:
+                    import time
+                    for _ in range(5):
+                        time.sleep(0.03)
+                        is_sel = _is_atspi_child_selected(atspi_mod, si, chosen_idx)
+                        if not is_sel and chosen_child is not None:
+                            is_sel = "selected" in _read_states(chosen_child, fresh=True)
+                        if is_sel:
+                            break
+                self.revision += 1
+                if not ok_sel or not is_sel:
+                    return SemanticActionResult(
+                        status="failed", ok=False, route="atspi_selection", role=role, name=name, match_count=1,
+                        error=f"selection_readback_mismatch:idx={chosen_idx}",
+                        evidence={"selected_child": chosen_label, "selected_index": chosen_idx, "is_selected": is_sel},
+                    )
+                return SemanticActionResult(
+                    status="verified", ok=True, route="atspi_selection", role=role, name=name, match_count=1,
+                    evidence={"selected_child": chosen_label, "selected_index": chosen_idx, "is_selected": True},
+                )
+            if chosen_child is not None:
+                ai = chosen_child.get_action_iface()
+                if ai is not None and _do_atspi_default_action(atspi_mod, ai):
+                    self.revision += 1
+                    is_sel = "selected" in _read_states(chosen_child)
+                    return SemanticActionResult(
+                        status="verified" if is_sel else "completed_unverified",
+                        ok=True, route="atspi_action", role=role, name=name, match_count=1,
+                        evidence={"selected_child": chosen_label, "selected_index": chosen_idx, "is_selected": is_sel},
+                    )
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_selection_interface")
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def set_numeric_value(
+        self,
+        *,
+        value: float,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+        tolerance: float = 1e-3,
+    ) -> SemanticActionResult:
+        """Directly set slider/spin numeric value via AT-SPI Value.set_current_value with range check & readback."""
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
+        matches, err_res = self._find_matching_nodes(
+            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=VALUE_ROLES,
+        )
+        if err_res is not None:
+            return err_res
+        acc, role, name, states = matches[0]
+        if _is_protected(role, states):
+            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
+        if _is_disabled(role, states):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
+
+        try:
+            vi = acc.get_value_iface()
+            if vi is None:
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_value_interface")
+            min_v, max_v, prev_v = _get_atspi_value_bounds(atspi_mod, vi)
+            target_f = float(value)
+            if max_v > min_v and (target_f < min_v or target_f > max_v):
+                return SemanticActionResult(
+                    status="failed", ok=False, route="atspi_value", role=role, name=name, match_count=1,
+                    error=f"value_out_of_range:{target_f}_not_in_[{min_v},{max_v}]",
+                    evidence={"previous_value": prev_v, "min": min_v, "max": max_v, "requested": target_f},
+                )
+            ok_set = _set_atspi_current_value(atspi_mod, vi, target_f)
+            _, _, now_v = _get_atspi_value_bounds(atspi_mod, vi)
+            self.revision += 1
+            eff_tol = max(float(tolerance), abs(max_v - min_v) * 1e-3 if max_v > min_v else float(tolerance))
+            if not ok_set or abs(now_v - target_f) > eff_tol:
+                return SemanticActionResult(
+                    status="failed", ok=False, route="atspi_value", role=role, name=name, match_count=1,
+                    error=f"numeric_readback_mismatch:expected={target_f},got={now_v}",
+                    evidence={"numeric_value_match": False, "value": now_v, "min": min_v, "max": max_v},
+                )
+            return SemanticActionResult(
+                status="verified", ok=True, route="atspi_value", role=role, name=name, match_count=1,
+                evidence={"numeric_value_match": True, "value": now_v, "min": min_v, "max": max_v},
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def grab_focus(
+        self,
+        *,
+        app_filter: str | None = None,
+        target_name: str | None = None,
+        element_id: int | None = None,
+    ) -> SemanticActionResult:
+        """Directly focus an AT-SPI control via Component.grab_focus and verify focused state."""
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return SemanticActionResult(status="unavailable", ok=False, error=derr)
+        matches, err_res = self._find_matching_nodes(
+            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=ACTIONABLE_ROLES | EDITABLE_ROLES,
+        )
+        if err_res is not None:
+            return err_res
+        acc, role, name, states = matches[0]
+        if _is_disabled(role, states):
+            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
+        try:
+            ci = acc.get_component_iface()
+            if ci is None:
+                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_component_interface")
+            ok_focus = _grab_atspi_focus(atspi_mod, ci)
+            focused = "focused" in _read_states(acc, fresh=True)
+            if ok_focus and not focused:
+                import time
+                for _ in range(5):
+                    time.sleep(0.03)
+                    focused = "focused" in _read_states(acc, fresh=True)
+                    if focused:
+                        break
+            self.revision += 1
+            if not ok_focus:
+                return SemanticActionResult(status="failed", ok=False, route="atspi_component", role=role, name=name, match_count=1, error="grab_focus_returned_false")
+            return SemanticActionResult(
+                status="verified" if focused else "completed_unverified",
+                ok=True, route="atspi_component", role=role, name=name, match_count=1,
+                evidence={"focused": focused},
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+
+    def snapshot_atspi(
+        self,
+        app_filter: str | None = None,
+        disable_diff: bool = False,
+        *,
+        active_window_pid: int | None = None,
+        active_app_hint: str | None = None,
+        active_title_hint: str | None = None,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Extract active-window scoped AT-SPI2 tree with focus-neighborhood priority & wrapper compression (T0020)."""
+        if self._snapshot_provider is not None:
+            return self._snapshot_provider(app_filter=app_filter, disable_diff=disable_diff)
+
+        t0 = time.perf_counter()
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return {
+                "mode": "unavailable", "error": derr, "text": "",
+                "total_seen": 0, "emitted": 0, "truncated": False,
+                "scoped_app": "", "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        all_apps = list(_iter_atspi_apps(desktop, app_filter))
+        if not all_apps:
+            return {
+                "mode": "empty", "count": 0, "text": "",
+                "total_seen": 0, "emitted": 0, "truncated": False,
+                "scoped_app": "", "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        def _app_pid(app_acc: Any) -> int:
+            fn = getattr(app_acc, "get_process_id", None)
+            if callable(fn):
+                try:
+                    return int(fn())
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    return -1
+            return -1
+
+        def _has_active_frame(app_acc: Any) -> bool:
+            try:
+                for idx in range(min(app_acc.get_child_count(), 16)):
+                    ch = app_acc.get_child_at_index(idx)
+                    if ch is None:
+                        continue
+                    st = _read_states(ch)
+                    if "active" in st:
+                        return True
+                    if active_title_hint and active_title_hint.lower() in (ch.get_name() or "").lower():
+                        return True
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                return False
+            return False
+
+        # Step 1: Resolve active-window scoped application(s) before falling back to full desktop scan
+        scoped_apps: list[tuple[str, Any]] = []
+        scoped_app = ""
+        hint_l = (active_app_hint or "").strip().lower()
+
+        if active_window_pid is not None:
+            pid_hits = [(an, ap) for an, ap in all_apps if _app_pid(ap) == int(active_window_pid)]
+            if pid_hits:
+                scoped_apps = pid_hits
+                scoped_app = pid_hits[0][0]
+        if not scoped_apps and hint_l:
+            hint_tokens = [tok for tok in hint_l.replace(".", " ").replace("-", " ").split() if len(tok) >= 2]
+            name_hits = [
+                (an, ap) for an, ap in all_apps
+                if an and (
+                    hint_l in an.lower()
+                    or an.lower() in hint_l
+                    or any(tok in an.lower() for tok in hint_tokens)
+                )
+            ]
+            if name_hits:
+                scoped_apps = name_hits
+                scoped_app = name_hits[0][0]
+        if not scoped_apps and active_window_pid is None and not hint_l and app_filter is None:
+            active_hits = [(an, ap) for an, ap in all_apps if _has_active_frame(ap)]
+            if active_hits:
+                scoped_apps = active_hits
+                scoped_app = active_hits[0][0]
+
+        target_apps = scoped_apps if scoped_apps else all_apps
+
+        # Step 2: Walk with wrapper compression, invisible/offscreen pruning & focus-neighborhood tracking
+        _PRUNE_STATES = frozenset({"invisible", "hidden", "defunct", "offscreen"})
+        _INTERACTIVE_ROLES = ACTIONABLE_ROLES | EDITABLE_ROLES | VALUE_ROLES | SELECTION_ROLES
+        _LANDMARK_ROLES = frozenset({"frame", "dialog", "alert", "heading", "document web", "tool bar"})
+
+        max_raw_depth = max(self.max_depth, 32)
+        max_scan_nodes = max(self.max_nodes * 10, 5000)
+
+        def _collect_from_apps(apps_to_walk: list[tuple[str, Any]]) -> tuple[list[dict[str, Any]], int, bool]:
+            collected: list[dict[str, Any]] = []
+            seen = 0
+            truncated_walk = False
+
+            def walk(
+                acc: Any,
+                path: str,
+                raw_depth: int,
+                logical_depth: int,
+                parent_idx: int,
+                parent_role: str,
+                parent_name: str,
+            ) -> None:
+                nonlocal seen, truncated_walk
+                if acc is None or raw_depth > max_raw_depth:
+                    if raw_depth > max_raw_depth:
+                        truncated_walk = True
+                    return
+                if seen >= max_scan_nodes:
+                    truncated_walk = True
+                    return
+                seen += 1
+                try:
+                    role = (acc.get_role_name() or "").lower()
+                    name = (acc.get_name() or "").strip()
+                    raw_states = _read_states(acc)
+                    is_focused = "focused" in raw_states
+                    # Prune hidden/offscreen/defunct subtrees early without burning node budget
+                    if not is_focused and any(s in _PRUNE_STATES for s in raw_states):
+                        return
+
+                    states = [s for s in raw_states if s in KEEP_STATES]
+                    prot = _is_protected(role, states)
+                    is_editable = ("editable" in raw_states) or (role in EDITABLE_ROLES)
+                    is_interesting = (role in INTERESTING_ROLES) or is_focused or is_editable
+                    # Drop redundant child label that duplicates its immediate interactive parent's name
+                    if (
+                        role == "label"
+                        and not is_focused
+                        and not is_editable
+                        and name
+                        and parent_name
+                        and name.lower() == parent_name.lower()
+                        and parent_role in ACTIONABLE_ROLES
+                    ):
+                        is_interesting = False
+
+                    cur_parent_idx = parent_idx
+                    next_logical_depth = logical_depth
+                    if is_interesting:
+                        bounds = _extract_atspi_bounds(atspi_mod, acc, path)
+                        val = ""
+                        if not prot and (is_editable or role in ("text", "label", "heading", "table cell")):
+                            try:
+                                ti = acc.get_text_iface()
+                                if ti:
+                                    val, _, _ = _read_atspi_text(atspi_mod, ti, max_chars=4096)
+                            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                                _log.debug("AT-SPI text iface failed at %s: %s", path, exc)
+                        if name or val or bounds or prot or is_focused:
+                            doc_idx = len(collected)
+                            unmapped_chrome = (
+                                bounds is None
+                                and not is_focused
+                                and not is_editable
+                                and not prot
+                                and "visible" not in raw_states
+                                and "showing" not in raw_states
+                                and role not in ("frame", "dialog", "alert", "document web")
+                            )
+                            collected.append({
+                                "doc_idx": doc_idx,
+                                "parent_idx": parent_idx,
+                                "focused": is_focused,
+                                "interactive": (role in _INTERACTIVE_ROLES) or is_editable,
+                                "landmark": role in _LANDMARK_ROLES,
+                                "unmapped_chrome": unmapped_chrome,
+                                "native_key": f"{path}:{role}:{name[:32]}",
+                                "role": role,
+                                "name": name,
+                                "value": val,
+                                "raw_value": None if prot else val,
+                                "protected": prot,
+                                "states": states,
+                                "bounds": bounds,
+                                "depth": logical_depth,
+                            })
+                            cur_parent_idx = doc_idx
+                            next_logical_depth = logical_depth + 1
+
+                    child_count = acc.get_child_count()
+                    if child_count > self.max_children:
+                        truncated_walk = True
+                    n_iter = min(child_count, self.max_children)
+                    indices: list[int] = list(range(n_iter))
+                    # For top-level application frames, visit active/title-matched frame first
+                    if raw_depth == 0 and n_iter > 1:
+                        active_first: list[int] = []
+                        rest: list[int] = []
+                        for ci in indices:
+                            ch = acc.get_child_at_index(ci)
+                            if ch is None:
+                                continue
+                            cst = _read_states(ch)
+                            cname = (ch.get_name() or "").lower()
+                            if "active" in cst or (active_title_hint and active_title_hint.lower() in cname):
+                                active_first.append(ci)
+                            else:
+                                rest.append(ci)
+                        indices = active_first + rest
+
+                    for idx in indices:
+                        if seen >= max_scan_nodes:
+                            truncated_walk = True
+                            break
+                        walk(
+                            acc.get_child_at_index(idx),
+                            f"{path}/{idx}",
+                            raw_depth + 1,
+                            next_logical_depth,
+                            cur_parent_idx,
+                            role if is_interesting else parent_role,
+                            name if (is_interesting and name) else parent_name,
+                        )
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    _log.debug("AT-SPI node walk failed at %s: %s", path, exc)
+
+            for aname, app in apps_to_walk:
+                walk(app, f"app[{aname}]", 0, 0, -1, "application", aname)
+            return collected, seen, truncated_walk
+
+        collected, total_seen, was_truncated = _collect_from_apps(target_apps)
+        # If active-app scope yielded nothing (e.g. XWayland/SDL window), cleanly fall back to full desktop scan
+        if scoped_apps and not collected and len(all_apps) > len(scoped_apps):
+            scoped_app = ""
+            collected, total_seen, was_truncated = _collect_from_apps(all_apps)
+
+        # Step 3: Focus-neighborhood priority selection (focused -> ancestors/siblings -> interactive -> landmarks -> labels)
+        focused_set = {c["doc_idx"] for c in collected if c["focused"]}
+        neighborhood_set: set[int] = set()
+        if focused_set:
+            parent_of = {c["doc_idx"]: c["parent_idx"] for c in collected}
+            focused_parents: set[int] = set()
+            for fi in focused_set:
+                p = parent_of.get(fi, -1)
+                if p >= 0:
+                    focused_parents.add(p)
+                cur = p
+                while cur >= 0:
+                    neighborhood_set.add(cur)
+                    cur = parent_of.get(cur, -1)
+            for c in collected:
+                if c["parent_idx"] in focused_parents or c["parent_idx"] in focused_set:
+                    neighborhood_set.add(c["doc_idx"])
+
+        def _tier(entry: dict[str, Any]) -> int:
+            idx = entry["doc_idx"]
+            if idx in focused_set:
+                return 0
+            if idx in neighborhood_set:
+                return 1
+            if entry.get("unmapped_chrome"):
+                return 5
+            if entry["interactive"]:
+                return 2
+            if entry["landmark"]:
+                return 3
+            return 4
+
+        prioritized = sorted(collected, key=lambda c: (_tier(c), c["doc_idx"]))
+        selected = prioritized
+        if len(selected) > self.max_nodes:
+            selected = selected[: self.max_nodes]
+            was_truncated = True
+
+        def _exact_line_len(c: dict[str, Any]) -> int:
+            # Exact character length matching AXNode.render_line() (with 4-digit id headroom)
+            parts = [f"[9999] {c['role']}"]
+            if c["name"]:
+                parts.append(f'"{c["name"][:80]}"')
+            if c["protected"]:
+                parts.append("val=<protected>")
+            else:
+                disp = c["value"].strip()
+                if disp and disp != c["name"]:
+                    parts.append(f"val={disp[:60]!r}")
+            st_sorted = sorted(str(s).lower() for s in c["states"])
+            if st_sorted:
+                parts.append(f"({','.join(st_sorted)})")
+            if c["bounds"]:
+                bx, by, bw, bh = c["bounds"]
+                parts.append(f"@{bx},{by},{bw}x{bh}")
+            return min(int(c["depth"]), 8) * 2 + len(" ".join(parts))
+
+        if max_chars is not None and max_chars > 0 and selected:
+            budget_selected: list[dict[str, Any]] = []
+            used_chars = 0
+            for c in selected:
+                line_len = _exact_line_len(c)
+                sep = 1 if budget_selected else 0
+                if budget_selected and used_chars + sep + line_len > max_chars:
+                    was_truncated = True
+                    continue
+                budget_selected.append(c)
+                used_chars += sep + line_len
+            selected = budget_selected
+
+        selected.sort(key=lambda c: c["doc_idx"])
+        raw = [
+            {
+                "native_key": c["native_key"],
+                "role": c["role"],
+                "name": c["name"],
+                "value": c["value"],
+                "raw_value": c["raw_value"],
+                "protected": c["protected"],
+                "states": c["states"],
+                "bounds": c["bounds"],
+                "depth": c["depth"],
+            }
+            for c in selected
+        ]
+
+        out = self.ingest_nodes(raw, disable_diff=disable_diff, truncated=was_truncated)
+        out["total_seen"] = total_seen
+        out["emitted"] = int(out.get("count", len(raw)))
+        out["scoped_app"] = scoped_app
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        return out

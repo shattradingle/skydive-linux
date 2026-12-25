@@ -1,0 +1,22 @@
+{
+  "rank": 4200,
+  "week": 11,
+  "needs": [
+    "T0005",
+    "T0011",
+    "T0040"
+  ],
+  "status": "done",
+  "evidence": "Implemented 70-trial live Sway human-takeover & baton certification + read-only live Hyprland .socket2.sock audit (tests/test_takeover_certification.py). Positive (evidence/T0042/takeover_cert.json, evidence/T0042/TAKEOVER_CERT.md): 70/70 passed in 3.47s (20 pointer-drift, 20 focus-steal, 20 live mid-drag cancel, 10 baton pass) with p50_abort_ms=0.164ms, p95_abort_ms=14.331ms (<100ms), max_abort_ms=14.361ms, post_takeover_writes=0, stuck_inputs=0, stale_obs_rejected=70/70, resume_success_pct=100.0%, orphan_pids=0; live Hyprland read-only audit confirmed hypr_available=true, event_socket_available=true, socket2_connect_ok=true, user_windows_disturbed=0. Negative (evidence/T0042/takeover_neg.log): expired/pre-takeover observation_id and HUMAN_HOLD clicks 100% blocked with 0 OS input events. Regression (evidence/T0042/regression.log): 20/20 pass; full suite 248 passed, 2 skipped, 0 failed; combo-slop clean.",
+  "title": "Live Human-Takeover & Shared-Desktop Safety Certification",
+  "outcome": "REQ-06: Certifies human-takeover safety (pointer drift, keyboard/focus interruption, mid-drag abort) and isolated-seat baton pass end-to-end on real Hyprland/Sway compositors with documented operator verification.",
+  "context": "Shared-desktop takeover was previously only simulated in unit tests. Must certify both isolated-seat baton pass AND supervised live Hyprland safety without risking unattended user-window mutations. Source anchors: `skydive/input_guard.py`, `skydive/baton.py`, `skydive/mcp_server.py`.",
+  "owns": "Allowed: `tests/test_takeover_certification.py` (new), `plans/max-computer-use/evidence/T0042/takeover_cert.json`, `evidence/T0042/TAKEOVER_CERT.md`. Exclusions: automated CI subtests run in headless Sway; live Hyprland test uses a dedicated scratchpad/decoy window only and asks user before any live pointer/focus step if interactive. Single owner.",
+  "steps": "1. Run automated headless-Sway certification covering 20 pointer-drift takeovers, 20 focus-steal takeovers, 20 mid-drag cancellations, and 10 baton-pass 2FA/CAPTCHA pause-resume flows. 2. Measure abort latency (target <100 ms), verify 0 post-takeover inputs, 0 stuck buttons/keys, rejection of stale `observation_id` on `skydive_resume`, and clean recovery on fresh `observation_id`. 3. Run read-only `InputGuard` capability audit on live Hyprland (verify `.socket2.sock` event subscription works cleanly without disturbing user windows). 4. Record full certification report in `TAKEOVER_CERT.md`.",
+  "acceptance": "70/70 takeover & baton trials abort in <100 ms with 0 stuck inputs and 0 post-takeover writes; live Hyprland event subscription verified read-only with 0 user disruption.",
+  "positive": "Run `pytest -q -m integration tests/test_takeover_certification.py`; assert `p95_abort_ms < 100`, `post_takeover_writes == 0`, `stuck_inputs == 0`, `resume_success == 100%`. Proof in `evidence/T0042/takeover_cert.json`.",
+  "negative": "Attempt resuming with an expired/pre-takeover `observation_id` and attempting a click while `HUMAN_HOLD` is active; assert 100% blocked with 0 OS input events. Proof in `evidence/T0042/takeover_neg.log`.",
+  "regression": "Run `pytest -q tests/test_input_guard_v2.py tests/test_baton_pass.py tests/test_audit_fixes.py`; assert 100% pass. Proof in `evidence/T0042/regression.log`.",
+  "rollback": "Pure certification suite; defects open a repair packet at rank `4250`.",
+  "handoff": "Provides the `REQ-06` certification required by `T0051` and `T0052`."
+}

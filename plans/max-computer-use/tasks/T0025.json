@@ -1,0 +1,21 @@
+{
+  "rank": 2500,
+  "week": 7,
+  "needs": [
+    "T0019",
+    "T0024"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; completed=2026-12-25T00:54Z; upgraded ProcedureStore (default ~/.config/skydive/procedures.json / SKYDIVE_PROCEDURES_PATH, atomic tmp+replace, list_summaries) and ProcedureRunner (ActionRouter CDP+AT-SPI execution + prerequisite evaluation + drift_invalidated/fallback_to_planner) in skydive/procedures.py, wired skydive_procedure_list|save|run MCP tools in skydive/mcp_server.py and skydive proc list|run CLI in skydive/cli.py; verified 2/2 tests in 2.51 s (4-step live Chromium parameterized procedure replayed via MCP & CLI with 2 param sets at planner_calls=0 matching HTTP oracle; forbidden coords/images/literals rejected; app_version mismatch blocks with 0 mutations); 18/18 regression pass; proofs: evidence/T0025/proc_wired.log, evidence/T0025/proc_neg.log, evidence/T0025/regression.log",
+  "title": "Wire ProcedureStore and ProcedureRunner into MCP, CLI, and SkydiveAgent",
+  "outcome": "REQ-03, REQ-10: Connects the existing `skydive/procedures.py` library to live MCP tools (`skydive_procedure_run/save/list`), CLI (`skydive proc`), and `ActionRouter` so recurring workflows replay with 0 VLM calls and safe drift fallback.",
+  "context": "`skydive/procedures.py` already enforces no coordinates/screenshots/literal secrets and checks app version + prerequisites, but has zero MCP/CLI/Router wiring. Source anchors: `skydive/procedures.py`, `skydive/router.py`, `skydive/mcp_server.py`, `skydive/cli.py`.",
+  "owns": "Allowed: `skydive/procedures.py`, `skydive/mcp_server.py`, `skydive/cli.py`, `tests/test_procedures_wired.py` (new), `plans/max-computer-use/evidence/T0025/`. Exclusions: auto-compilation from traces belongs to `T0026`. Single owner.",
+  "steps": "1. Upgrade `ProcedureRunner` to execute steps through `ActionRouter` (supporting both AT-SPI and CDP semantic steps, plus `navigate`/`select_option`) while strictly preserving `validate_procedure` bans on coordinates, images, and literal secrets. 2. Configure default store path (`~/.config/skydive/procedures.json`, overridable via `SKYDIVE_PROCEDURES_PATH` for isolated tests) with atomic writes. 3. Expose MCP tools `skydive_procedure_list`, `skydive_procedure_save`, `skydive_procedure_run` and CLI subcommands `skydive proc list|run`. 4. Add integration tests running a saved multi-step Chromium + GTK procedure at 0 planner calls, plus version-drift fallback.",
+  "acceptance": "Saved procedures execute via MCP and CLI with `planner_calls==0`, `status=='verified'`, atomic store persistence, and immediate `fallback_to_planner=True` on app version or prerequisite drift.",
+  "positive": "Run `pytest -q tests/test_procedures_wired.py`; save and replay a 4-step parameterized procedure via MCP with 2 different parameter sets; assert `planner_calls==0`, `status=='verified'`, and independent oracle match. Proof in `evidence/T0025/proc_wired.log`.",
+  "negative": "Attempt saving a procedure containing `'x': 500`, `'jpeg_b64': '...'`, or literal `'value': 'secret'`, and replay a procedure when `current_app_version` mismatches; assert save raises `ValueError` and mismatched replay sets `drift_invalidated=True, fallback_to_planner=True` with 0 mutations. Proof in `evidence/T0025/proc_neg.log`.",
+  "regression": "Run `pytest -q tests/test_procedures_and_job_suite.py tests/test_audit_fixes.py`; assert 100% pass. Proof in `evidence/T0025/regression.log`.",
+  "rollback": "Remove MCP `skydive_procedure_*` tools and CLI `proc` subcommand; `procedures.py` library stays intact.",
+  "handoff": "Delivers live 0-VLM procedure execution consumed by `T0026`, `T0027`, `T0032`, and `T0047`."
+}

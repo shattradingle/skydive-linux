@@ -1,0 +1,20 @@
+{
+  "rank": 700,
+  "week": 2,
+  "needs": [
+    "T0002"
+  ],
+  "status": "done",
+  "evidence": "PASS_CANDIDATE_A_WARM_CDP: 20/20 (100%) local web flows (ASCII, Unicode, replace, checkboxes, selects, modals, Shadow DOM, delayed async, scroll rows #40/#50) at p50=30.12ms, p95=48.77ms, 0 image bytes (15.9x faster than Chromium AT-SPI walk 479.4ms, 21.0x faster than Pixel+VLM 1.21MB); bad port rejected in 9.3ms; ambiguous button count=2 blocked (0 clicks); proofs in plans/max-computer-use/evidence/T0007/F2_DECISION.md & f2_bench.json",
+  "title": "Fork Experiment F2: Browser CDP vs AT-SPI vs Pixel fast-path benchmark",
+  "outcome": "REQ-03, REQ-05: Resolves architectural Fork F2 before Phase 3 by benchmarking Playwright/CDP attach to headed Chromium against AT-SPI2 and pixel/VLM control across 20 realistic local HTML/JS web flows.",
+  "context": "Host has `/home/zero/.opencode/bin/chromium` and Python `playwright` installed. Need empirical latency, token/byte, and accuracy measurements on forms, modals, shadow DOM, dynamic lists, and file inputs inside private Sway. Source anchors: `tests/harness_sway.py`, `skydive/ax_tree.py`.",
+  "owns": "Allowed: `plans/max-computer-use/evidence/T0007/` (local 20-flow HTML fixture + benchmark script + `F2_DECISION.md` + `f2_bench.json`), `plans/max-computer-use/RUN.md` (decision log). Exclusions: no production code edits in `skydive/`. Single owner.",
+  "steps": "1. Build a self-contained local HTTP testbed of 20 browser micro-flows (text inputs, Unicode, checkboxes, dropdowns, modals, shadow DOM buttons, virtualized scroll list, delayed async button). 2. Run headed Chromium inside `HeadlessSwayHarness` with `--remote-debugging-port=0` (loopback only) and execute all 20 flows via (A) CDP/Playwright semantic locator, (B) AT-SPI2 (`--force-renderer-accessibility`), and (C) pixel coordinate baseline. 3. Record accuracy, p50/p95 ms per flow, and image bytes for each method in `f2_bench.json` and write `F2_DECISION.md` selecting the primary browser adapter for `T0019`.",
+  "acceptance": "`f2_bench.json` contains all 20 flow results for all 3 modes with independent JS/HTTP form-submission oracle verification, and `F2_DECISION.md` records the explicit Pass/Fail verdict for Fork F2.",
+  "positive": "Execute F2 benchmark on all 20 local web flows; confirm CDP achieves >=90% exact oracle pass and >=3x lower latency / 0 image bytes vs pixel path. Proof in `evidence/T0007/f2_bench.json`.",
+  "negative": "Verify CDP fails cleanly (explicit error, zero hang) when `--remote-debugging-port` is unavailable or target selector is ambiguous (2 matching buttons). Proof in `evidence/T0007/f2_neg.log`.",
+  "regression": "Confirm zero network calls leave loopback (`127.0.0.1` only), zero orphan Chromium processes, and `pytest -q -m 'not integration'` passes. Proof in `evidence/T0007/regression.log`.",
+  "rollback": "Pure experiment; if CDP hits blocker, update `T0019` to extension/AT-SPI hybrid in `RUN.md` before Phase 3.",
+  "handoff": "Unblocks `T0008`, `T0017`, `T0019`, and `T0035` with exact Chromium launch flags and measured CDP/AT-SPI tradeoffs."
+}

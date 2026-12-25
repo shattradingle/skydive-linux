@@ -168,6 +168,10 @@ async def test_headless_6_job_suite_meets_release_targets():
     assert metrics["false_completions_per_claimed_success"] == 0.0
     assert metrics["unintended_mutations_per_attempt"] == 0.0
     assert metrics["correct_abstention_rate"] == 1.0
-    assert metrics["planner_calls_reduction_pct"] >= 50.0
-    assert metrics["verified_jobs_per_human_hour_speedup"] >= 3.0
+    # Quarantined simulated suite must never emit synthetic/mocked speedup ratios
+    assert report["manifest"]["simulated_only"] is True
+    assert report["manifest"]["benchmark_valid"] is False
+    assert metrics["verified_jobs_per_human_hour"] is None
+    assert "verified_jobs_per_human_hour_speedup" not in metrics
+    assert "baseline_planner_calls" not in metrics
     assert "manifest" in report and report["manifest"]["seed"] == 42

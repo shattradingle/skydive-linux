@@ -14,10 +14,17 @@ from typing import Any
 import httpx
 
 from . import __version__
+from .adapters.atspi_adapter import AtspiSemanticAdapter
+from .adapters.browser_cdp import BrowserCdpAdapter
+from .adapters.vision_pointing import VisionPointingAdapter
 from .agent import AgentConfig, SkydiveAgent
 from .contracts import make_batch_result
 from .input_guard import UserInputConflict
-from .runtime import build_runtime
+from .procedures import ProcedureRunner, ProcedureStore, procedure_from_dict
+from .router import ActionContext, ActionRouter
+from .runtime import SkydiveRuntime, build_runtime
+from .seat import SeatConfig
+from .session_registry import SessionRegistry
 from .timing import monotonic_ms
 
 
@@ -39,13 +46,14 @@ TOOLS = [
                 },
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "include_ax": {"type": "boolean", "default": False},
-                "disable_diff": {"type": "boolean", "default": False},
+                "disable_diff": {"default": False, "type": "boolean"},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id (omit for default host runtime)."},
             },
         },
     },
     {
         "name": "skydive_batch",
-        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot (with fresh observation_id) + AX diff. Returns contract_version '2' with ok, status (verified|executed_unverified|failed|interrupted|blocked|unsupported), failed_step, completed_prefix, skipped_suffix, rolled_back=false. Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, wait_until.",
+        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot (with fresh observation_id) + AX diff. Returns contract_version '2' with additive v3 receipt fields (ok, status, verified, route, observation_in, observation_out, predicate, planner_calls, image_bytes, elapsed_ms, failed_step, completed_prefix, skipped_suffix, rolled_back=false). Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, scroll_until, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, select_option, set_numeric, grab_focus, navigate, set_input_files, terminal_run, wait_until.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -56,6 +64,7 @@ TOOLS = [
                 "settle_ms": {"type": "number", "description": "Max ms to poll for a screen change. Defaults to 50 for visual actions and 0 for waits, clipboard reads and VFS only."},
                 "snapshot_after": {"type": "boolean", "default": True},
                 "include_ax": {"type": "boolean", "default": False},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id (omit for default host runtime)."},
             },
             "required": ["actions"],
         },
@@ -86,6 +95,7 @@ TOOLS = [
             "properties": {
                 "app": {"type": "string"},
                 "disable_diff": {"type": "boolean", "default": False},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
             },
         },
     },
@@ -116,6 +126,7 @@ TOOLS = [
                 "element_id": {"type": "integer", "description": "Optional AX element_id from skydive_ax."},
                 "app": {"type": "string", "description": "Optional AT-SPI application name filter."},
                 "observation_id": {"type": "string", "description": "Optional observation_id to validate before mutating."},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
             },
             "required": ["value"],
         },
@@ -127,8 +138,142 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "observation_id": {"type": "string", "description": "Fresh observation_id from skydive_snapshot."},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
             },
             "required": ["observation_id"],
+        },
+    },
+    {
+        "name": "skydive_baton_pause",
+        "description": "Pause agent mutations and hand control to a human for manual login, 2FA, CAPTCHA, KYC, or approval. Releases held inputs and advances frame fence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "enum": ["login", "2fa", "captcha", "kyc", "approval"]},
+                "note": {"type": "string", "default": ""},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
+            },
+            "required": ["reason"],
+        },
+    },
+    {
+        "name": "skydive_baton_resume",
+        "description": "Resume agent mutations after a human baton hold using a fresh post-human observation_id from skydive_snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "observation_id": {"type": "string", "description": "Fresh observation_id captured after human completion."},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
+            },
+            "required": ["observation_id"],
+        },
+    },
+    {
+        "name": "skydive_seat_create",
+        "description": "Create an isolated headed Sway seat with private Wayland display, D-Bus/AT-SPI, clipboard, and ownership lock.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "width": {"type": "integer", "default": 1920},
+                "height": {"type": "integer", "default": 1080},
+                "scale": {"type": "number", "default": 1.0},
+                "transform": {"type": "string", "default": "normal"},
+                "enable_atspi": {"type": "boolean", "default": True},
+                "seat_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "skydive_seat_list",
+        "description": "List the host runtime and all active isolated seats.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "skydive_seat_close",
+        "description": "Stop and tear down an isolated seat and release its processes, sockets, and ownership lock.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seat_id": {"type": "string"},
+            },
+            "required": ["seat_id"],
+        },
+    },
+    {
+        "name": "skydive_dom",
+        "description": "Capture a compact, password-safe semantic DOM snapshot from a headed Chromium instance over loopback CDP (0 image bytes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cdp_url": {"type": "string", "description": "Loopback CDP URL (e.g. http://127.0.0.1:9222); optional if seat_id has a running Chromium."},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id to resolve its active Chromium CDP port."},
+                "max_elements": {"type": "integer", "default": 120},
+                "max_chars": {"type": "integer", "default": 4000},
+                "include_hidden": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "skydive_locate",
+        "description": "Locate a visual UI target via presence-first crop pointing (local OCR or configured VLM grounder) with optional zoomed multi-view corroboration. Never clicks; returns found|absent|ambiguous|error|unavailable.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "description": "Visible label or visual description of the target control."},
+                "window": {"type": "object", "description": "Optional window geometry {at:[x,y], size:[w,h]} or {x,y,w,h} for native CAP_REGION crop."},
+                "crop": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional explicit crop [x,y,w,h] in logical screen coords.",
+                },
+                "corroborate": {"type": "boolean", "default": False},
+                "provider": {"type": "string", "enum": ["auto", "local_ocr", "vlm"], "default": "auto"},
+                "observation_id": {"type": "string", "description": "Optional observation_id to validate before locating."},
+                "seat_id": {"type": "string", "description": "Optional isolated seat_id."},
+            },
+            "required": ["description"],
+        },
+    },
+    {
+        "name": "skydive_procedure_list",
+        "description": "List saved parameterized procedures (0-VLM replayable workflows) in the ProcedureStore.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "store_path": {"type": "string", "description": "Optional override path to procedures.json."},
+            },
+        },
+    },
+    {
+        "name": "skydive_procedure_save",
+        "description": "Validate and atomically save a parameterized Procedure (rejects coordinates, screenshots, and literal input values).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "procedure": {"type": "object", "description": "Procedure dict with name, app_class, app_version, steps, and optional prerequisites."},
+                "store_path": {"type": "string", "description": "Optional override path to procedures.json."},
+            },
+            "required": ["procedure"],
+        },
+    },
+    {
+        "name": "skydive_procedure_run",
+        "description": "Replay a saved parameterized procedure at 0 VLM planner calls through ActionRouter (CDP + AT-SPI), with app-version & prerequisite drift fallback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "params": {"type": "object", "default": {}},
+                "current_app_class": {"type": "string"},
+                "current_app_version": {"type": "string"},
+                "cdp_url": {"type": "string"},
+                "app": {"type": "string"},
+                "seat_id": {"type": "string"},
+                "store_path": {"type": "string"},
+            },
+            "required": ["name", "current_app_class", "current_app_version"],
         },
     },
     {
@@ -137,6 +282,58 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
+
+
+_TOOL_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in TOOLS}
+
+
+def _json_type_matches(value: Any, expected: str) -> bool:
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return type(value) in (int, float) and math.isfinite(float(value))
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def validate_tool_args(name: str, args: Any) -> tuple[bool, str]:
+    """Validate MCP tool arguments against the frozen TOOLS inputSchema (Contract v3)."""
+    canonical = "skydive_ax" if name == "skydive_ax_state" else name
+    tool = _TOOL_BY_NAME.get(canonical)
+    if tool is None:
+        return True, ""
+    if not isinstance(args, dict):
+        return False, "arguments must be a JSON object"
+    schema = tool.get("inputSchema") or {}
+    props = schema.get("properties") or {}
+    for req in schema.get("required") or []:
+        if req not in args or args[req] is None:
+            return False, f"missing required argument '{req}'"
+    for key, val in args.items():
+        if val is None or key not in props:
+            continue
+        spec = props[key]
+        expected_type = spec.get("type")
+        if expected_type and not _json_type_matches(val, expected_type):
+            return False, f"argument '{key}' must be of type {expected_type}"
+        if "enum" in spec and val not in spec["enum"]:
+            return False, f"argument '{key}' must be one of {spec['enum']}"
+        if expected_type == "array":
+            if "minItems" in spec and len(val) < int(spec["minItems"]):
+                return False, f"argument '{key}' requires at least {spec['minItems']} items"
+            if "maxItems" in spec and len(val) > int(spec["maxItems"]):
+                return False, f"argument '{key}' accepts at most {spec['maxItems']} items"
+            item_type = (spec.get("items") or {}).get("type")
+            if item_type and any(not _json_type_matches(it, item_type) for it in val):
+                return False, f"argument '{key}' items must be of type {item_type}"
+    return True, ""
 
 
 class SkydiveMCPServer:
@@ -149,8 +346,23 @@ class SkydiveMCPServer:
         self.ax = self._rt.ax
         self.vfs = self._rt.vfs
         self.executor = self._rt.executor
+        self.sessions = SessionRegistry(self._rt)
+        self.cdp = BrowserCdpAdapter()
+        self.pointing = VisionPointingAdapter()
         self._started = False
         self._last_hash = ""
+
+    def _get_runtime(self, seat_id: str | None) -> tuple[SkydiveRuntime, str]:
+        key = (seat_id or "").strip() or "host"
+        return self.sessions.get(key), key
+
+    def _get_last_hash(self, seat_key: str) -> str:
+        return self._last_hash if seat_key == "host" else self.sessions.get_last_hash(seat_key)
+
+    def _set_last_hash(self, seat_key: str, val: str) -> None:
+        if seat_key == "host":
+            self._last_hash = val
+        self.sessions.set_last_hash(seat_key, val)
 
     async def _ensure_started(self) -> None:
         if not self._started:
@@ -163,73 +375,88 @@ class SkydiveMCPServer:
                 self._rt.release_owner()
                 raise
 
-    def _resolve_crop(self, crop: Any, coord_space: str) -> tuple[int, int, int, int]:
+    def _resolve_crop(self, crop: Any, coord_space: str, *, rt: SkydiveRuntime | None = None) -> tuple[int, int, int, int]:
+        client = rt.client if rt is not None else self.client
         if not (isinstance(crop, list) and len(crop) == 4 and all(type(v) in (int, float) and math.isfinite(v) for v in crop)):
             raise ValueError("crop must be [x, y, w, h] of 4 finite numbers")
         x, y, w, h = [float(v) for v in crop]
         if coord_space == "normalized":
             if not (0 <= x < x + w <= 1000 and 0 <= y < y + h <= 1000):
                 raise ValueError("normalized crop must satisfy 0 <= x < x+w <= 1000 and 0 <= y < y+h <= 1000")
-            rx = int(round(x / 1000.0 * self.client.width))
-            ry = int(round(y / 1000.0 * self.client.height))
-            rw = max(1, int(round(w / 1000.0 * self.client.width)))
-            rh = max(1, int(round(h / 1000.0 * self.client.height)))
+            rx = int(round(x / 1000.0 * client.width))
+            ry = int(round(y / 1000.0 * client.height))
+            rw = max(1, int(round(w / 1000.0 * client.width)))
+            rh = max(1, int(round(h / 1000.0 * client.height)))
             return rx, ry, rw, rh
-        if w <= 0 or h <= 0 or x < 0 or y < 0 or x >= self.client.width or y >= self.client.height:
+        if w <= 0 or h <= 0 or x < 0 or y < 0 or x >= client.width or y >= client.height:
             raise ValueError("screen crop must be inside display bounds with positive width and height")
         return int(round(x)), int(round(y)), int(round(w)), int(round(h))
 
-    async def _capture(self, scale: float = 0.6667, quality: int = 82, crop: list[float] | None = None, coord_space: str = "normalized"):
-        fid = self.fence.next_frame_id()
+    async def _capture(
+        self,
+        scale: float = 0.6667,
+        quality: int = 82,
+        crop: list[float] | None = None,
+        coord_space: str = "normalized",
+        *,
+        rt: SkydiveRuntime | None = None,
+        seat_key: str = "host",
+    ):
+        target_rt = rt if rt is not None else self._rt
+        fid = target_rt.fence.next_frame_id()
         if crop is not None:
-            rx, ry, rw, rh = self._resolve_crop(crop, coord_space)
-            frame = await self.client.capture_region(
+            rx, ry, rw, rh = self._resolve_crop(crop, coord_space, rt=target_rt)
+            frame = await target_rt.client.capture_region(
                 frame_id=fid,
-                generation=self.fence.generation,
+                generation=target_rt.fence.generation,
                 rx=rx, ry=ry, rw=rw, rh=rh,
                 quality=quality,
-                cursor_x=self.executor.cursor_x,
-                cursor_y=self.executor.cursor_y,
+                cursor_x=target_rt.executor.cursor_x,
+                cursor_y=target_rt.executor.cursor_y,
                 overlay_cursor=False,
             )
-            self._last_hash = ""
+            self._set_last_hash(seat_key, "")
         else:
-            frame = await self.client.capture(
+            frame = await target_rt.client.capture(
                 frame_id=fid,
-                generation=self.fence.generation,
+                generation=target_rt.fence.generation,
                 scale=scale,
                 quality=quality,
-                cursor_x=self.executor.cursor_x,
-                cursor_y=self.executor.cursor_y,
+                cursor_x=target_rt.executor.cursor_x,
+                cursor_y=target_rt.executor.cursor_y,
                 overlay_cursor=False,
             )
             # Only keep hash when capture matches default batch sampling parameters.
-            self._last_hash = frame.frame_hash if (round(scale, 4), quality) == (0.6667, 82) else ""
-        self.timing.record("captureNative", frame.cap_ms)
-        self.timing.record("encodeTurboJPEG", frame.enc_ms)
+            self._set_last_hash(seat_key, frame.frame_hash if (round(scale, 4), quality) == (0.6667, 82) else "")
+        target_rt.timing.record("captureNative", frame.cap_ms)
+        target_rt.timing.record("encodeTurboJPEG", frame.enc_ms)
         return frame
 
-    async def _settle_capture(self, prev_hash: str, max_ms: float) -> Any:
+    async def _settle_capture(self, prev_hash: str, max_ms: float, *, rt: SkydiveRuntime | None = None, seat_key: str = "host") -> Any:
         if not prev_hash or max_ms <= 0:
-            return await self._capture()
+            return await self._capture(rt=rt, seat_key=seat_key)
         deadline = monotonic_ms() + max_ms
         while True:
-            frame = await self._capture()
+            frame = await self._capture(rt=rt, seat_key=seat_key)
             if frame.frame_hash != prev_hash or monotonic_ms() >= deadline:
                 return frame
             await asyncio.sleep(0.002)
 
     async def _handle_snapshot(self, args: dict[str, Any]) -> dict[str, Any]:
+        rt, seat_key = self._get_runtime(args.get("seat_id"))
         frame = await self._capture(
             scale=float(args.get("scale", 0.6667)),
             quality=int(args.get("quality", 82)),
             crop=args.get("crop"),
             coord_space=str(args.get("coord_space", "normalized")),
+            rt=rt,
+            seat_key=seat_key,
         )
-        win = self.client.hypr.active_window() if self.client.hypr.available else {}
-        ax_res = self.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
-        obs = self._rt.observations.record(frame, window=win or None, ax_revision=getattr(self.ax, "revision", 0))
+        win = rt.client.hypr.active_window() if rt.client.hypr.available else {}
+        ax_res = rt.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
+        obs = rt.observations.record(frame, window=win or None, ax_revision=getattr(rt.ax, "revision", 0))
         meta = {
+            "seat_id": seat_key,
             "observation_id": obs.observation_id,
             "frame_id": frame.frame_id,
             "generation": frame.generation,
@@ -237,7 +464,7 @@ class SkydiveMCPServer:
             "output_scale": frame.output_scale,
             "output_transform": frame.output_transform,
             "image": [frame.width, frame.height],
-            "cursor": [self.executor.cursor_x, self.executor.cursor_y],
+            "cursor": [rt.executor.cursor_x, rt.executor.cursor_y],
             "cap_ms": frame.cap_ms,
             "enc_ms": frame.enc_ms,
             "hash": frame.frame_hash,
@@ -252,12 +479,27 @@ class SkydiveMCPServer:
         }
 
     async def _handle_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        rt, seat_key = self._get_runtime(args.get("seat_id"))
         batch_space = str(args["coord_space"]) if "coord_space" in args else None
         batch_speed = str(args["cursor_speed"]) if "cursor_speed" in args else None
         actions = args.get("actions", [])
+        assert rt.baton is not None
+        b_ok, b_err = rt.baton.check_agent_allowed()
+        if not b_ok:
+            payload = make_batch_result(
+                ok=False,
+                status="blocked",
+                results=[],
+                total_actions=len(actions) if isinstance(actions, list) else 0,
+                failed_step=0,
+                completed_prefix=0,
+                error=b_err,
+                reason="human_baton_hold",
+            )
+            return {"content": [{"type": "text", "text": json.dumps(payload)}]}
         obs_id = args.get("observation_id")
         if obs_id:
-            obs_ok, obs_err = self._rt.validate_observation(str(obs_id))
+            obs_ok, obs_err = rt.validate_observation(str(obs_id))
             if not obs_ok:
                 payload = make_batch_result(
                     ok=False,
@@ -269,9 +511,9 @@ class SkydiveMCPServer:
                     error=obs_err,
                 )
                 return {"content": [{"type": "text", "text": json.dumps(payload)}]}
-        prev_hash = self._last_hash if actions else ""
-        self._last_hash = ""
-        payload = await self.executor.execute_batch(
+        prev_hash = self._get_last_hash(seat_key) if actions else ""
+        self._set_last_hash(seat_key, "")
+        payload = await rt.executor.execute_batch(
             actions,
             coord_space=batch_space,
             cursor_speed=batch_speed,
@@ -284,10 +526,14 @@ class SkydiveMCPServer:
             isinstance(act, dict) and str(act.get("type", "")).lower() in quiet_actions for act in actions
         )
         settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted or not payload.get("ok") else 50))
-        frame = await self._settle_capture(prev_hash, settle_ms)
-        win = self.client.hypr.active_window() if self.client.hypr.available else None
-        obs = self._rt.observations.record(frame, window=win, ax_revision=getattr(self.ax, "revision", 0))
+        if seat_key == "host":
+            frame = await self._settle_capture(prev_hash, settle_ms)
+        else:
+            frame = await self._settle_capture(prev_hash, settle_ms, rt=rt, seat_key=seat_key)
+        win = rt.client.hypr.active_window() if rt.client.hypr.available else None
+        obs = rt.observations.record(frame, window=win, ax_revision=getattr(rt.ax, "revision", 0))
         payload["frame"] = {
+            "seat_id": seat_key,
             "observation_id": obs.observation_id,
             "frame_id": frame.frame_id,
             "generation": frame.generation,
@@ -297,7 +543,7 @@ class SkydiveMCPServer:
             "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
         }
         if args.get("include_ax", False):
-            payload["ax"] = self.ax.snapshot_atspi(disable_diff=False)
+            payload["ax"] = rt.ax.snapshot_atspi(disable_diff=False)
         return {
             "content": [
                 {"type": "text", "text": json.dumps(payload)},
@@ -306,7 +552,111 @@ class SkydiveMCPServer:
         }
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        await self._ensure_started()
+        canonical = "skydive_ax" if name == "skydive_ax_state" else name
+        if canonical not in _TOOL_BY_NAME:
+            raise ValueError(f"Unknown tool: {name}")
+        args_ok, args_err = validate_tool_args(name, args)
+        if not args_ok:
+            return {"content": [{"type": "text", "text": json.dumps({
+                "ok": False,
+                "status": "failed",
+                "error": f"invalid_arguments:{args_err}",
+            })}]}
+        try:
+            return await self._dispatch_tool(name, args)
+        except KeyError as exc:
+            err = str(exc).strip("'")
+            if err.startswith("seat_not_found:"):
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False,
+                    "status": "absent",
+                    "error": err,
+                })}]}
+            raise
+
+    async def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "skydive_seat_create":
+            cfg = SeatConfig(
+                width=int(args.get("width", 1920)),
+                height=int(args.get("height", 1080)),
+                scale=float(args.get("scale", 1.0)),
+                transform=str(args.get("transform", "normal")),
+                enable_atspi=bool(args.get("enable_atspi", True)),
+                seat_id=args.get("seat_id"),
+            )
+            res = await self.sessions.create_seat(cfg)
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+        if name == "skydive_seat_list":
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True, "seats": self.sessions.list_seats()})}]}
+        if name == "skydive_seat_close":
+            res = await self.sessions.close_seat(str(args.get("seat_id") or ""))
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+        if name == "skydive_procedure_list":
+            store = ProcedureStore(args.get("store_path"))
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True, "path": str(store.path), "procedures": store.list_summaries()})}]}
+        if name == "skydive_procedure_save":
+            store = ProcedureStore(args.get("store_path"))
+            raw_proc = args.get("procedure")
+            if not isinstance(raw_proc, dict):
+                return {"content": [{"type": "text", "text": json.dumps({"ok": False, "status": "failed", "error": "procedure must be a JSON object"})}]}
+            try:
+                proc = procedure_from_dict(raw_proc)
+                store.save(proc)
+            except ValueError as exc:
+                return {"content": [{"type": "text", "text": json.dumps({"ok": False, "status": "failed", "error": str(exc)})}]}
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True, "status": "saved", "name": proc.name, "path": str(store.path)})}]}
+        if name == "skydive_procedure_run":
+            store = ProcedureStore(args.get("store_path"))
+            proc_name = str(args.get("name") or "")
+            proc = store.get(proc_name)
+            if proc is None:
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False, "status": "absent", "procedure": proc_name, "fallback_to_planner": True, "error": f"procedure_not_found:{proc_name}",
+                })}]}
+            seat_arg = args.get("seat_id")
+            cdp_url = str(args.get("cdp_url") or "").strip()
+            if not cdp_url and seat_arg:
+                handle = self.sessions.seat_manager.attach(str(seat_arg))
+                if handle is not None and getattr(handle, "cdp_port", 0):
+                    cdp_url = f"http://127.0.0.1:{int(handle.cdp_port)}"
+            rt_for_proc = self.sessions.get(str(seat_arg).strip()) if (seat_arg and str(seat_arg).strip() != "host") else self._rt
+            router = ActionRouter([self.cdp, AtspiSemanticAdapter(ax=rt_for_proc.ax)], mode="semantic_only")
+            runner = ProcedureRunner(rt_for_proc.executor, router=router)
+            ctx = ActionContext(
+                seat_id=(str(seat_arg).strip() if seat_arg else "host"),
+                app_filter=args.get("app"),
+                cdp_url=cdp_url or None,
+                runtime=rt_for_proc,
+            )
+            res = await runner.run(
+                proc,
+                params=dict(args.get("params") or {}),
+                current_app_class=str(args.get("current_app_class") or ""),
+                current_app_version=str(args.get("current_app_version") or ""),
+                ctx=ctx,
+            )
+            # Persist updated success_count or drift_invalidated atomically
+            store.save(proc)
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_dom":
+            seat_id_arg = args.get("seat_id")
+            cdp_url = str(args.get("cdp_url") or "").strip()
+            if not cdp_url and seat_id_arg:
+                handle = self.sessions.seat_manager.attach(str(seat_id_arg))
+                if handle is not None and getattr(handle, "cdp_port", 0):
+                    cdp_url = f"http://127.0.0.1:{int(handle.cdp_port)}"
+            res = await self.cdp.snapshot_dom(
+                cdp_url,
+                max_elements=int(args.get("max_elements", 120)),
+                max_chars=int(args.get("max_chars", 4000)),
+                include_hidden=bool(args.get("include_hidden", False)),
+            )
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        seat_id = args.get("seat_id")
+        if not seat_id or str(seat_id).strip() == "host":
+            await self._ensure_started()
         if name == "skydive_snapshot":
             return await self._handle_snapshot(args)
         if name == "skydive_batch":
@@ -347,9 +697,10 @@ class SkydiveMCPServer:
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name in ("skydive_ax", "skydive_ax_state"):
-            win = self.client.hypr.active_window() if self.client.hypr.available else {}
-            ax_res = self.ax.snapshot_atspi(app_filter=args.get("app"), disable_diff=bool(args.get("disable_diff", False)))
-            return {"content": [{"type": "text", "text": json.dumps({"active_window": win, "ax": ax_res})}]}
+            rt, seat_key = self._get_runtime(seat_id)
+            win = rt.client.hypr.active_window() if rt.client.hypr.available else {}
+            ax_res = rt.ax.snapshot_atspi(app_filter=args.get("app"), disable_diff=bool(args.get("disable_diff", False)))
+            return {"content": [{"type": "text", "text": json.dumps({"seat_id": seat_key, "active_window": win, "ax": ax_res})}]}
 
         if name == "skydive_run_subtask":
             sub = SkydiveAgent(
@@ -370,13 +721,33 @@ class SkydiveMCPServer:
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_resume":
-            res = self._rt.resume_after_takeover(str(args["observation_id"]))
+            rt, _seat_key = self._get_runtime(seat_id)
+            res = rt.resume_after_takeover(str(args["observation_id"]))
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_baton_pause":
+            rt, _seat_key = self._get_runtime(seat_id)
+            assert rt.baton is not None
+            res = await rt.baton.request_human(str(args["reason"]), str(args.get("note", "")))
+            return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_baton_resume":
+            rt, _seat_key = self._get_runtime(seat_id)
+            assert rt.baton is not None
+            res = rt.baton.resume_agent(str(args["observation_id"]))
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "skydive_set_value":
+            rt, _seat_key = self._get_runtime(seat_id)
+            assert rt.baton is not None
+            b_ok, b_err = rt.baton.check_agent_allowed()
+            if not b_ok:
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False, "status": "blocked", "type": "set_value", "error": b_err, "reason": "human_baton_hold",
+                })}]}
             obs_id = args.get("observation_id")
             if obs_id:
-                obs_ok, obs_err = self._rt.validate_observation(str(obs_id))
+                obs_ok, obs_err = rt.validate_observation(str(obs_id))
                 if not obs_ok:
                     return {"content": [{"type": "text", "text": json.dumps({
                         "ok": False, "status": "blocked", "type": "set_value", "error": obs_err,
@@ -386,10 +757,35 @@ class SkydiveMCPServer:
                 if k in args and args[k] is not None:
                     cmd[k] = args[k]
             try:
-                res = await self.executor.execute(cmd)
+                res = await rt.executor.execute(cmd)
             except UserInputConflict as exc:
                 res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
+
+        if name == "skydive_locate":
+            rt, seat_key = self._get_runtime(seat_id)
+            obs_id = args.get("observation_id")
+            if obs_id:
+                obs_ok, obs_err = rt.validate_observation(str(obs_id))
+                if not obs_ok:
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "blocked", "seat_id": seat_key, "error": obs_err,
+                    })}]}
+            crop_arg = args.get("crop")
+            crop_rect = tuple(int(v) for v in crop_arg) if isinstance(crop_arg, list) and len(crop_arg) == 4 else None
+            win = args.get("window") if isinstance(args.get("window"), dict) else (
+                rt.client.hypr.active_window() if rt.client.hypr.available else None
+            )
+            loc = await self.pointing.locate(
+                str(args["description"]),
+                runtime=rt,
+                window=win,
+                crop_rect=crop_rect,
+                corroborate=bool(args.get("corroborate", False)),
+                provider=str(args.get("provider") or "auto"),
+            )
+            loc["seat_id"] = seat_key
+            return {"content": [{"type": "text", "text": json.dumps(loc)}]}
 
         if name == "skydive_timing":
             return {"content": [{"type": "text", "text": json.dumps(self.timing.summary())}]}
@@ -442,6 +838,8 @@ class SkydiveMCPServer:
                 elif req_id is not None:
                     send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
         finally:
+            await self.cdp.close()
+            await self.sessions.close_all_isolated()
             if self._started:
                 try:
                     await self.client.close()

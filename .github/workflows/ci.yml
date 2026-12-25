@@ -18,8 +18,8 @@ jobs:
             libwayland-dev wayland-protocols libwayland-bin \
             libxkbcommon-dev libturbojpeg0-dev
 
-      - name: Build native Wayland daemon from clean tree (-Werror, parallel)
-        run: make -C native clean && make -C native -j4 all
+      - name: Build native Wayland daemon from clean tree (-Werror, parallel + ASan/UBSan)
+        run: make -C native clean && make -C native -j4 all && make -C native asan
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -37,6 +37,14 @@ jobs:
 
       - name: Run display-free unit test suite
         run: pytest -q -m "not integration"
+
+      - name: Run performance & cost regression gate
+        run: |
+          python3 bench_report.py \
+            --baseline plans/max-computer-use/evidence/T0008/scorecard.json \
+            --current plans/max-computer-use/evidence/T0040/4app_stress.json \
+            --max-p95-regression 0.20 \
+            --out /tmp/skydive_ci_dashboard.md
 
   integration-sway:
     runs-on: ubuntu-latest
@@ -82,6 +90,9 @@ jobs:
               sleep 0.1
             done
             WAYLAND_DISPLAY=$(basename "$SOCK") dbus-run-session -- pytest -q -m integration
+            if [ "$RES" = "1280x720" ]; then
+              WAYLAND_DISPLAY=$(basename "$SOCK") python3 bench_latency.py --frames 15 --diff --json > /tmp/ci_live_bench.json || true
+            fi
             kill "$SWAY_PID" 2>/dev/null || true
             wait "$SWAY_PID" 2>/dev/null || true
             rm -rf "$XDG_RUNTIME_DIR" "$CFG"

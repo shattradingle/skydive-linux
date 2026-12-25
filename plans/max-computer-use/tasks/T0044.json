@@ -1,0 +1,22 @@
+{
+  "rank": 4400,
+  "week": 11,
+  "needs": [
+    "T0023",
+    "T0034",
+    "T0040"
+  ],
+  "status": "done",
+  "evidence": "Upgraded skydive/doctor.py to Doctor v2 probing all 9 capability groups (binary w/ cap_diff_supported, wayland, hyprland_ipc, isolated_seat w/ sway+dbus+/dev/dri/renderD128, browser_cdp w/ chromium+playwright, atspi w/ EditableText+Action bindings, tracking cv2/numpy/unavailable, pointing fast 250ms probe + tesseract OCR fallback, input_guard) with actionable degraded messages; updated pyproject.toml extras ([bench], [tracking], [tracking-cv2], [browser], [all]); added tests/test_doctor_v2.py. Positive (evidence/T0044/doctor_v2.json): pytest -q tests/test_doctor_v2.py tests/test_packaging_and_discovery.py 8/8 passed in 2.77s (offline PEP 517 wheel build + clean-venv editable install + import skydive & skydive --help from /tmp with zero PYTHONPATH); live skydive doctor --json ok=true, mode=full_control. Negative (evidence/T0044/doctor_neg.log): SKYDIVE_WL_BIN=/nonexistent/skydive_wl WAYLAND_DISPLAY='' exited rc=1, mode='unavailable', error='binary_missing', 0 tracebacks. Regression (evidence/T0044/regression.log): full suite 254 passed, 2 skipped, 0 failed; combo-slop clean.",
+  "title": "Clean Packaging, Binary Discovery, and skydive doctor v2",
+  "outcome": "REQ-12: Ensures `skydive-linux` installs cleanly as an editable package and wheel (with clear `skydive_wl` packaging/discovery), `import skydive` works anywhere, and `skydive doctor --json` probes every capability (Wayland, multi-output, HiDPI, Sway seat, CDP/Playwright, AT-SPI, NumPy/cv2 tracking, pointing endpoint).",
+  "context": "Observed 2026-12-24: `import skydive` failed outside `bin/skydive`, `skydive doctor` did not probe isolated Sway, CDP/Chromium, NumPy tracking fallback, or pointing endpoint `:11480`. Source anchors: `pyproject.toml`, `skydive/doctor.py`, `skydive/native_client.py`, `tests/test_packaging_and_discovery.py`.",
+  "owns": "Allowed: `pyproject.toml`, `skydive/doctor.py`, `tests/test_doctor_v2.py` (new), `plans/max-computer-use/evidence/T0044/`. Exclusions: do not auto-download giant binaries or pip packages during `doctor`. Single owner.",
+  "steps": "1. Upgrade `skydive/doctor.py` to probe and report cleanly: `binary` (path + version/CAP_DIFF support), `wayland` (outputs, scale, transform), `hyprland_ipc`, `isolated_seat` (sway + `/dev/dri/renderD128` + dbus-run-session), `browser_cdp` (chromium + playwright), `atspi` (`EditableText`/`Action` binding), `tracking` (`cv2` | `numpy` | `unavailable`), `pointing` (configured endpoint reachability, fast 250 ms timeout), and `input_guard` capabilities. 2. Verify `pyproject.toml` extras (`[bench]`, `[tracking]`, `[browser]`, `[all]`) and wheel build (`python3 -m build --wheel` or `pip wheel --no-deps .`). 3. Confirm editable install in a clean venv exposes `skydive` CLI + `import skydive` from `/tmp` with zero `PYTHONPATH` hacks.",
+  "acceptance": "`skydive doctor --json` reports all 9 capability groups accurately with actionable `degraded` messages, and clean-venv wheel & editable installs both pass from `/tmp`.",
+  "positive": "Run `pytest -q tests/test_doctor_v2.py tests/test_packaging_and_discovery.py && /home/zero/.local/bin/skydive doctor --json > plans/max-computer-use/evidence/T0044/doctor_v2.json`; assert valid JSON with all capability keys and `ok==true`. Proof in `evidence/T0044/doctor_v2.json`.",
+  "negative": "Run `doctor` with `SKYDIVE_WL_BIN=/nonexistent/skydive_wl` and `WAYLAND_DISPLAY=''`; assert exit code 1, `mode=='unavailable'`, and clear `error` string (never an unhandled traceback). Proof in `evidence/T0044/doctor_neg.log`.",
+  "regression": "Run `pytest -q`; assert 100% pass. Proof in `evidence/T0044/regression.log`.",
+  "rollback": "Revert `doctor.py` and `pyproject.toml` extras; core `doctor` fields remain backward compatible.",
+  "handoff": "Delivers production packaging & diagnostics verified from a clean archive in `T0049`."
+}

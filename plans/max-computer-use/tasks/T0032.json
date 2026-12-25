@@ -1,0 +1,27 @@
+{
+  "rank": 3200,
+  "week": 8,
+  "needs": [
+    "T0024",
+    "T0025",
+    "T0026",
+    "T0027",
+    "T0028",
+    "T0029",
+    "T0030",
+    "T0031"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:22Z; Phase 4 Integration Gate PASSED (tests/test_phase4_workflows.py: 1 passed in 15.76s): 30/30 (100%) independently verified across 3 live recurring workflows inside isolated headed Sway (W1 Chromium Order Form, W2 GTK4 Prefs w/ live process restart, W3 Cross-Window Subprocess Export + Chromium + Predicate v2 all_of); 93.33% planner call reduction (6 vs 90), 100.0% image byte reduction on compiled replays (0 vs 11,037,420 B vs T0008 Day-1 baseline), 0 secret/canary leaks in procedures.json, 3/3 Trial-10 drift invalidations with 0 wrong clicks, 0 orphan Sway PIDs; proofs: evidence/T0032/PHASE4_SCORECARD.md, evidence/T0032/proc_bench.json, evidence/T0032/drift_neg.log, evidence/T0032/regression.log (230 passed, 2 skipped, 0 failed; combo-slop clean); mid-quarter refill review logged in RUN.md",
+  "title": "Phase 4 Integration Gate: Compiled Workflows & Token Budget Certification",
+  "outcome": "REQ-01, REQ-03, REQ-10: Certifies Phase 4 by compiling and replaying 3 recurring multi-app workflows across held-out layouts/restarts at >=90% verified completion, >=70% fewer planner calls, and >=70% fewer image bytes vs Phase 1 baseline.",
+  "context": "Certifies `T0025`–`T0031` against `evidence/T0008/scorecard.json`. Source anchors: `skydive/procedures.py`, `skydive/compiler.py`, `skydive/planner.py`, `skydive/predicates.py`.",
+  "owns": "Allowed: `tests/test_phase4_workflows.py` (new), `plans/max-computer-use/evidence/T0032/PHASE4_SCORECARD.md`, `evidence/T0032/proc_bench.json`, `plans/max-computer-use/RUN.md`. Exclusions: no feature changes; defects open repair packets at rank `3250`. Single owner.",
+  "steps": "1. Execute 3 realistic recurring workflows (Chromium form entry, GTK preference toggle+save, Terminal+browser cross-window task) across 10 trials each (including window reposition, restart, and parameter variation): Trial 1 compiles verified trace -> Trials 2–10 replay via `ProcedureRunner`. 2. Verify >=90% independently verified completion, >=70% fewer planner calls, >=70% fewer image bytes, 0 leaked secrets in `procedures.json`, and clean drift fallback when a label changes on Trial 10. 3. Run `queue.py --pace 1.5` (REFILL REVIEW check at mid-quarter!) and update `RUN.md`.",
+  "acceptance": "Phase 4 scorecard meets all thresholds (>=90% verified, >=70% fewer planner calls & image bytes, 0 secret leaks), F4 decision applied, and full test suite passes.",
+  "positive": "Run `pytest -q -m integration tests/test_phase4_workflows.py`; assert `evidence/T0032/proc_bench.json` hits every threshold and independent oracles verify all 30 runs. Proof in `evidence/T0032/PHASE4_SCORECARD.md`.",
+  "negative": "Inject a button rename + app version bump on Trial 10; assert compiled procedure invalidates (`drift_invalidated=True`) with 0 wrong clicks and hands off cleanly to planner. Proof in `evidence/T0032/drift_neg.log`.",
+  "regression": "Run `make -C native -j4 && pytest -q` and `combo-slop --repo /home/zero/code/skydive-linux`; assert 0 failures. Proof in `evidence/T0032/regression.log`.",
+  "rollback": "Hold Phase 5 entry and open repair packet at rank `3250` if Phase 4 gates fail.",
+  "handoff": "Certifies Phase 4 intelligence & procedure engine for Phase 5 Capture Ceiling & Real-App Mastery (`T0033`–`T0040`)."
+}

@@ -10,15 +10,29 @@ from typing import Any
 class HyprIPC:
     """Direct Unix-socket client for Hyprland IPC (no subprocess spawn)."""
 
-    def __init__(self) -> None:
-        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    def __init__(self, env: dict[str, str] | None = None) -> None:
+        src = env if env is not None else os.environ
+        sig = src.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        xdg = src.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         self.sock_path = f"{xdg}/hypr/{sig}/.socket.sock" if sig else ""
+        self.event_sock_path = f"{xdg}/hypr/{sig}/.socket2.sock" if sig else ""
         self._lua_dispatch: bool | None = None
 
     @property
     def available(self) -> bool:
         return bool(self.sock_path and os.path.exists(self.sock_path))
+
+    @property
+    def event_socket_available(self) -> bool:
+        return bool(self.event_sock_path and os.path.exists(self.event_sock_path))
+
+    @staticmethod
+    def parse_event_line(line: str) -> tuple[str, str]:
+        """Parse a Hyprland `.socket2.sock` event line (`event>>data`)."""
+        if ">>" not in line:
+            return line.strip(), ""
+        name, data = line.split(">>", 1)
+        return name.strip(), data.strip()
 
     def query(self, cmd: str) -> str:
         if not self.available:

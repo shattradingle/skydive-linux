@@ -1,0 +1,20 @@
+{
+  "rank": 1200,
+  "week": 3,
+  "needs": [
+    "T0009"
+  ],
+  "status": "done",
+  "evidence": "skydive/session_registry.py + skydive/mcp_server.py (skydive_seat_create/list/close + optional seat_id routing) + tests/test_multi_seat_registry.py: 2 live concurrent isolated Sway seats via MCP with independent DesktopSessionOwner locks, VFS, frames, and observations (0.77s), cross-seat observation_id blocked, clean close_all_isolated teardown; 23/23 regression tests pass; proofs in plans/max-computer-use/evidence/T0012/",
+  "title": "Multi-seat registry, per-seat ownership locks, and MCP session tools",
+  "outcome": "REQ-04: Enables multiple isolated seats to run concurrently without lock collisions by scoping `DesktopSessionOwner`, `ObservationRegistry`, and MCP tool calls by `seat_id`.",
+  "context": "`DesktopSessionOwner` (`skydive/runtime.py`) already keys lock path by `WAYLAND_DISPLAY`, and `SkydiveMCPServer` currently holds a single `_rt`. Source anchors: `skydive/runtime.py`, `skydive/mcp_server.py`, `skydive/seat.py`.",
+  "owns": "Allowed: `skydive/session_registry.py` (new), `skydive/mcp_server.py` (`skydive_seat_create/list/close` + optional `seat_id` routing), `tests/test_multi_seat_registry.py` (new), `plans/max-computer-use/evidence/T0012/`. Exclusions: omitting `seat_id` must preserve 100% backward-compatible default runtime behavior. Single owner.",
+  "steps": "1. Create `SessionRegistry` mapping `seat_id -> SkydiveRuntime` (default `'host'` for backward compatibility), each with its own `DesktopSessionOwner` lock, `ObservationRegistry`, `AXTreeDiffer`, `TaskVFS`, and `NativeWaylandClient`. 2. Expose `skydive_seat_create`, `skydive_seat_list`, `skydive_seat_close` MCP tools and accept optional `seat_id` on `skydive_snapshot`, `skydive_batch`, `skydive_set_value`, `skydive_ax`, `skydive_resume`. 3. Reject cross-seat `observation_id` usage (`obs` from seat A passed to seat B -> `status='blocked'`). 4. Ensure MCP server shutdown closes every seat created by that server.",
+  "acceptance": "Two seats created via MCP run concurrently with independent locks, VFS, frames, and observations; passing seat A's `observation_id` to seat B is blocked; shutdown tears down all seats cleanly.",
+  "positive": "Run `pytest -q tests/test_multi_seat_registry.py`; assert 2 seats execute concurrent VFS + snapshot/batch operations with separate `DesktopSessionOwner` locks and clean teardown. Proof in `evidence/T0012/registry.log`.",
+  "negative": "Pass `observation_id` minted in `seat_1` to `skydive_batch(seat_id='seat_2', ...)` and attempt two owners on the same `seat_id`; assert both fail with `status='blocked'` / `desktop_owner_busy`. Proof in `evidence/T0012/registry_neg.log`.",
+  "regression": "Run `pytest -q tests/test_truthful_status_and_batches.py tests/test_audit_fixes.py`; assert all default (no `seat_id`) MCP calls work identically. Proof in `evidence/T0012/regression.log`.",
+  "rollback": "Remove `session_registry.py` and revert `seat_id` routing in `mcp_server.py`; single-runtime MCP stays intact.",
+  "handoff": "Delivers multi-seat MCP/runtime routing consumed by `T0016`, `T0017`, `T0039`, and `T0045`."
+}

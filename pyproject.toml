@@ -29,5 +29,8 @@ markers = [
 ]
 
 [project.optional-dependencies]
-tracking = ["opencv-python-headless", "numpy"]
+tracking = ["numpy", "pillow"]
+tracking-cv2 = ["opencv-python-headless", "numpy"]
 bench = ["pillow"]
+browser = ["playwright"]
+all = ["numpy", "pillow", "playwright"]

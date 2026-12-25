@@ -14,9 +14,11 @@ from pydantic import BaseModel
 from . import __version__
 from .contracts import make_batch_result
 from .frame_stream import FrameRingBuffer
+from .hub import SwarmSeatHub
 from .input_guard import UserInputConflict
 from .policy import SecurityPolicy, is_allowed_ws_origin
 from .runtime import build_runtime
+from .seat import SeatConfig
 from .vfs import TaskVFS
 
 
@@ -31,8 +33,24 @@ class ResumeRequest(BaseModel):
     observation_id: str
 
 
+class BatonPauseRequest(BaseModel):
+    reason: str
+    note: str = ""
+
+
+class SeatCreateRequest(BaseModel):
+    owner_id: str = "http_client"
+    seat_id: str | None = None
+    width: int = 1280
+    height: int = 720
+    scale: float = 1.0
+    transform: str = "normal"
+    enable_atspi: bool = True
+    wait_timeout_s: float = 0.0
+
+
 class DaemonState:
-    def __init__(self, policy: SecurityPolicy | None = None) -> None:
+    def __init__(self, policy: SecurityPolicy | None = None, hub: SwarmSeatHub | None = None) -> None:
         self._rt = build_runtime(policy=policy)
         self.client = self._rt.client
         self.timing = self._rt.timing
@@ -41,6 +59,7 @@ class DaemonState:
         self.ax = self._rt.ax
         self.vfs = self._rt.vfs
         self.executor = self._rt.executor
+        self.hub = hub or SwarmSeatHub()
         self.ring = FrameRingBuffer(
             client=self.client,
             fence=self.fence,
@@ -54,14 +73,19 @@ def create_app(
     enable_ring: bool = False,
     auth_token: str | None = None,
     policy: SecurityPolicy | None = None,
+    hub: SwarmSeatHub | None = None,
 ) -> FastAPI:
-    state = DaemonState(policy=policy)
+    state = DaemonState(policy=policy, hub=hub)
 
     def _check_http_auth(request: Request) -> None:
         if not auth_token:
             return
         hdr = request.headers.get("authorization", "")
         if not hdr.startswith("Bearer ") or not hmac.compare_digest(hdr[7:], auth_token):
+            state.executor.policy.record_audit_event(
+                "http_auth_failed",
+                {"path": str(request.url.path), "authorization": hdr},
+            )
             raise HTTPException(status_code=401, detail="unauthorized")
 
     @asynccontextmanager
@@ -72,8 +96,10 @@ def create_app(
             await state._rt.sync_cursor()
             if enable_ring:
                 await state.ring.start()
+            await state.hub.start_reaper()
             yield
         finally:
+            await state.hub.close_all()
             await state.ring.stop()
             await state.executor.release_all()
             try:
@@ -134,10 +160,67 @@ def create_app(
         async with state._rt.owner._async_lock:
             return state._rt.resume_after_takeover(req.observation_id)
 
+    @app.get("/baton/status")
+    async def baton_status(request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        assert state._rt.baton is not None
+        return {"ok": True, **state._rt.baton.status()}
+
+    @app.post("/baton/pause")
+    async def baton_pause(req: BatonPauseRequest, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        async with state._rt.owner._async_lock:
+            assert state._rt.baton is not None
+            return await state._rt.baton.request_human(req.reason, req.note)
+
+    @app.post("/baton/resume")
+    async def baton_resume(req: ResumeRequest, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        async with state._rt.owner._async_lock:
+            assert state._rt.baton is not None
+            return state._rt.baton.resume_agent(req.observation_id)
+
+    @app.post("/seats")
+    async def hub_create_seat(req: SeatCreateRequest, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        cfg = SeatConfig(
+            seat_id=req.seat_id,
+            width=req.width,
+            height=req.height,
+            scale=req.scale,
+            transform=req.transform,
+            enable_atspi=req.enable_atspi,
+        )
+        res = await state.hub.acquire_seat(req.owner_id, config=cfg, wait_timeout_s=req.wait_timeout_s)
+        return {k: v for k, v in res.items() if k != "handle"}
+
+    @app.get("/seats")
+    async def hub_list_seats(request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        return await state.hub.list_seats()
+
+    @app.delete("/seats/{seat_id}")
+    async def hub_delete_seat(seat_id: str, request: Request) -> dict[str, Any]:
+        _check_http_auth(request)
+        return await state.hub.release_seat(seat_id)
+
     @app.post("/batch")
     async def run_batch(req: BatchRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
         async with state._rt.owner._async_lock:
+            assert state._rt.baton is not None
+            b_ok, b_err = state._rt.baton.check_agent_allowed()
+            if not b_ok:
+                return make_batch_result(
+                    ok=False,
+                    status="blocked",
+                    results=[],
+                    total_actions=len(req.actions),
+                    failed_step=0,
+                    completed_prefix=0,
+                    error=b_err,
+                    reason="human_baton_hold",
+                )
             if req.observation_id:
                 obs_ok, obs_err = state._rt.validate_observation(req.observation_id)
                 if not obs_ok:
@@ -174,12 +257,15 @@ def create_app(
 
     @app.websocket("/ws")
     async def ws_control(ws: WebSocket) -> None:
-        if not is_allowed_ws_origin(ws.headers.get("origin")):
+        origin = ws.headers.get("origin")
+        if not is_allowed_ws_origin(origin):
+            state.executor.policy.record_audit_event("ws_origin_denied", {"origin": origin or ""})
             await ws.close(code=4403, reason="disallowed_origin")
             return
         if auth_token:
             hdr = ws.headers.get("authorization", "")
             if not hdr.startswith("Bearer ") or not hmac.compare_digest(hdr[7:], auth_token):
+                state.executor.policy.record_audit_event("ws_auth_failed", {"authorization": hdr})
                 await ws.close(code=4401, reason="unauthorized")
                 return
         await ws.accept()
@@ -188,9 +274,15 @@ def create_app(
             while True:
                 raw = await ws.receive_text()
                 try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError as exc:
+                    def _reject_const(tok: str) -> Any:
+                        raise ValueError(f"non_standard_json_constant:{tok}")
+
+                    msg = json.loads(raw, parse_constant=_reject_const)
+                except (json.JSONDecodeError, ValueError) as exc:
                     await ws.send_json({"envelope": "skydive_v1_event", "op": "error", "error": f"invalid_json: {exc}"})
+                    continue
+                if not isinstance(msg, dict):
+                    await ws.send_json({"envelope": "skydive_v1_event", "op": "error", "error": "invalid_payload_type"})
                     continue
                 op = msg.get("op", "action")
                 if op == "snapshot":
@@ -226,6 +318,15 @@ def create_app(
                     obs_id = msg.get("observation_id")
                     cmd = msg.get("command") or {}
                     async with state._rt.owner._async_lock:
+                        assert state._rt.baton is not None
+                        b_ok, b_err = state._rt.baton.check_agent_allowed()
+                        if not b_ok:
+                            await ws.send_json({
+                                "envelope": "skydive_v1_event",
+                                "op": "computer.command.results",
+                                "result": {"ok": False, "status": "blocked", "error": b_err, "reason": "human_baton_hold"},
+                            })
+                            continue
                         if obs_id:
                             obs_ok, obs_err = state._rt.validate_observation(str(obs_id))
                             if not obs_ok:

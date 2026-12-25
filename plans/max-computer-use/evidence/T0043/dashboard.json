@@ -1,0 +1,111 @@
+{
+  "ok": true,
+  "verdict": "PASS",
+  "max_p95_regression": 0.2,
+  "min_verified_rate": 0.95,
+  "baseline_metrics": {
+    "cap_p50_ms": 7.39,
+    "cap_p95_ms": 12.64,
+    "diff_p50_ms": null,
+    "diff_p95_ms": null,
+    "vlm_calls": 0.0,
+    "image_bytes": 122638.0,
+    "verified_rate": 1.0,
+    "verified_jobs_per_human_hour": 7578.9,
+    "false_verified": 0.0
+  },
+  "current_metrics": {
+    "cap_p50_ms": null,
+    "cap_p95_ms": null,
+    "diff_p50_ms": null,
+    "diff_p95_ms": null,
+    "vlm_calls": null,
+    "image_bytes": null,
+    "verified_rate": 1.0,
+    "verified_jobs_per_human_hour": 46936.1,
+    "false_verified": 0.0
+  },
+  "rows": [
+    {
+      "key": "cap_p50_ms",
+      "label": "Capture p50 (ms)",
+      "direction": "lower",
+      "baseline": 7.39,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "BASELINE_ONLY"
+    },
+    {
+      "key": "cap_p95_ms",
+      "label": "Capture p95 (ms)",
+      "direction": "lower",
+      "baseline": 12.64,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "BASELINE_ONLY"
+    },
+    {
+      "key": "diff_p50_ms",
+      "label": "CAP_DIFF p50 (ms)",
+      "direction": "lower",
+      "baseline": null,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "N/A"
+    },
+    {
+      "key": "diff_p95_ms",
+      "label": "CAP_DIFF p95 (ms)",
+      "direction": "lower",
+      "baseline": null,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "N/A"
+    },
+    {
+      "key": "vlm_calls",
+      "label": "VLM / Planner Calls",
+      "direction": "lower",
+      "baseline": 0.0,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "BASELINE_ONLY"
+    },
+    {
+      "key": "image_bytes",
+      "label": "Avg Image Bytes",
+      "direction": "lower",
+      "baseline": 122638.0,
+      "current": null,
+      "delta": null,
+      "pct_change": null,
+      "status": "BASELINE_ONLY"
+    },
+    {
+      "key": "verified_rate",
+      "label": "Verified Completion Rate",
+      "direction": "higher",
+      "baseline": 1.0,
+      "current": 1.0,
+      "delta": 0.0,
+      "pct_change": 0.0,
+      "status": "UNCHANGED"
+    },
+    {
+      "key": "verified_jobs_per_human_hour",
+      "label": "Verified Jobs / Human-Hour",
+      "direction": "higher",
+      "baseline": 7578.9,
+      "current": 46936.1,
+      "delta": 39357.2,
+      "pct_change": 519.3,
+      "status": "IMPROVED"
+    }
+  ],
+  "regressions": []
+}

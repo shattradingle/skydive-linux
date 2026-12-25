@@ -45,17 +45,68 @@ def find_wl_binary(binary_path: str | Path | None = None) -> tuple[Path, str]:
     return DEFAULT_WL_BIN, "missing"
 
 
+def _clipboard_get_with_env(env: dict[str, str] | None) -> str | None:
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "timeout": 0.5}
+        if env is not None:
+            kwargs["env"] = env
+        r = subprocess.run(["wl-paste", "--no-newline"], **kwargs)
+        if r.returncode != 0:
+            return None
+        return r.stdout.decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        _log.debug("wl-paste failed: %s", exc)
+        return None
+
+
+def _clipboard_set_with_env(env: dict[str, str] | None, text: str) -> bool:
+    try:
+        # Detach stdout/stderr so wl-copy's background clipboard daemon never holds
+        # an MCP stdio or subprocess capture pipe open.
+        kwargs: dict[str, Any] = {
+            "input": text.encode("utf-8"),
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+            "timeout": 0.5,
+            "check": True,
+        }
+        if env is not None:
+            kwargs["env"] = env
+        subprocess.run(["wl-copy"], **kwargs)
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.debug("wl-copy failed: %s", exc)
+        return False
+
+
+class _EnvClipboardMethod:
+    """Descriptor supporting both `NativeWaylandClient.clipboard_set(...)` and scoped `client.clipboard_set(...)`."""
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        self._fn = fn
+
+    def __get__(self, instance: Any, _owner: Any = None) -> Callable[..., Any]:
+        env = getattr(instance, "env", None) if instance is not None else None
+        return lambda *args, **kwargs: self._fn(env, *args, **kwargs)
+
+
 class NativeWaylandClient:
     """Persistent async bridge to the native C `skydive_wl` process."""
 
-    def __init__(self, binary_path: str | Path | None = None) -> None:
+    def __init__(self, binary_path: str | Path | None = None, *, env: dict[str, str] | None = None) -> None:
         resolved, source = find_wl_binary(binary_path)
         self.binary_path = resolved
         self.binary_source = source
+        self.env: dict[str, str] | None = dict(env) if env is not None else None
         self.proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self.width: int = 1920
         self.height: int = 1080
+        self.buf_width: int = 1920
+        self.buf_height: int = 1080
+        self.logical_x: int = 0
+        self.logical_y: int = 0
         self.output_scale: int = 1
         self.output_transform: int = 0
         self.output_name: str = ""
@@ -68,14 +119,26 @@ class NativeWaylandClient:
         self.has_screencopy: bool = False
         self.has_pointer: bool = False
         self.has_keyboard: bool = False
-        self.hypr = HyprIPC()
+        self._ring: Any = None
+        self.hypr = HyprIPC(env=self.env)
+
+    def attach_ring(self, ring: Any) -> None:
+        """Attach an optional FrameRingBuffer for strict-matched ~0 ms cached capture reads."""
+        self._ring = ring
+
+    def detach_ring(self) -> None:
+        self._ring = None
 
     def _apply_geometry_header(self, hdr: dict[str, Any], *, initial: bool = False) -> bool:
         """Update cached output geometry from PING/CAP headers and notify fence on change."""
-        new_w = int(hdr.get("out_w") or hdr.get("w") or hdr.get("src_w") or self.width)
-        new_h = int(hdr.get("out_h") or hdr.get("h") or hdr.get("src_h") or self.height)
-        new_scale = int(hdr.get("scale", self.output_scale) or 1)
-        new_transform = int(hdr.get("transform", self.output_transform) or 0)
+        new_w = int(hdr.get("logical_w") or hdr.get("out_w") or hdr.get("w") or hdr.get("src_w") or self.width)
+        new_h = int(hdr.get("logical_h") or hdr.get("out_h") or hdr.get("h") or hdr.get("src_h") or self.height)
+        new_buf_w = int(hdr.get("buf_w") or hdr.get("src_w") or new_w)
+        new_buf_h = int(hdr.get("buf_h") or hdr.get("src_h") or new_h)
+        new_lx = int(hdr["logical_x"]) if hdr.get("logical_x") is not None else self.logical_x
+        new_ly = int(hdr["logical_y"]) if hdr.get("logical_y") is not None else self.logical_y
+        new_scale = int(hdr["scale"]) if hdr.get("scale") is not None else self.output_scale
+        new_transform = int(hdr["transform"]) if hdr.get("transform") is not None else self.output_transform
         new_name = str(hdr.get("output", self.output_name) or "")
         new_seq = int(hdr.get("geom_seq", self.geometry_seq) or self.geometry_seq)
 
@@ -86,6 +149,10 @@ class NativeWaylandClient:
         )
         self.width = new_w
         self.height = new_h
+        self.buf_width = new_buf_w
+        self.buf_height = new_buf_h
+        self.logical_x = new_lx
+        self.logical_y = new_ly
         self.output_scale = new_scale
         self.output_transform = new_transform
         self.output_name = new_name
@@ -102,11 +169,13 @@ class NativeWaylandClient:
     def check_supported_geometry(
         self,
         *,
-        allow_scaled: bool = False,
-        allow_rotated: bool = False,
+        allow_scaled: bool = True,
+        allow_rotated: bool = True,
     ) -> tuple[bool, str]:
-        if not allow_scaled and self.output_scale != 1:
+        if self.output_scale <= 0 or (not allow_scaled and self.output_scale != 1):
             return False, f"unsupported_output_scale:{self.output_scale}"
+        if self.output_transform < 0 or self.output_transform > 7:
+            return False, f"unsupported_output_transform:{self.output_transform}"
         if not allow_rotated and self.output_transform != 0:
             return False, f"unsupported_output_transform:{self.output_transform}"
         return True, ""
@@ -119,13 +188,15 @@ class NativeWaylandClient:
                 f"skydive_wl binary not found at {self.binary_path} "
                 "(build with `make -C native` or set SKYDIVE_WL_BIN)"
             )
-        if not os.environ.get("WAYLAND_DISPLAY"):
+        active_env = self.env if self.env is not None else os.environ
+        if not active_env.get("WAYLAND_DISPLAY"):
             raise RuntimeError("no_wayland_display: WAYLAND_DISPLAY is not set")
         self.proc = await asyncio.create_subprocess_exec(
             str(self.binary_path),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=self.env,
             limit=16 * 1024 * 1024,
         )
         info = await self.ping()
@@ -230,10 +301,14 @@ class NativeWaylandClient:
                 hdr = json.loads(raw_hdr.decode("utf-8"))
                 if not hdr.get("ok"):
                     raise RuntimeError(f"skydive_wl {label} error: {hdr.get('error')}")
-                jpg = await asyncio.wait_for(
-                    self.proc.stdout.readexactly(int(hdr["bytes"])),
-                    timeout=self.capture_timeout_s,
-                )
+                nbytes = int(hdr["bytes"])
+                if nbytes > 0:
+                    jpg = await asyncio.wait_for(
+                        self.proc.stdout.readexactly(nbytes),
+                        timeout=self.capture_timeout_s,
+                    )
+                else:
+                    jpg = b""
             except TimeoutError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"skydive_wl {label} timeout (stalled)") from exc
@@ -245,6 +320,10 @@ class NativeWaylandClient:
                 raise RuntimeError(f"skydive_wl {label} pipe error: {exc}") from exc
             geom_changed = self._apply_geometry_header(hdr)
             effective_gen = generation + 1 if geom_changed else generation
+            raw_bbox = hdr.get("bbox")
+            diff_bbox = tuple(int(v) for v in raw_bbox) if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else None
+            raw_lbbox = hdr.get("logical_bbox")
+            logical_diff_bbox = tuple(int(v) for v in raw_lbbox) if isinstance(raw_lbbox, list) and len(raw_lbbox) == 4 else None
             return FrameMeta(
                 frame_id=frame_id,
                 generation=effective_gen,
@@ -252,8 +331,8 @@ class NativeWaylandClient:
                 capture_mono_ms=t_mono,
                 width=int(hdr["w"]),
                 height=int(hdr["h"]),
-                src_width=int(hdr.get("out_w") or hdr["src_w"]),
-                src_height=int(hdr.get("out_h") or hdr["src_h"]),
+                src_width=int(hdr.get("logical_w") or hdr.get("out_w") or hdr["src_w"]),
+                src_height=int(hdr.get("logical_h") or hdr.get("out_h") or hdr["src_h"]),
                 cap_ms=float(hdr["cap_ms"]),
                 enc_ms=float(hdr["enc_ms"]),
                 frame_hash=str(hdr["hash"]),
@@ -266,6 +345,10 @@ class NativeWaylandClient:
                 output_transform=self.output_transform,
                 output_name=self.output_name,
                 geometry_seq=self.geometry_seq,
+                changed=bool(hdr.get("changed", True)),
+                full_frame=bool(hdr.get("full_frame", True)),
+                diff_bbox=diff_bbox,  # type: ignore[arg-type]
+                logical_diff_bbox=logical_diff_bbox,  # type: ignore[arg-type]
             )
 
     async def capture(
@@ -277,7 +360,20 @@ class NativeWaylandClient:
         cursor_x: int = -1,
         cursor_y: int = -1,
         overlay_cursor: bool = True,
+        *,
+        use_ring: bool = False,
+        max_age_ms: float = 50.0,
     ) -> FrameMeta:
+        if use_ring and self._ring is not None:
+            cached = self._ring.latest(
+                scale=scale,
+                quality=quality,
+                generation=generation,
+                max_age_ms=max_age_ms,
+                geometry_seq=self.geometry_seq,
+            )
+            if cached is not None:
+                return cached
         cmd = f"CAP {scale:.4f} {quality} {cursor_x} {cursor_y} {1 if overlay_cursor else 0}"
         return await self._send_capture(
             cmd, frame_id, generation, cursor_x, cursor_y, "capture",
@@ -303,6 +399,23 @@ class NativeWaylandClient:
         )
         return await self._send_capture(
             cmd, frame_id, generation, cursor_x, cursor_y, "region capture",
+            req_scale=1.0, req_quality=quality,
+        )
+
+    async def capture_diff(
+        self,
+        frame_id: int,
+        generation: int,
+        quality: int = 80,
+        cursor_x: int = -1,
+        cursor_y: int = -1,
+        overlay_cursor: bool = False,
+        prev_hash: str = "",
+    ) -> FrameMeta:
+        suffix = f" {prev_hash.strip()}" if prev_hash and prev_hash.strip() else ""
+        cmd = f"CAP_DIFF {int(quality)} {int(cursor_x)} {int(cursor_y)} {1 if overlay_cursor else 0}{suffix}"
+        return await self._send_capture(
+            cmd, frame_id, generation, cursor_x, cursor_y, "diff capture",
             req_scale=1.0, req_quality=quality,
         )
 
@@ -336,30 +449,12 @@ class NativeWaylandClient:
         if not res.get("ok"):
             raise RuntimeError(f"MODS failed: {res}")
 
-    @staticmethod
-    def clipboard_get() -> str | None:
-        try:
-            r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=0.5)
-            return r.stdout if r.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError) as exc:
-            _log.debug("wl-paste failed: %s", exc)
-            return None
+    async def release_all(self) -> dict[str, Any]:
+        """Atomically release all held pointer buttons, keys, and modifiers inside skydive_wl."""
+        res = await self._cmd("RELEASE_ALL")
+        if not res.get("ok"):
+            raise RuntimeError(f"RELEASE_ALL failed: {res}")
+        return res
 
-    @staticmethod
-    def clipboard_set(text: str) -> bool:
-        try:
-            # Detach stdout/stderr so wl-copy's background clipboard daemon never holds
-            # an MCP stdio or subprocess capture pipe open.
-            subprocess.run(
-                ["wl-copy"],
-                input=text.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                timeout=0.5,
-                check=True,
-            )
-            return True
-        except (OSError, subprocess.SubprocessError) as exc:
-            _log.debug("wl-copy failed: %s", exc)
-            return False
+    clipboard_get = _EnvClipboardMethod(_clipboard_get_with_env)
+    clipboard_set = _EnvClipboardMethod(_clipboard_set_with_env)

@@ -1,0 +1,2 @@
+Clean 20-workflow score: verified=20/20 rate=1.0 false_verified=0
+Mutated HO-03 oracle score: verified=19/20 rate=0.95 false_verified=1 ho03_passed=False

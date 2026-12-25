@@ -1,0 +1,1 @@
+Intentional unredacted canary fed to scanner -> caught 1 leak(s): [{'source': 'intentional_leak', 'canary': 'password'}]

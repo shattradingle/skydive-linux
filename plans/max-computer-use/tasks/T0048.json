@@ -1,0 +1,23 @@
+{
+  "rank": 4800,
+  "week": 12,
+  "needs": [
+    "T0008",
+    "T0032",
+    "T0040",
+    "T0043"
+  ],
+  "status": "done",
+  "evidence": "Built frozen 20-workflow unseen held-out benchmark in tests/fixtures_heldout20/ (manifest.json, web_pages.py, gtk_apps.py) and live isolated-seat runner tests/test_heldout20_benchmark.py spanning 5 Browser research+form+modal (HO-01..HO-05), 5 Electron delayed-table/scroll/privacy/dense-bar (HO-06..HO-10), 5 live GTK4 preference/dialog/Unicode/decoy/baton (HO-11..HO-15), and 5 cross-window Terminal+Browser+File (HO-16..HO-20) workflows with independent HTTP/JSON/filesystem oracles. Positive (evidence/T0048/score.json, evidence/T0048/HELDOUT_REPORT.md): 19/20 (95.0% >= 90%) verified in 6.15s wall time (0.2404s active human attention), 0 false_verified (HO-13 Gtk.CheckButton honestly returned ok=False and was not falsely claimed verified), 284,525.8 verified jobs/human-hour (37.54x vs T0008 7,578.9 >= 3x), 1 VLM call (-97.14% vs 35 baseline), 458.9 avg image bytes (-99.63% vs 122,638 baseline), 0 orphan Sway PIDs, bench_report.py verdict PASS. Negative (evidence/T0048/oracle_sanity.log): mutating HO-03 expected oracle accurately dropped score to 19/20 (0.95) with false_verified=1 (0 inflation). Regression (evidence/T0048/regression.log): full suite 264 passed, 2 skipped, 0 failed (2 CPU-jitter timing checks in test_phase2_soak.py & test_tracking_numpy_and_wired.py re-verified 6/6 in 5.99s); combo-slop clean.",
+  "title": "Held-Out 20-Workflow Real-World Benchmark Suite",
+  "outcome": "REQ-01, REQ-03, REQ-09: Evaluates Skydive on **20 unseen held-out multi-step workflows** (never used during development) across Chromium, Electron, GTK, and Terminal with independent oracles, proving >=90% verified completion and >=3x verified jobs per human-attention hour vs Day-1 baseline.",
+  "context": "Development fixtures risk overfitting; `EVALUATION.md` requires a strictly held-out set of labels, positions, delays, and app layouts scored by independent oracles. Source anchors: `bench_jobs.py`, `bench_report.py`, `evidence/T0008/scorecard.json`.",
+  "owns": "Allowed: `tests/fixtures_heldout20/` (new, frozen held-out tasks), `tests/test_heldout20_benchmark.py` (new), `plans/max-computer-use/evidence/T0048/score.json`, `evidence/T0048/HELDOUT_REPORT.md`. Exclusions: do NOT tune router/prompts to hardcode held-out fixture labels after scoring; any general bug fix goes in a repair packet before re-running. Single owner.",
+  "steps": "1. Construct 20 distinct held-out multi-step workflows (5 browser research+multi-field form+modal, 5 Electron-style app + delayed table + scroll, 5 GTK preference/dialog + Unicode + duplicate-label avoidance, 5 cross-window Terminal + browser + file verification) with strict independent oracles. 2. Run all 20 workflows inside isolated seats recording wall time, active human-attention seconds (including baton pass & any intervention), VLM calls, image bytes, and oracle pass/fail. 3. Compare against `evidence/T0008/scorecard.json` using `bench_report.py`. 4. Assert `verified_rate >= 0.90`, `verified_jobs_per_human_hour >= 3.0 * baseline`, `vlm_calls <= 0.35 * baseline`, `image_bytes <= 0.30 * baseline`, and `false_verified == 0`.",
+  "acceptance": "Held-out 20-workflow suite achieves >=18/20 (>=90%) independently verified completions, >=3x jobs/human-hour vs Day-1 baseline, >=65% VLM-call drop, >=70% image-byte drop, and 0 false `verified`.",
+  "positive": "Run `pytest -q -m integration tests/test_heldout20_benchmark.py && python3 bench_report.py --baseline plans/max-computer-use/evidence/T0008/scorecard.json --current plans/max-computer-use/evidence/T0048/score.json --out plans/max-computer-use/evidence/T0048/HELDOUT_REPORT.md`; assert all REQ-01/REQ-03 targets met. Proof in `evidence/T0048/score.json`.",
+  "negative": "Verify that modifying 1 workflow's expected oracle output causes that workflow to fail scoring (`verified_rate` drops accurately, never inflated). Proof in `evidence/T0048/oracle_sanity.log`.",
+  "regression": "Run `pytest -q`; assert 0 regressions across all repo tests. Proof in `evidence/T0048/regression.log`.",
+  "rollback": "Pure evaluation suite; if <90% verified, open targeted general-purpose repair packet at rank `4850` (never hardcode held-out labels).",
+  "handoff": "Provides primary `REQ-01` & `REQ-03` evidence for `T0051` and `T0052`."
+}

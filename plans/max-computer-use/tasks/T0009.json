@@ -1,0 +1,21 @@
+{
+  "rank": 900,
+  "week": 3,
+  "needs": [
+    "T0006",
+    "T0008"
+  ],
+  "status": "done",
+  "evidence": "skydive/seat.py + scoped env wiring in hypr_ipc.py/native_client.py/runtime.py + tests/test_seat_manager.py: isolated Sway seat boots <2s, captures frames, copies/pastes 'café 東京' via scoped wl-copy/wl-paste, exposes private AT-SPI bus with zero os.environ mutation and byte-identical host clipboard; bad binary & tiny timeout clean up with 0 leaks (0.52s + 0.06s); 44/44 regression tests pass; proofs in plans/max-computer-use/evidence/T0009/",
+  "title": "Implement Isolated Headed Seat Manager (skydive/seat.py)",
+  "outcome": "REQ-04: Lets Skydive spin up, attach to, and cleanly tear down an isolated headed Sway seat with private Wayland display, private D-Bus/AT-SPI bus, and private `wl-clipboard`, leaving the user's primary desktop completely untouched.",
+  "context": "Implements the winning F1 architecture from `evidence/T0006/F1_DECISION.md` (default: private headless Sway with `/dev/dri/renderD128` + `dbus-run-session` + `at-spi-bus-launcher`). If F1 pivoted to Hyprland workspace, follow F1 fallback spec. Source anchors: `tests/harness_sway.py`, `skydive/runtime.py`, `skydive/native_client.py`.",
+  "owns": "Allowed: `skydive/seat.py` (new), `skydive/runtime.py` (seat env wiring), `tests/test_seat_manager.py` (new), `plans/max-computer-use/evidence/T0009/`. Exclusions: do not alter `native/skydive_wl.c` in this packet. Single owner.",
+  "steps": "1. Create `skydive/seat.py` with `SeatConfig`, `SeatHandle`, and `SeatManager` (`create`, `attach`, `stop`, `list`, `health`). 2. Provision private `XDG_RUNTIME_DIR` subdir, private Sway config (configurable resolution/scale/transform), private D-Bus + AT-SPI bus, and scoped environment dict passed cleanly to `NativeWaylandClient` and `wl-copy`/`wl-paste` subprocesses (no global `os.environ` mutation!). 3. Enforce strict startup timeout (5 s) and deterministic teardown (SIGTERM -> wait 1 s -> SIGKILL process group + remove temp dir + release lock). 4. Add unit + live integration tests proving boot <2 s, capture/input/clipboard/AT-SPI work inside seat, and host desktop clipboard/focus stay untouched.",
+  "acceptance": "`SeatManager.create()` returns a ready `SeatHandle` in <2 s (per F1), `build_runtime(seat=handle)` captures frames, pastes Unicode, and reads AT-SPI inside the seat with 0 impact on host desktop, and `stop()` leaves 0 orphan PIDs.",
+  "positive": "Run `pytest -q -m integration tests/test_seat_manager.py`; assert seat starts, runs `skydive_wl` `PING`+`CAP`, copies/pastes `café 東京` inside seat, and cleans up all child PIDs. Proof in `evidence/T0009/seat_mgr.log`.",
+  "negative": "Simulate bad Sway binary / startup timeout (0.05 s) and verify `SeatManager.create()` returns structured `status='unavailable'` error, cleans temp directory, and leaks 0 processes or locks. Proof in `evidence/T0009/seat_neg.log`.",
+  "regression": "Run `pytest -q -m 'not integration'` and confirm host `wl-paste` is byte-identical before and after integration test. Proof in `evidence/T0009/regression.log`.",
+  "rollback": "Remove `skydive/seat.py` and revert optional `seat` kwarg in `runtime.py`; default host-session behavior stays unchanged.",
+  "handoff": "Delivers `SeatManager` & `SeatHandle` consumed by `T0010`, `T0011`, `T0012`, `T0016`, `T0019`, and `T0039`."
+}

@@ -1,0 +1,21 @@
+{
+  "rank": 3700,
+  "week": 10,
+  "needs": [
+    "T0022",
+    "T0029"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:48Z; implemented skydive/navigation.py (run_scroll_until with dual semantic-tree+frame-hash end detection & bounded max_steps, VirtualizedListMatcher with stable record-ID deduplication & ambiguity guard, split_toolbar_tiles + locate_in_toolbar_tiles seam-deduped 1:1 native tiles) and wired scroll_until into contracts.py & executor.py; proofs: evidence/T0037/scroll_dense.log (2/2 in 0.62s: Row #387/500 located, selected, and verified via ax_selected_equals; 16/16 [100%] dense toolbar icon hitboxes hit, 0 clicks on missing icon), evidence/T0037/scroll_neg.log (absent Row #9999 halts at scroll end within max_steps returning status=absent; infinite feed bounded by max_steps), evidence/T0037/regression.log (5/5 pass); full suite 240 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Dense UI, Virtualized Scrolling & Long-List Navigation Engine",
+  "outcome": "REQ-05, REQ-09: Solves the classic CUA failure mode of long scrollable lists, virtualized tables, and dense icon toolbars via deterministic scroll-until-predicate, row deduplication, and high-res crop-grid targeting.",
+  "context": "`EVALUATION.md` flagged dense toolbars, icons, scrolling, and long-list row selection as unscored gaps. Source anchors: `skydive/executor.py`, `skydive/predicates.py`, `skydive/pointing.py`, `skydive/adapters/browser_cdp.py`.",
+  "owns": "Allowed: `skydive/navigation.py` (new), `skydive/executor.py` (`scroll_until` action), `skydive/contracts.py`, `tests/test_scroll_and_dense_ui.py` (new), `plans/max-computer-use/evidence/T0037/`. Exclusions: bound max scroll steps so infinite feeds never hang forever. Single owner.",
+  "steps": "1. Add `scroll_until` action (`target` or `predicate`, `direction`, `max_steps=20`, `step_dy=5`, `stop_on_end=True`) detecting scroll end when both semantic tree signature AND dirty-rect frame hash stop changing across 2 consecutive scrolls. 2. Add virtualized-list row matcher deduplicating recycled DOM/AX rows by stable record ID or full row text before selecting and verifying `ax_selected_equals` / `dom_selector_present`. 3. Add dense-toolbar crop-grid helper splitting wide toolbars into crisp 1:1 native tiles for `VisionPointingAdapter` (`T0022`) when AX labels are missing on icon-only buttons. 4. Verify on a 500-row virtualized HTML list + dense 16-icon toolbar fixture.",
+  "acceptance": "`scroll_until` finds and selects target row #387 out of 500 reliably, halts cleanly at bottom on absent rows (`status='absent'`), and dense-toolbar crop targeting achieves >=95% accuracy with 0 clicks on missing icons.",
+  "positive": "Run `pytest -q tests/test_scroll_and_dense_ui.py`; assert row #387 in a 500-row virtualized list is located, selected, and independently verified, and toolbar icon crop hits exact icon hitbox. Proof in `evidence/T0037/scroll_dense.log`.",
+  "negative": "Search for a non-existent row `#9999` in the 500-row list; assert `scroll_until` detects end-of-list and stops within `max_steps` returning `status='absent'` (zero infinite scroll, zero false clicks). Proof in `evidence/T0037/scroll_neg.log`.",
+  "regression": "Run `pytest -q tests/test_predicates_v2.py tests/test_pointing_wired.py`; assert 100% pass. Proof in `evidence/T0037/regression.log`.",
+  "rollback": "Remove `scroll_until` from `SUPPORTED_ACTION_TYPES` and delete `skydive/navigation.py`.",
+  "handoff": "Delivers long-list & dense-UI navigation certified in `T0040` and `T0048`."
+}

@@ -1,0 +1,21 @@
+{
+  "rank": 3300,
+  "week": 9,
+  "needs": [
+    "T0014",
+    "T0032"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:32Z; Fork F5 resolved (decision=KEEP_SHM_OPTIMIZE_TILE_CACHE_AND_SWAR): probed both Hyprland (73 globals) and headless Sway (57 globals) confirming ext_image_copy_capture_v1 v1, zwp_linux_dmabuf_v1 v5, zwlr_screencopy_manager_v1 v3 (copy_with_damage=true); 200-frame benchmark across 1080p & 1440p (1 & 2 concurrent seats) on /dev/dri/renderD128 (AMD RX 6600) in evidence/T0033/f5_bench.json showed DMA-BUF max +7.77% p95 gain (<35% gate) while INCREASING CPU 21-107% vs SHM CAP (21.5-42.1% vs SHM CAP_DIFF 4.67-10.73% CPU); proofs: evidence/T0033/F5_DECISION.md, evidence/T0033/f5_bench.json, evidence/T0033/proto_neg.log (missing ext_image_copy_capture_v1 cleanly falls back to wlr_screencopy_shm), evidence/T0033/regression.log (make -C native + bench_latency.py -n 100 clean)",
+  "title": "Fork Experiment F5: SHM Dirty-Rect vs DMA-BUF / ext-image-copy-capture Ceiling",
+  "outcome": "REQ-08: Resolves Fork F5 with real GPU measurements on `/dev/dri/renderD128` at 1080p and 1440p under 2 concurrent seats, deciding whether DMA-BUF / `ext-image-copy-capture` beats SHM + `CAP_DIFF` tiling by >=35% p95 or >=40% CPU.",
+  "context": "`native/skydive_wl.c` currently uses `wlr-screencopy-unstable-v1` SHM + SWAR downscale + TurboJPEG + `CAP_DIFF` (`T0014`). Host has `/dev/dri/card1` + `/dev/dri/renderD128`. Must benchmark before investing in a DMA-BUF rewrite. Source anchors: `native/skydive_wl.c`, `bench_latency.py`.",
+  "owns": "Allowed: `plans/max-computer-use/evidence/T0033/` (benchmark prototype + `F5_DECISION.md` + `f5_bench.json`), `plans/max-computer-use/RUN.md` (decision log). Exclusions: do not mutate production `native/skydive_wl.c` in this experiment. Single owner.",
+  "steps": "1. Probe compositor protocol support (`ext-image-copy-capture-v1`, `zwp_linux_dmabuf_v1`, `wlr-screencopy` v3 `copy_with_damage`) on both Hyprland and headless Sway. 2. Benchmark 200 frames at 1920x1080 and 2560x1440 (1 seat & 2 concurrent seats) comparing (A) current SHM + `CAP_DIFF` tile diffing vs (B) `copy_with_damage`/DMA-BUF prototype measuring p50/p95 capture+encode ms, CPU%, and stability. 3. Record Pass/Fail decision in `F5_DECISION.md` and `RUN.md` guiding `T0034`.",
+  "acceptance": "`f5_bench.json` contains 200-frame p50/p95 and CPU measurements at 1080p & 1440p across 1 and 2 seats, and `F5_DECISION.md` names the exact implementation scope for `T0034`.",
+  "positive": "Execute F5 benchmark and assert `f5_bench.json` has complete 1080p & 1440p metrics and `F5_DECISION.md` documents the chosen branch (DMA-BUF or SHM tile-hash optimization). Proof in `evidence/T0033/F5_DECISION.md`.",
+  "negative": "Verify protocol probe handles missing `ext-image-copy-capture-v1` gracefully (logs `unsupported` and falls back to SHM cleanly without segfault). Proof in `evidence/T0033/proto_neg.log`.",
+  "regression": "Run `make -C native -j4 && python3 bench_latency.py -n 100`; assert production binary unaffected. Proof in `evidence/T0033/regression.log`.",
+  "rollback": "Pure experiment; if DMA-BUF fails stability or <35% gain, `T0034` implements SHM `copy_with_damage` + tile-hash cache optimization instead.",
+  "handoff": "Unblocks `T0034` with exact native optimization plan and target latency numbers."
+}

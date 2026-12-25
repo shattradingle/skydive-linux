@@ -8,8 +8,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .ax_tree import AXTreeDiffer
+from .baton import BatonController
 from .executor import DesktopExecutor, ExecutorSettings
 from .input_guard import ClickPacing, InputGuard
 from .native_client import NativeWaylandClient
@@ -21,12 +23,13 @@ from .vfs import TaskVFS
 class DesktopSessionOwner:
     """Enforces one mutation owner per Wayland desktop across processes and coroutines."""
 
-    def __init__(self, lock_path: str | Path | None = None) -> None:
+    def __init__(self, lock_path: str | Path | None = None, *, env: dict[str, str] | None = None) -> None:
         if lock_path is not None:
             self.lock_path = Path(lock_path)
         else:
-            xdg = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/skydive-run-{os.getuid()}")
-            disp = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.environ.get("WAYLAND_DISPLAY", "default"))
+            src = env if env is not None else os.environ
+            xdg = src.get("XDG_RUNTIME_DIR", f"/tmp/skydive-run-{os.getuid()}")
+            disp = re.sub(r"[^A-Za-z0-9_.-]+", "_", src.get("WAYLAND_DISPLAY", "default"))
             self.lock_path = Path(xdg) / f"skydive-owner-{disp}.lock"
         self._fd: int | None = None
         self.owner_id: str | None = None
@@ -80,6 +83,12 @@ class SkydiveRuntime:
     executor: DesktopExecutor
     observations: ObservationRegistry
     owner: DesktopSessionOwner = field(default_factory=DesktopSessionOwner)
+    seat: Any = None
+    baton: BatonController | None = None
+
+    def __post_init__(self) -> None:
+        if self.baton is None:
+            self.baton = BatonController(self)
 
     async def sync_cursor(self) -> None:
         pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
@@ -137,15 +146,19 @@ def build_runtime(
     pacing: ClickPacing | None = None,
     lock_path: str | Path | None = None,
     policy: SecurityPolicy | None = None,
+    seat: Any = None,
 ) -> SkydiveRuntime:
-    client = NativeWaylandClient()
+    seat_env = dict(seat.env) if (seat is not None and getattr(seat, "env", None)) else None
+    effective_lock = lock_path if lock_path is not None else (getattr(seat, "owner_lock", None) if seat is not None else None)
+    client = NativeWaylandClient(env=seat_env)
     timing = AVASTiming()
     fence = FrameSubmissionFence()
     guard = InputGuard()
     ax = AXTreeDiffer()
     vfs = TaskVFS()
-    observations = ObservationRegistry(fence=fence)
-    owner = DesktopSessionOwner(lock_path=lock_path)
+    session_id = str(getattr(seat, "seat_id", "") or "") if seat is not None else ""
+    observations = ObservationRegistry(fence=fence, session_id=session_id)
+    owner = DesktopSessionOwner(lock_path=effective_lock, env=seat_env)
     client.on_geometry_change = fence.advance
     client.on_restart = fence.advance
     executor = DesktopExecutor(
@@ -169,4 +182,5 @@ def build_runtime(
         executor=executor,
         observations=observations,
         owner=owner,
+        seat=seat,
     )

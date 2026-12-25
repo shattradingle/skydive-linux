@@ -1,0 +1,30 @@
+{
+  "audit": "T0050 Security, Privacy & Secret-Redaction Final Audit (REQ-11)",
+  "canary_leaks": 0,
+  "canaries_tested": [
+    "password",
+    "auth_token",
+    "clipboard",
+    "field_val"
+  ],
+  "artifacts_scanned": [
+    "agent_turn_text",
+    "cli_serve_stderr",
+    "ext_host_key",
+    "http_401_body",
+    "http_401b_body",
+    "policy_audit_jsonl",
+    "procedures_json",
+    "redact_for_log",
+    "trace_jsonl",
+    "ws_error_body"
+  ],
+  "policy_checks_passed": 2,
+  "policy_bypasses": 0,
+  "auth_checks_total": 4,
+  "auth_failures_caught": 4,
+  "auth_failures_caught_pct": 100.0,
+  "unsafe_shell_true_count": 0,
+  "password_mask_max_luma": 0,
+  "allow_launch_default": false
+}

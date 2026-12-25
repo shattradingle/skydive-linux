@@ -1,0 +1,22 @@
+{
+  "rank": 3500,
+  "week": 9,
+  "needs": [
+    "T0010",
+    "T0019",
+    "T0020"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:38Z; hardened BrowserCdpAdapter (skydive/adapters/browser_cdp.py) with open Shadow DOM + same-origin iframe unique locator resolution, controlled React input native-setter+input/change dispatch, and SecurityPolicy.check_upload_file-guarded set_input_files; added ElectronHybridHelper (skydive/adapters/electron_helper.py) with CDP-first + active-window AT-SPI2 fallback & adaptive <=250ms slow-paste settle; proofs: evidence/T0035/chromium_pack.log (2/2 in 3.73s: 25/25 live fixtures verified by HTTP/file/AX oracles inside SeatManager), evidence/T0035/chromium_neg.log (/etc/passwd, ~/.ssh/id_rsa, out-of-workspace blocked with policy_denied; 200ms slow paste verified without stale clipboard leak), evidence/T0035/regression.log (23/23 pass); full suite 236 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Real-App Adapter Pack: Chromium & Electron Hardening",
+  "outcome": "REQ-09: Hardens Chromium and Electron/WebView automation against real-world quirks: shadow DOM/iframe traversal, slow-app clipboard paste lag, file-chooser dialogs, accessibility flag auto-enable, and CDP+AX fallback coordination.",
+  "context": "Chromium/Electron apps are the most common failure mode for desktop agents due to huge DOMs, nested shadow roots, custom React inputs, and OS file pickers. Source anchors: `skydive/adapters/browser_cdp.py`, `skydive/seat_apps.py`, `skydive/ax_tree.py`, `skydive/executor.py`.",
+  "owns": "Allowed: `skydive/adapters/browser_cdp.py`, `skydive/adapters/electron_helper.py` (new), `tests/test_chromium_electron_pack.py` (new), `plans/max-computer-use/evidence/T0035/`. Exclusions: never automate external live sites in CI; use local deterministic HTML/JS/Electron-like fixtures. Single owner.",
+  "steps": "1. Add shadow-DOM and same-origin `iframe` resolution + React/controlled-input value dispatch (`fill` + `input`/`change` events + exact `input_value()` readback) in `browser_cdp.py`. 2. Add safe file-input attachment (`set_input_files` via CDP within an allowed workspace dir, refusing sensitive paths like `~/.ssh` or `/etc/shadow` via `SecurityPolicy`). 3. Add Electron/WebView hybrid helper that probes CDP debug port first and falls back to active-window scoped AT-SPI (`T0020`) with extended paste settle delay (up to 250 ms adaptive readback). 4. Run 25 deterministic Chromium + simulated Electron fixtures inside `SeatManager` with independent oracles.",
+  "acceptance": "25/25 Chromium/Electron fixtures (shadow DOM, iframe, controlled React input, slow paste, allowed file input) pass independent oracles; forbidden file paths are blocked by policy.",
+  "positive": "Run `pytest -q -m integration tests/test_chromium_electron_pack.py`; assert 25/25 verified passes including Unicode + shadow DOM + controlled input + allowed temp file upload. Proof in `evidence/T0035/chromium_pack.log`.",
+  "negative": "Attempt `set_input_files` pointing to `/etc/passwd` or `~/.ssh/id_rsa`, and simulate a 200 ms slow-paste input; assert sensitive path is blocked (`policy_denied`) and slow-paste is caught/verified without pasting stale clipboard data. Proof in `evidence/T0035/chromium_neg.log`.",
+  "regression": "Run `pytest -q tests/test_browser_cdp.py tests/test_complete_command_input.py`; assert 100% pass. Proof in `evidence/T0035/regression.log`.",
+  "rollback": "Revert `electron_helper.py` and `browser_cdp.py` additions; core `T0019` CDP adapter remains intact.",
+  "handoff": "Delivers hardened Chromium/Electron pack certified in `T0040` and `T0048`."
+}

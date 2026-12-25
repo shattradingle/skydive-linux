@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "jobs_total": 50,
+  "jobs_verified": 50,
+  "seat1_verified": 25,
+  "seat2_verified": 25,
+  "baton_cycles_verified": 2,
+  "cap_diff_p50_ms": 3.722,
+  "cap_diff_p95_ms": 13.315,
+  "soak_elapsed_ms": 2176.6,
+  "orphan_pids": [],
+  "host_env_intact": true,
+  "host_clipboard_intact": true,
+  "host_active_window_intact": true
+}

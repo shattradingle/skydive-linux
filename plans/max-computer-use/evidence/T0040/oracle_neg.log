@@ -1,0 +1,2 @@
+Broken paste injected: expected='Order_café_東京' got='Order_caf_'
+Independent oracle result: ok=False status=unverified error=slow_paste_mismatch:got_len=10

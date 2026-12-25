@@ -1,0 +1,22 @@
+{
+  "rank": 3800,
+  "week": 10,
+  "needs": [
+    "T0004",
+    "T0019",
+    "T0026"
+  ],
+  "status": "done",
+  "evidence": "owner=gp90-coordinator; done=2026-12-25T01:48Z; extended SecurityPolicy v2 in skydive/policy.py (allowed_apps, allowed_domains, allowed_upload_dirs, mask_protected_regions, redacted JSONL audit_events), implemented visual black-box masking in skydive/privacy_mask.py wired into SkydiveAgent (0-overhead fast path when no protected nodes exist), wired domain policy into browser_cdp.py, and hardened server.py WS JSON parsing (rejecting NaN/Infinity & non-dict payloads + logging auth/origin denials); proofs: evidence/T0038/security_v2.log (2/2 pass: password region pixels masked solid (0,0,0) while surrounding UI stays intact, allowed scopes succeed), evidence/T0038/fuzz_neg.log (120+ HTTP/WS auth, timing-prefix, Origin 4403, malformed JSON, domain, and VFS/upload traversal vectors 100% rejected with 0 canary leaks in responses or audit logs), evidence/T0038/regression.log (23/23 pass); full suite 240 passed, 2 skipped, 0 failed; combo-slop clean",
+  "title": "Security & Policy Hardening v2 (Scoped Capabilities, Secret Masking, Auth Fuzz)",
+  "outcome": "REQ-11: Tightens Skydive's security perimeter with per-capability policy scopes (domain/app/path allowlists), automatic visual/AX redaction of password/2FA fields before VLM image egress, and HTTP/WS auth & origin fuzz testing.",
+  "context": "`skydive/policy.py` has basic booleans (`allow_observe`, `allow_input`, `allow_clipboard`, `allow_launch`, `allow_image_egress`), and `ax_tree.py` already flags `protected` nodes, but screenshots sent to external VLMs do NOT yet black-out `protected` field bounding boxes! Source anchors: `skydive/policy.py`, `skydive/ax_tree.py`, `skydive/server.py`, `skydive/agent.py`.",
+  "owns": "Allowed: `skydive/policy.py`, `skydive/privacy_mask.py` (new), `skydive/server.py`, `skydive/agent.py`, `tests/test_security_v2.py` (new), `plans/max-computer-use/evidence/T0038/`. Exclusions: do not slow non-protected frames measurably (mask only when `protected` nodes with valid bounds exist). Single owner.",
+  "steps": "1. Extend `SecurityPolicy` with `allowed_apps`, `allowed_domains` (for CDP `navigate`), `allowed_upload_dirs`, and `mask_protected_regions: bool = True`. 2. Implement `skydive/privacy_mask.py` (using installed `PIL`) that paints solid black boxes over any AT-SPI `protected`/`password text` node bounds (or CDP `input[type=password]` rects) on outbound JPEGs when `allow_image_egress=True` and endpoint is non-loopback (or always when `mask_protected_regions=True`). 3. Add structured security audit log (redacted via `redact_for_log`) for every policy denial and auth failure. 4. Write HTTP/WS auth + origin + malformed-JSON + path-traversal fuzz test suite in `tests/test_security_v2.py`.",
+  "acceptance": "Password field regions are visually masked black before VLM egress, disallowed domains/apps/upload dirs return `policy_denied`, and 100+ HTTP/WS auth/origin/fuzz vectors return strict 401/4403/400 with 0 leaks or crashes.",
+  "positive": "Run `pytest -q tests/test_security_v2.py`; verify masked JPEG pixels inside a password field's bounds are solid `(0,0,0)` while surrounding UI remains intact, and allowed domain/app calls succeed. Proof in `evidence/T0038/security_v2.log`.",
+  "negative": "Fuzz `/batch`, `/resume`, `/frame.jpg`, and `/ws` with forged Bearer tokens, timing-attack prefixes, evil `Origin` headers, disallowed `navigate` domains, and `../../etc/passwd` VFS/upload paths; assert 100% rejected and 0 canary secrets in responses/logs. Proof in `evidence/T0038/fuzz_neg.log`.",
+  "regression": "Run `pytest -q tests/test_security_and_lifecycle.py tests/test_telemetry_redaction.py tests/test_audit_fixes.py`; assert 100% pass. Proof in `evidence/T0038/regression.log`.",
+  "rollback": "Set `SecurityPolicy.mask_protected_regions=False` or revert `privacy_mask.py`; v1 `SecurityPolicy` remains active.",
+  "handoff": "Delivers hardened security & privacy layer audited in `T0050`."
+}

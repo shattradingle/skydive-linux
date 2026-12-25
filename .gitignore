@@ -6,6 +6,7 @@ build/
 .venv/
 .pytest_cache/
 native/skydive_wl
+native/skydive_wl_asan
 native/gen/
 *.orig
 *.swp

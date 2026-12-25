@@ -1,0 +1,22 @@
+{
+  "rank": 1100,
+  "week": 3,
+  "needs": [
+    "T0005",
+    "T0009",
+    "T0010"
+  ],
+  "status": "done",
+  "evidence": "skydive/baton.py + skydive/runtime.py + skydive/mcp_server.py (skydive_baton_pause/resume) + skydive/server.py (/baton/*) + tests/test_baton_pass.py: 2FA/CAPTCHA pause releases held inputs, advances fence, blocks all MCP/HTTP/WS mutations with status='blocked', rejects pre-hold observation_id, and resumes cleanly after fresh snapshot (0.31s); 23/23 regression tests pass; proofs in plans/max-computer-use/evidence/T0011/",
+  "title": "Human-in-the-loop Baton Pass for login, 2FA, and CAPTCHA gates",
+  "outcome": "REQ-06: Lets an agent running in an isolated seat pause cleanly at a manual login/2FA/CAPTCHA boundary, present a live interactive view or pull control to the human without fighting for input, and resume via a fresh `observation_id` once the human signals done.",
+  "context": "Hard rule: never bypass CAPTCHA/2FA/manual login; hand off cleanly to user. Depends on `SeatManager` (`T0009`) and `InputGuard` v2 (`T0005`). Source anchors: `skydive/seat.py`, `skydive/input_guard.py`, `skydive/mcp_server.py`, `skydive/server.py`.",
+  "owns": "Allowed: `skydive/baton.py` (new), `skydive/mcp_server.py` (`skydive_baton_pause`/`skydive_baton_resume`), `skydive/server.py` (`/baton/*`), `tests/test_baton_pass.py` (new), `plans/max-computer-use/evidence/T0011/`. Exclusions: never solve or click through any challenge automatically. Single owner.",
+  "steps": "1. Create `skydive/baton.py` with `BatonState` (`ACTIVE_AGENT` | `HUMAN_HOLD` | `RESUMING`), explicit reason enum (`login`, `2fa`, `captcha`, `kyc`, `approval`), and optional interactive preview bridge (local HTTP live stream / VNC-free WebSocket interactive relay or Wayland viewer launch on explicit user call). 2. When `baton.request_human(reason, note)` fires: release all held keys/buttons, advance `FrameSubmissionFence`, lock out all agent mutations (`status='blocked', reason='human_baton_hold'`), and emit a clear structured handoff receipt. 3. Resume ONLY via explicit `skydive_baton_resume(observation_id)` after capturing a fresh post-human snapshot. 4. Add tests covering pause -> blocked agent writes -> human completion -> fresh snapshot -> resume -> verified continuation.",
+  "acceptance": "During `HUMAN_HOLD`, all agent batch/click/text/set_value calls return `status='blocked'` with 0 OS inputs; after human handover + fresh `observation_id`, agent resumes cleanly with warm session state intact.",
+  "positive": "Run `pytest -q tests/test_baton_pass.py`; assert `request_human('2fa')` releases inputs, advances fence, blocks agent mutations, and resumes cleanly after fresh `observation_id`. Proof in `evidence/T0011/baton.log`.",
+  "negative": "Try calling `skydive_batch` during `HUMAN_HOLD` and try calling `skydive_baton_resume` with a pre-hold `observation_id`; assert both are rejected (`status='blocked'`) with 0 inputs. Proof in `evidence/T0011/baton_neg.log`.",
+  "regression": "Run `pytest -q tests/test_audit_fixes.py tests/test_target_and_ownership.py`; assert existing `skydive_resume` and takeover semantics remain green. Proof in `evidence/T0011/regression.log`.",
+  "rollback": "Remove `skydive/baton.py` and MCP/HTTP baton endpoints; `skydive_resume` remains unaffected.",
+  "handoff": "Delivers human baton pass protocol consumed by `T0031`, `T0042`, `T0046`, and Day-90 demo `T0052`."
+}

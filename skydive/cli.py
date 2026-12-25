@@ -7,12 +7,17 @@ import json
 import sys
 import time
 
+from .adapters.atspi_adapter import AtspiSemanticAdapter
+from .adapters.browser_cdp import BrowserCdpAdapter
 from .agent import AgentConfig, SkydiveAgent
 from .ax_tree import AXTreeDiffer
+from .compiler import CompileError, TraceCompiler
 from .doctor import run_doctor
 from .mcp_server import SkydiveMCPServer
 from .native_client import NativeWaylandClient
 from .policy import redact_for_log
+from .procedures import ProcedureRunner, ProcedureStore
+from .router import ActionContext, ActionRouter
 from .streaming_parser import StreamingCommandParser
 from .timing import FrameSubmissionFence
 from .window_control import WindowController
@@ -189,6 +194,63 @@ async def cmd_win(args: argparse.Namespace) -> None:
         await wc.close()
 
 
+async def cmd_proc(args: argparse.Namespace) -> None:
+    store = ProcedureStore(args.store or None)
+    if args.proc_cmd == "list":
+        print(json.dumps({"ok": True, "path": str(store.path), "procedures": store.list_summaries()}, indent=2))
+        return
+    if args.proc_cmd == "compile":
+        pmap = json.loads(args.param_map) if args.param_map else {}
+        prereqs = json.loads(args.prerequisites) if args.prerequisites else []
+        try:
+            proc = TraceCompiler().compile_and_save(
+                args.trace_path,
+                store,
+                name=args.name,
+                app_class=args.app_class,
+                app_version=args.app_version,
+                param_map=pmap,
+                prerequisites=prereqs,
+            )
+        except (CompileError, ValueError) as exc:
+            print(json.dumps({"ok": False, "status": "failed", "error": str(exc)}, indent=2))
+            raise SystemExit(1) from None
+        print(json.dumps({
+            "ok": True,
+            "status": "compiled",
+            "name": proc.name,
+            "steps": len(proc.steps),
+            "param_keys": [s.param_key for s in proc.steps if s.param_key],
+            "path": str(store.path),
+        }, indent=2))
+        return
+    if args.proc_cmd == "run":
+        proc = store.get(args.name)
+        if proc is None:
+            print(json.dumps({"ok": False, "status": "absent", "error": f"procedure_not_found:{args.name}"}))
+            raise SystemExit(1)
+        params = json.loads(args.params) if args.params else {}
+        cdp = BrowserCdpAdapter()
+        ax = AXTreeDiffer()
+        router = ActionRouter([cdp, AtspiSemanticAdapter(ax=ax)], mode="semantic_only")
+        runner = ProcedureRunner(router=router)
+        try:
+            ctx = ActionContext(app_filter=args.app or None, cdp_url=args.cdp_url or None)
+            res = await runner.run(
+                proc,
+                params=params,
+                current_app_class=args.app_class,
+                current_app_version=args.app_version,
+                ctx=ctx,
+            )
+            store.save(proc)
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                raise SystemExit(1)
+        finally:
+            await cdp.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="skydive", description="Wayland/wlroots computer-use engine and MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -243,6 +305,28 @@ def main(argv: list[str] | None = None) -> None:
     wf = wsub.add_parser("fit", help="Move floating target window cleanly inside monitor bounds")
     wf.add_argument("target")
 
+    pr = sub.add_parser("proc", help="List or replay saved 0-VLM parameterized procedures")
+    psub = pr.add_subparsers(dest="proc_cmd", required=True)
+    pl = psub.add_parser("list", help="List procedures in the ProcedureStore")
+    pl.add_argument("--store", default="", help="Optional path to procedures.json")
+    prun = psub.add_parser("run", help="Replay a saved procedure at 0 VLM calls")
+    prun.add_argument("name")
+    prun.add_argument("--app-class", required=True)
+    prun.add_argument("--app-version", required=True)
+    prun.add_argument("--params", default="{}", help="JSON object of parameter values")
+    prun.add_argument("--cdp-url", default="", help="Optional loopback CDP URL for browser procedures")
+    prun.add_argument("--app", default="", help="Optional AT-SPI application filter")
+    prun.add_argument("--store", default="", help="Optional path to procedures.json")
+
+    pcomp = psub.add_parser("compile", help="Compile a verified JSONL TaskTrace into a secret-free Procedure")
+    pcomp.add_argument("trace_path", help="Path to JSONL TaskTrace file")
+    pcomp.add_argument("--name", required=True)
+    pcomp.add_argument("--app-class", required=True)
+    pcomp.add_argument("--app-version", required=True)
+    pcomp.add_argument("--param-map", default="{}", help="Optional JSON mapping target/selector/step_N -> param_key")
+    pcomp.add_argument("--prerequisites", default="[]", help="Optional JSON list of prerequisite dicts")
+    pcomp.add_argument("--store", default="", help="Optional path to procedures.json")
+
     sv = sub.add_parser("serve", help="Run local HTTP + WebSocket Skydive daemon (127.0.0.1)")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8799)
@@ -265,6 +349,8 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(SkydiveMCPServer().serve_stdio())
     elif args.cmd == "win":
         asyncio.run(cmd_win(args))
+    elif args.cmd == "proc":
+        asyncio.run(cmd_proc(args))
     elif args.cmd == "serve":
         import os
         import uvicorn

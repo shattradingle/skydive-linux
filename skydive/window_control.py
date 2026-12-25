@@ -289,11 +289,17 @@ class WindowController:
             return {"type": "wait_for_change", **out}
         if stype in {"move", "click", "double_click", "right_click", "middle_click"} and "x" in step and "y" in step:
             # Compositor warp + 1px relative poke works reliably on XWayland and multi-monitor layouts.
+            is_xwayland = bool(win.get("xwayland"))
             tx, ty = int(step["x"]), int(step["y"])
             self.hypr.move_cursor_abs(tx, ty)
             await self.client.move_rel(1, 0)
             await self.client.move_rel(-1, 0)
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(0.055 if is_xwayland else 0.04)
+            if is_xwayland and stype != "move":
+                active_now = self.hypr.active_window() or {}
+                active_addr = str(active_now.get("address") or "")
+                if active_addr and active_addr != addr:
+                    raise WindowControlError(f"window_focus_lost_after_warp:{active_addr}")
             self.executor.cursor_x, self.executor.cursor_y = tx, ty
             self.executor.guard.mark_synthetic_cursor(tx, ty)
             self.executor._synced_cursor = True
@@ -303,6 +309,19 @@ class WindowController:
             count = 2 if stype == "double_click" else 1
             r = await self.executor.execute({"type": "click", "button": btn, "count": count})
             return {"type": stype, "x": step["x"], "y": step["y"], **r}
+        if stype == "text" and bool(win.get("xwayland")):
+            # XWayland clipboard selection sync is asynchronous; guard focus and keep clipboard
+            # alive long enough so XWayland never misses or double-pastes the selection.
+            active_now = self.hypr.active_window() or {}
+            active_addr = str(active_now.get("address") or "")
+            if active_addr and active_addr != addr:
+                raise WindowControlError(f"window_focus_lost_before_text:{active_addr}")
+            orig_delay = self.executor.settings.clipboard_restore_delay_ms
+            self.executor.settings.clipboard_restore_delay_ms = max(orig_delay, 180.0)
+            try:
+                return await self.executor.execute(step)
+            finally:
+                self.executor.settings.clipboard_restore_delay_ms = orig_delay
         return await self.executor.execute(step)
 
     async def act(

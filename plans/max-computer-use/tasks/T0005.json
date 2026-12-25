@@ -1,0 +1,20 @@
+{
+  "rank": 500,
+  "week": 2,
+  "needs": [
+    "T0001"
+  ],
+  "status": "done",
+  "evidence": "skydive/input_guard.py + skydive/hypr_ipc.py + skydive/executor.py + skydive/doctor.py + tests/test_input_guard_v2.py: mid-drag pointer drift & focus steal abort <100ms with 0 stuck buttons; HyprIPC socket2 parser + observe_hypr_event; keyboard/focus takeover locks out until fresh observation_id resume; doctor reports input_guard capabilities & keyboard_takeover_signal_unavailable warning; 4/4 new tests + full suite green; proofs in plans/max-computer-use/evidence/T0005/",
+  "title": "InputGuard v2: human keyboard, focus-change, and drag contention detection",
+  "outcome": "REQ-02, REQ-06: Closes the shared-desktop blind spot where human typing or mid-drag interference went undetected because `InputGuard` only checked cursor drift >18 px.",
+  "context": "`skydive/input_guard.py` currently tracks only `expected_cursor` drift (`drift_px=18`). On Hyprland, socket2 (`/.socket2.sock`) emits `activewindowv2`/`focusedmon` events in real time; `libinput`/`/proc` or Wayland seat/compositor idle probes or Hyprland event listeners can detect non-synthetic activity without root. Source anchors: `skydive/input_guard.py`, `skydive/hypr_ipc.py`, `skydive/executor.py`.",
+  "owns": "Allowed: `skydive/input_guard.py`, `skydive/hypr_ipc.py`, `skydive/executor.py`, `tests/test_input_guard_v2.py` (new), `plans/max-computer-use/evidence/T0005/`. Exclusions: never require interactive `sudo` or root `/dev/input` hacks. Single owner.",
+  "steps": "1. Probe non-root human-activity signals available on host (Hyprland `.socket2.sock` focus/window/workspace events + optional `ext-idle-notify` / Wayland seat activity / synthetic-window expectation) and expose explicit `guard.capabilities()` reporting which signals are active (`pointer_drift`, `focus_watch`, `keyboard_signal`). 2. Add `check_focus_integrity(expected_window_addr)` and per-step drag polling inside `DesktopExecutor._run_drag()` so pointer drift or focus theft mid-drag aborts within <100 ms and immediately releases held mouse buttons. 3. Wire `mark_human_activity(source='keyboard'|'focus'|'pointer')` into `InputGuard` so keyboard/focus takeover sets `takeover_active=True` requiring `resume_after_takeover(observation_id)`. 4. Expose degraded warning in `doctor.py` when keyboard takeover signal is unavailable on shared desktop (recommending isolated seat).",
+  "acceptance": "Mid-drag pointer drift or unexpected focus change aborts drag in <100 ms with 0 stuck buttons; keyboard/focus takeover locks out further actions until fresh `observation_id` resume; `guard.capabilities()` honestly reports available signals.",
+  "positive": "Run `pytest -q tests/test_input_guard_v2.py` simulating (a) pointer drift during step 3 of a 10-step drag, (b) external focus change via mock Hyprland event stream, (c) human keyboard signal followed by fresh `resume_after_takeover`; assert <100 ms abort, `held_buttons==set()`, and clean resume. Proof in `evidence/T0005/guard.log`.",
+  "negative": "Attempt a click after keyboard/focus takeover without calling `resume_after_takeover` or with a stale `observation_id`; assert `UserInputConflict` / `status=='blocked'` and 0 OS input events. Proof in `evidence/T0005/guard_neg.log`.",
+  "regression": "Run `pytest -q tests/test_target_and_ownership.py tests/test_audit_fixes.py tests/test_skydive.py`; assert all pass. Proof in `evidence/T0005/regression.log`.",
+  "rollback": "Revert `input_guard.py`/`executor.py`/`hypr_ipc.py`; existing pointer-drift guard remains intact.",
+  "handoff": "Delivers `InputGuard` v2 + `capabilities()` consumed by `T0011`, `T0015`, `T0042`, and `T0044`."
+}
