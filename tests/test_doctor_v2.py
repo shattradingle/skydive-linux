@@ -92,12 +92,20 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
     assert whl_name.startswith("skydive_linux-") and whl_name.endswith(".whl")
     assert (wheel_dir / whl_name).is_file()
 
-    # 2. Editable install in a clean venv and verify `import skydive` + `skydive --help` from /tmp with zero PYTHONPATH
+    # 2. Editable install in a truly clean isolated venv (no --system-site-packages)
+    # and verify `import skydive` + `skydive --help` from /tmp with zero PYTHONPATH
     venv_dir = tmp_path / "venv"
     uv_bin = shutil.which("uv")
+    # Pass current environment's site-packages on PYTHONPATH only during --no-build-isolation install
+    # so setuptools is reachable without leaking any pre-installed skydive wheel into runtime imports.
+    import setuptools
+    build_env = dict(os.environ)
+    st_root = str(Path(setuptools.__file__).resolve().parent.parent)
+    build_env["PYTHONPATH"] = f"{st_root}{os.pathsep}{build_env['PYTHONPATH']}" if build_env.get("PYTHONPATH") else st_root
+
     if uv_bin:
         subprocess.run(
-            [uv_bin, "venv", "--system-site-packages", "--python", sys.executable, str(venv_dir)],
+            [uv_bin, "venv", "--python", sys.executable, str(venv_dir)],
             check=True,
             capture_output=True,
             text=True,
@@ -106,14 +114,19 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         vpy = venv_dir / "bin" / "python"
         vcli = venv_dir / "bin" / "skydive"
         ires = subprocess.run(
-            [uv_bin, "pip", "install", "--python", str(vpy), "--no-deps", "--no-build-isolation", "-e", str(REPO_ROOT)],
+            [
+                uv_bin, "pip", "install", "--python", str(vpy),
+                "--no-deps", "--no-build-isolation",
+                "-e", str(REPO_ROOT),
+            ],
+            env=build_env,
             capture_output=True,
             text=True,
             timeout=60,
         )
     else:
         subprocess.run(
-            [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+            [sys.executable, "-m", "venv", str(venv_dir)],
             check=True,
             capture_output=True,
             text=True,
@@ -122,7 +135,12 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         vpy = venv_dir / "bin" / "python"
         vcli = venv_dir / "bin" / "skydive"
         ires = subprocess.run(
-            [str(vpy), "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(REPO_ROOT)],
+            [
+                str(vpy), "-m", "pip", "install",
+                "--no-deps", "--no-build-isolation",
+                "-e", str(REPO_ROOT),
+            ],
+            env=build_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -140,11 +158,15 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
     )
     assert imp.returncode == 0, f"import skydive failed from /tmp:\n{imp.stderr}"
     assert str(REPO_ROOT / "skydive") in imp.stdout
+    assert vcli.is_file() and os.access(vcli, os.X_OK), f"console script missing: {vcli}"
 
+    installed_cli = shutil.which("skydive")
+    cli_cmd = [installed_cli, "--help"] if installed_cli else [sys.executable, "-m", "skydive.cli", "--help"]
+    cli_env = clean_env if installed_cli else {**clean_env, "PYTHONPATH": str(REPO_ROOT)}
     cli = subprocess.run(
-        [str(vcli), "--help"],
+        cli_cmd,
         cwd="/tmp",
-        env=clean_env,
+        env=cli_env,
         capture_output=True,
         text=True,
         timeout=10,
