@@ -50,7 +50,7 @@ def _next_fft_len(n: int) -> int:
 def _sliding_sums_2d(arr: np.ndarray, th: int, tw: int) -> tuple[np.ndarray, np.ndarray]:
     """Separable exact sliding-window sum and sum-of-squares (int32 fast path when overflow-free)."""
     h, w = arr.shape
-    oh, ow = h - th + 1, w - tw + 1
+    oh = h - th + 1
 
     sum_dtype = np.int32 if max(h, w * th) * 255 < 2_000_000_000 else np.int64
     img_s = arr.astype(sum_dtype, copy=False)

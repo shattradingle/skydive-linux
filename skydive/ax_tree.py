@@ -316,7 +316,7 @@ def _node_to_readback(node: AXNode, *, require_focused: bool) -> ReadbackResult:
         status="empty" if val == "" else "ok",
         value=val,
         char_count=len(val),
-        focused=focused if not require_focused else focused,
+        focused=focused,
         editable=True,
         role=node.role,
         name=node.name,
@@ -897,6 +897,50 @@ class AXTreeDiffer:
             return [], SemanticActionResult(status="ambiguous", ok=False, match_count=len(matches), error=f"target_ambiguous:{target_name or 'control'}")
         return matches, None
 
+    def _resolve_control(
+        self,
+        *,
+        app_filter: str | None,
+        target_name: str | None,
+        element_id: int | None,
+        preferred_roles: frozenset[str] | set[str],
+        block_protected: bool = True,
+    ) -> tuple[Any, Any, str, str, list[str], SemanticActionResult | None]:
+        """Resolve AT-SPI desktop and a single enabled (and optionally unprotected) control."""
+        atspi_mod, desktop, derr = self._get_atspi_desktop()
+        if atspi_mod is None or desktop is None:
+            return None, None, "", "", [], SemanticActionResult(status="unavailable", ok=False, error=derr)
+        matches, err_res = self._find_matching_nodes(
+            desktop,
+            app_filter=app_filter,
+            target_name=target_name,
+            element_id=element_id,
+            preferred_roles=preferred_roles,
+        )
+        if err_res is not None:
+            return None, None, "", "", [], err_res
+        acc, role, name, states = matches[0]
+        if block_protected and _is_protected(role, states):
+            return None, None, role, name, states, SemanticActionResult(
+                status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field",
+            )
+        if _is_disabled(role, states):
+            return None, None, role, name, states, SemanticActionResult(
+                status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}",
+            )
+        return atspi_mod, acc, role, name, states, None
+
+    @staticmethod
+    def _poll_until(check: Any, *, attempts: int = 5, delay_s: float = 0.03) -> bool:
+        if check():
+            return True
+        import time
+        for _ in range(attempts):
+            time.sleep(delay_s)
+            if check():
+                return True
+        return False
+
     def ensure_checked_state(
         self,
         *,
@@ -906,19 +950,11 @@ class AXTreeDiffer:
         element_id: int | None = None,
     ) -> SemanticActionResult:
         """Directly set a checkbox/toggle to `checked` via AT-SPI Action and verify fresh state readback."""
-        atspi_mod, desktop, derr = self._get_atspi_desktop()
-        if atspi_mod is None or desktop is None:
-            return SemanticActionResult(status="unavailable", ok=False, error=derr)
-        matches, err_res = self._find_matching_nodes(
-            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=TOGGLE_ROLES,
+        atspi_mod, acc, role, name, states, err_res = self._resolve_control(
+            app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=TOGGLE_ROLES,
         )
         if err_res is not None:
             return err_res
-        acc, role, name, states = matches[0]
-        if _is_protected(role, states):
-            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
-        if _is_disabled(role, states):
-            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
         if role not in TOGGLE_ROLES and "checked" not in states:
             return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=f"not_toggleable:{role}")
 
@@ -932,16 +968,10 @@ class AXTreeDiffer:
             ai = acc.get_action_iface()
             if ai is None or not _do_atspi_default_action(atspi_mod, ai):
                 return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="toggle_action_unsupported")
-            now_checked = "checked" in _read_states(acc, fresh=True)
-            if now_checked != checked:
-                import time
-                for _ in range(5):
-                    time.sleep(0.03)
-                    now_checked = "checked" in _read_states(acc, fresh=True)
-                    if now_checked == checked:
-                        break
+            matched = self._poll_until(lambda: ("checked" in _read_states(acc, fresh=True)) == checked)
+            now_checked = checked if matched else ("checked" in _read_states(acc, fresh=True))
             self.revision += 1
-            if now_checked != checked:
+            if not matched:
                 return SemanticActionResult(
                     status="failed", ok=False, route="atspi_action", role=role, name=name, match_count=1,
                     error=f"checked_readback_mismatch:expected={checked},got={now_checked}",
@@ -964,22 +994,17 @@ class AXTreeDiffer:
         element_id: int | None = None,
     ) -> SemanticActionResult:
         """Directly select a child option via AT-SPI Selection.select_child and verify selected readback."""
-        atspi_mod, desktop, derr = self._get_atspi_desktop()
-        if atspi_mod is None or desktop is None:
-            return SemanticActionResult(status="unavailable", ok=False, error=derr)
         if option is None and index is None:
+            atspi_mod, desktop, derr = self._get_atspi_desktop()
+            if atspi_mod is None or desktop is None:
+                return SemanticActionResult(status="unavailable", ok=False, error=derr)
             return SemanticActionResult(status="failed", ok=False, error="select_option requires option or index")
 
-        matches, err_res = self._find_matching_nodes(
-            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=SELECTION_ROLES,
+        atspi_mod, acc, role, name, _states, err_res = self._resolve_control(
+            app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=SELECTION_ROLES,
         )
         if err_res is not None:
             return err_res
-        acc, role, name, states = matches[0]
-        if _is_protected(role, states):
-            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
-        if _is_disabled(role, states):
-            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
 
         def _child_label(ch: Any) -> str:
             lbl = (ch.get_name() or "").strip()
@@ -1040,18 +1065,12 @@ class AXTreeDiffer:
             si = acc.get_selection_iface()
             if si is not None:
                 ok_sel = _select_atspi_child(atspi_mod, si, chosen_idx)
-                is_sel = _is_atspi_child_selected(atspi_mod, si, chosen_idx)
-                if not is_sel and chosen_child is not None:
-                    is_sel = "selected" in _read_states(chosen_child, fresh=True)
-                if ok_sel and not is_sel:
-                    import time
-                    for _ in range(5):
-                        time.sleep(0.03)
-                        is_sel = _is_atspi_child_selected(atspi_mod, si, chosen_idx)
-                        if not is_sel and chosen_child is not None:
-                            is_sel = "selected" in _read_states(chosen_child, fresh=True)
-                        if is_sel:
-                            break
+                def _sel_now() -> bool:
+                    if _is_atspi_child_selected(atspi_mod, si, chosen_idx):
+                        return True
+                    return chosen_child is not None and ("selected" in _read_states(chosen_child, fresh=True))
+
+                is_sel = self._poll_until(_sel_now) if ok_sel else _sel_now()
                 self.revision += 1
                 if not ok_sel or not is_sel:
                     return SemanticActionResult(
@@ -1087,19 +1106,11 @@ class AXTreeDiffer:
         tolerance: float = 1e-3,
     ) -> SemanticActionResult:
         """Directly set slider/spin numeric value via AT-SPI Value.set_current_value with range check & readback."""
-        atspi_mod, desktop, derr = self._get_atspi_desktop()
-        if atspi_mod is None or desktop is None:
-            return SemanticActionResult(status="unavailable", ok=False, error=derr)
-        matches, err_res = self._find_matching_nodes(
-            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=VALUE_ROLES,
+        atspi_mod, acc, role, name, _states, err_res = self._resolve_control(
+            app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=VALUE_ROLES,
         )
         if err_res is not None:
             return err_res
-        acc, role, name, states = matches[0]
-        if _is_protected(role, states):
-            return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
-        if _is_disabled(role, states):
-            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
 
         try:
             vi = acc.get_value_iface()
@@ -1138,30 +1149,21 @@ class AXTreeDiffer:
         element_id: int | None = None,
     ) -> SemanticActionResult:
         """Directly focus an AT-SPI control via Component.grab_focus and verify focused state."""
-        atspi_mod, desktop, derr = self._get_atspi_desktop()
-        if atspi_mod is None or desktop is None:
-            return SemanticActionResult(status="unavailable", ok=False, error=derr)
-        matches, err_res = self._find_matching_nodes(
-            desktop, app_filter=app_filter, target_name=target_name, element_id=element_id, preferred_roles=ACTIONABLE_ROLES | EDITABLE_ROLES,
+        atspi_mod, acc, role, name, _states, err_res = self._resolve_control(
+            app_filter=app_filter,
+            target_name=target_name,
+            element_id=element_id,
+            preferred_roles=ACTIONABLE_ROLES | EDITABLE_ROLES,
+            block_protected=False,
         )
         if err_res is not None:
             return err_res
-        acc, role, name, states = matches[0]
-        if _is_disabled(role, states):
-            return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error=f"target_disabled:{name}")
         try:
             ci = acc.get_component_iface()
             if ci is None:
                 return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_component_interface")
             ok_focus = _grab_atspi_focus(atspi_mod, ci)
-            focused = "focused" in _read_states(acc, fresh=True)
-            if ok_focus and not focused:
-                import time
-                for _ in range(5):
-                    time.sleep(0.03)
-                    focused = "focused" in _read_states(acc, fresh=True)
-                    if focused:
-                        break
+            focused = self._poll_until(lambda: "focused" in _read_states(acc, fresh=True)) if ok_focus else ("focused" in _read_states(acc, fresh=True))
             self.revision += 1
             if not ok_focus:
                 return SemanticActionResult(status="failed", ok=False, route="atspi_component", role=role, name=name, match_count=1, error="grab_focus_returned_false")

@@ -48,7 +48,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 | `skydive_windows` | — | *(none)* |
 | `skydive_focus` | — | `window_class`, `title`, `address`, `workspace` |
 | `skydive_ax` | — | `app`, `disable_diff` (`false`), `seat_id` |
-| `skydive_run_subtask` | `goal` | `goal`, `model` (`"deepseek/deepseek-v4.1-flash-1214"`), `api_base` (`""`), `api_key` (`""`), `include_ax` (`false`), `max_turns` (`15`) |
+| `skydive_run_subtask` | `goal` | `goal`, `model` (`""` -> `SKYDIVE_MODEL` or `gpt-4o-mini`), `api_base` (`""`), `api_key` (`""`), `include_ax` (`false`), `max_turns` (`15`) |
 | `skydive_set_value` | `value` | `value`, `target`, `element_id`, `app`, `observation_id`, `seat_id` |
 | `skydive_resume` | `observation_id` | `observation_id`, `seat_id` |
 | `skydive_baton_pause` | `reason` | `reason` (`login`\|`2fa`\|`captcha`\|`kyc`\|`approval`), `note` (`""`), `seat_id` |
@@ -76,17 +76,17 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 | Route | Methods | Purpose |
 |---|---|---|
-| `/health` | `GET` | Liveness, active output dimensions, timing summary, and auth requirement status |
-| `/frame.jpg` | `GET` | Capture JPEG frame; returns `X-Observation-Id`, `X-Frame-Id`, `X-Generation`, `X-Frame-Hash` |
-| `/ax` | `GET` | Active-window scoped AT-SPI2 accessibility tree snapshot/diff |
-| `/batch` | `POST` | Preflight + fail-fast batch execution (`actions`, optional `observation_id`, `coord_space`, `cursor_speed`, `snapshot_after`) |
-| `/resume` | `POST` | Clear `InputGuard` human-takeover lockout against a fresh `observation_id` |
-| `/baton/status` | `GET` | Inspect `BatonController` state (`ACTIVE_AGENT` \| `HUMAN_HOLD` \| `RESUMING`) |
-| `/baton/pause` | `POST` | Pause mutations for `login`/`2fa`/`captcha`/`kyc`/`approval`, release inputs, advance fence |
-| `/baton/resume` | `POST` | Resume from `HUMAN_HOLD` with a fresh post-human `observation_id` |
-| `/seats` | `GET`, `POST` | List or acquire bounded isolated Sway seats via `SwarmSeatHub` (`max_seats`, RAM guard) |
-| `/seats/{seat_id}` | `DELETE` | Release and tear down an isolated seat |
-| `/ws` | `WebSocket` | Low-latency streaming `action` / `snapshot` protocol (strict JSON rejecting `NaN`/`Infinity`, enforcing auth & origin allowlist) |
+| `/health` | `GET` | Liveness, auth requirement status (`auth_required`), active output dimensions, and timing summary (requires bearer auth when `--auth-token` is set) |
+| `/frame.jpg` | `GET` | Capture JPEG frame (optional `seat_id`); returns `X-Seat-Id`, `X-Observation-Id`, `X-Frame-Id`, `X-Generation` (and legacy `X-Frame-Gen`), `X-Frame-Hash` |
+| `/ax` | `GET` | Active-window scoped AT-SPI2 accessibility tree snapshot/diff (optional `seat_id`) |
+| `/batch` | `POST` | Preflight + fail-fast batch execution (`actions`, optional `observation_id`, `coord_space`, `cursor_speed`, `snapshot_after`, `seat_id`) |
+| `/resume` | `POST` | Clear `InputGuard` human-takeover lockout against a fresh `observation_id` (optional `seat_id`) |
+| `/baton/status` | `GET` | Inspect `BatonController` state (`ACTIVE_AGENT` \| `HUMAN_HOLD` \| `RESUMING`; optional `seat_id`) |
+| `/baton/pause` | `POST` | Pause mutations for `login`/`2fa`/`captcha`/`kyc`/`approval`, release inputs, advance fence (optional `seat_id`) |
+| `/baton/resume` | `POST` | Resume from `HUMAN_HOLD` with a fresh post-human `observation_id` (optional `seat_id`) |
+| `/seats` | `GET`, `POST` | List or acquire bounded isolated Sway seats via `SwarmSeatHub` (`max_seats`, RAM guard, strict `SeatConfig` validation) |
+| `/seats/{seat_id}` | `DELETE` | Release and tear down an isolated seat and its bound runtime |
+| `/ws` | `WebSocket` | Low-latency streaming `action` / `snapshot` protocol (optional `seat_id`; strict JSON rejecting `NaN`/`Infinity`, enforcing auth & origin allowlist) |
 
 ---
 

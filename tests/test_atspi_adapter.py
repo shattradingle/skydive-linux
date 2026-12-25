@@ -116,7 +116,7 @@ class _MockNode:
         def _select(idx: int) -> bool:
             if not (0 <= idx < len(node.children)):
                 return False
-            for i, ch in enumerate(node.children):
+            for _i, ch in enumerate(node.children):
                 ch.states.discard("selected")
             node.selected_indices = {idx}
             node.children[idx].states.add("selected")

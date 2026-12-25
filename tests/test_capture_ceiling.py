@@ -94,7 +94,7 @@ async def test_capture_ceiling_asan_500_frames_with_resizes_and_ring_fast_reads(
 
             # 10 repeated fast reads within 50 ms must hit ring in < 1 ms each!
             t0 = monotonic_ms()
-            for k in range(10):
+            for _k in range(10):
                 f_fast = await prod_client.capture(
                     fence.next_frame_id(), fence.generation, scale=0.6667, quality=75,
                     use_ring=True, max_age_ms=200.0,

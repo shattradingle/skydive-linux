@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import subprocess
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -120,7 +121,34 @@ class NativeWaylandClient:
         self.has_pointer: bool = False
         self.has_keyboard: bool = False
         self._ring: Any = None
+        self._stderr_lines: deque[str] = deque(maxlen=64)
+        self._stderr_task: asyncio.Task[None] | None = None
         self.hypr = HyprIPC(env=self.env)
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_lines.append(text)
+        except (asyncio.CancelledError, OSError):
+            pass
+
+    async def _stop_stderr_drain(self) -> None:
+        task = self._stderr_task
+        self._stderr_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def recent_stderr(self, max_lines: int = 8) -> str:
+        if not self._stderr_lines:
+            return ""
+        return " | ".join(list(self._stderr_lines)[-max_lines:])
 
     def attach_ring(self, ring: Any) -> None:
         """Attach an optional FrameRingBuffer for strict-matched ~0 ms cached capture reads."""
@@ -191,6 +219,8 @@ class NativeWaylandClient:
         active_env = self.env if self.env is not None else os.environ
         if not active_env.get("WAYLAND_DISPLAY"):
             raise RuntimeError("no_wayland_display: WAYLAND_DISPLAY is not set")
+        self._stderr_lines.clear()
+        await self._stop_stderr_drain()
         self.proc = await asyncio.create_subprocess_exec(
             str(self.binary_path),
             stdin=asyncio.subprocess.PIPE,
@@ -199,6 +229,8 @@ class NativeWaylandClient:
             env=self.env,
             limit=16 * 1024 * 1024,
         )
+        if self.proc.stderr is not None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
         info = await self.ping()
         self._apply_geometry_header(info, initial=True)
         self.has_screencopy = bool(info.get("has_screencopy"))
@@ -218,6 +250,7 @@ class NativeWaylandClient:
             except (OSError, TimeoutError) as exc:
                 _log.debug("terminate/wait failed during close, killing: %s", exc)
                 self.proc.kill()
+        await self._stop_stderr_drain()
         self.proc = None
 
     async def _abort_proc(self) -> None:
@@ -228,6 +261,7 @@ class NativeWaylandClient:
                 proc.kill()
             with contextlib.suppress(OSError, TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
+        await self._stop_stderr_drain()
 
     async def restart(self) -> dict[str, Any]:
         """Cleanly close and restart skydive_wl, notifying listeners to retire stale frames."""

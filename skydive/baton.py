@@ -6,7 +6,7 @@ and requires a fresh post-human observation_id to resume.
 """
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from .timing import monotonic_ms
@@ -14,7 +14,7 @@ from .timing import monotonic_ms
 BATON_REASONS: frozenset[str] = frozenset({"login", "2fa", "captcha", "kyc", "approval"})
 
 
-class BatonState(str, Enum):
+class BatonState(StrEnum):
     ACTIVE_AGENT = "ACTIVE_AGENT"
     HUMAN_HOLD = "HUMAN_HOLD"
     RESUMING = "RESUMING"

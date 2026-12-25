@@ -38,3 +38,14 @@ tracking-cv2 = ["opencv-python-headless", "numpy"]
 bench = ["pillow"]
 browser = ["playwright"]
 all = ["numpy", "pillow", "playwright"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "UP", "RUF034"]
+ignore = ["B008", "B023", "UP017", "UP035"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]

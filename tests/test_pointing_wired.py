@@ -20,7 +20,6 @@ from skydive.executor import DesktopExecutor, ExecutorSettings
 from skydive.input_guard import InputGuard
 from skydive.mcp_server import SkydiveMCPServer
 from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig
 from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
 from skydive.timing import FrameMeta, FrameSubmissionFence
 

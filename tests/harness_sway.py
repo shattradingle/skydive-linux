@@ -93,7 +93,7 @@ class LocalFormCollector:
       document.title = 'SUBMITTED:' + val;
     }});
   </script>
-</body></html>""".encode("utf-8")
+</body></html>""".encode()
 
         class _Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:

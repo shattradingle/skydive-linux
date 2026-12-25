@@ -8,7 +8,6 @@ import httpx
 import pytest
 
 from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.ax_tree import ReadbackResult, SemanticActionResult
 from skydive.executor import ExecutorSettings
 from skydive.runtime import build_runtime
 from skydive.telemetry import TaskTrace

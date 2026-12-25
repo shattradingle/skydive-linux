@@ -66,11 +66,19 @@ Batch related deterministic actions (e.g. click input -> type text -> press ente
 """
 
 
+DEFAULT_MODEL = "gpt-4o-mini"
+
+
+def default_model_name() -> str:
+    """Resolve the default VLM model ID from SKYDIVE_MODEL or neutral fallback."""
+    return os.environ.get("SKYDIVE_MODEL", "").strip() or DEFAULT_MODEL
+
+
 @dataclass
 class AgentConfig:
     api_base: str = ""
     api_key: str = ""
-    model: str = "deepseek/deepseek-v4.1-flash-1214"
+    model: str = ""
     scale: float = 0.6667
     quality: int = 82  # Skydive default: 1 - pow(0.18, 1.0) = 0.82
     max_turns: int = 30
@@ -94,6 +102,8 @@ class AgentConfig:
             raise ValueError(
                 "live_text_streaming is disabled because mutating commands must be buffered until validated"
             )
+        if not self.model:
+            self.model = default_model_name()
         if not self.api_base:
             self.api_base = os.environ.get("SKYDIVE_API_BASE", "http://127.0.0.1:8795/v1")
         self.api_key = resolve_api_key(self.api_base, self.api_key)

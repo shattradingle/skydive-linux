@@ -16,12 +16,11 @@ import pytest
 
 from skydive.mcp_server import SkydiveMCPServer
 from skydive.procedures import Procedure, ProcedureRunner, ProcedureStep, ProcedureStore
-from skydive.seat import SeatConfig
 from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
 
 ROOT = Path(__file__).resolve().parent.parent
 
-PROC_WEB_HTML = r"""<!doctype html>
+PROC_WEB_HTML = br"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Skydive Proc Testbed</title></head><body>
   <input id="f_name" aria-label="Customer Name" value="" />
   <select id="f_tier" aria-label="Plan Tier">
@@ -44,7 +43,7 @@ PROC_WEB_HTML = r"""<!doctype html>
       });
     });
   </script>
-</body></html>""".encode("utf-8")
+</body></html>"""
 
 
 class _ProcOracleServer:

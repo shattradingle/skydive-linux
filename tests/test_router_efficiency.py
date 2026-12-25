@@ -30,7 +30,7 @@ from skydive.runtime import build_runtime
 
 ROOT = Path(__file__).resolve().parent.parent
 
-WEB_HTML = r"""<!doctype html>
+WEB_HTML = br"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Phase3 Web Gate</title>
 <style>
   body { font-family: sans-serif; margin: 12px; }
@@ -71,7 +71,7 @@ WEB_HTML = r"""<!doctype html>
       sb.appendChild(b);
     }
   </script>
-</body></html>""".encode("utf-8")
+</body></html>"""
 
 CANVAS_HTML = """<!doctype html>
 <html><body style="margin:0;overflow:hidden;background:#1c2028;">
@@ -193,7 +193,7 @@ A().run([])
         encoding="utf-8",
     )
     drv_py.write_text(
-        f"""import asyncio, json, time
+        """import asyncio, json, time
 from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
 from skydive.ax_tree import AXTreeDiffer
 from skydive.router import ActionContext, ActionRouter
@@ -207,14 +207,14 @@ async def main():
     router = ActionRouter([AtspiSemanticAdapter(ax=ax)], mode="auto")
     ctx = ActionContext(seat_id="p3-gtk")
     intents = [
-        {{"type": "set_value", "target": "Display Name", "value": "Phase3-λ"}},
-        {{"type": "ensure_checked", "target": "Agree Terms", "checked": True}},
-        {{"type": "ensure_checked", "target": "Agree Terms", "checked": True}},
-        {{"type": "select_option", "target": "Region List", "option": "South"}},
-        {{"type": "set_numeric", "target": "Retry Count", "value": 64}},
+        {"type": "set_value", "target": "Display Name", "value": "Phase3-λ"},
+        {"type": "ensure_checked", "target": "Agree Terms", "checked": True},
+        {"type": "ensure_checked", "target": "Agree Terms", "checked": True},
+        {"type": "select_option", "target": "Region List", "option": "South"},
+        {"type": "set_numeric", "target": "Retry Count", "value": 64},
     ]
     recs = [await router.execute(it, ctx) for it in intents]
-    print(json.dumps({{"receipts": recs}}))
+    print(json.dumps({"receipts": recs}))
 
 asyncio.run(main())
 """,

@@ -270,7 +270,7 @@ def main(argv: list[str] | None = None) -> None:
 
     r = sub.add_parser("run", help="Run real-time streaming CUA loop for a goal")
     r.add_argument("goal")
-    r.add_argument("--model", default="deepseek/deepseek-v4.1-flash-1214")
+    r.add_argument("--model", default="", help="Model ID (defaults to SKYDIVE_MODEL or gpt-4o-mini)")
     r.add_argument("--api-base", default="")
     r.add_argument("--api-key", default="")
     r.add_argument("--scale", type=float, default=0.6667)

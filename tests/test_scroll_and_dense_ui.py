@@ -1,13 +1,10 @@
 """T0037 tests: Dense UI, Virtualized Scrolling (500-row list -> #387), End-of-List Guard (#9999), and 16-icon Toolbar Crop Grid."""
 from __future__ import annotations
 
-import io
 from types import SimpleNamespace
 from typing import Any
 
-import numpy as np
 import pytest
-from PIL import Image, ImageDraw
 
 from skydive.ax_tree import AXTreeDiffer
 from skydive.executor import DesktopExecutor, ExecutorSettings

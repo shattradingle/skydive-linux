@@ -85,7 +85,6 @@ async def test_mcp_baton_pause_blocks_mutations_rejects_prehold_obs_and_resumes_
 def test_http_and_ws_baton_pause_blocks_until_fresh_resume(monkeypatch):
     monkeypatch.setattr("skydive.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
     monkeypatch.setattr("skydive.native_client.NativeWaylandClient.close", AsyncMock())
-    gen_box = {"gen": 1}
 
     async def fake_cap(self, frame_id, generation, **_kw):
         return _frame(frame_id, generation)

@@ -16,7 +16,7 @@ from skydive.router import ActionContext, ActionRouter
 from skydive.seat import SeatConfig, SeatManager
 from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
 
-TESTBED_HTML = r"""<!doctype html>
+TESTBED_HTML = br"""<!doctype html>
 <html>
 <head><meta charset="utf-8"><title>Skydive T0019 20-Flow Testbed</title>
 <style>
@@ -116,7 +116,7 @@ TESTBED_HTML = r"""<!doctype html>
     }
   </script>
 </body>
-</html>""".encode("utf-8")
+</html>"""
 
 SECOND_PAGE_HTML = b"<!doctype html><html><head><title>Second Page</title></head><body><h1>Navigated OK</h1></body></html>"
 

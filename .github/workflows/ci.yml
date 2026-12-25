@@ -35,7 +35,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir /tmp/dist
-          python -m pip install /tmp/dist/skydive_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio setuptools
+          python -m pip install /tmp/dist/skydive_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
+
+      - name: Lint with Ruff
+        run: ruff check skydive tests
 
       - name: Verify CLI outside checkout
         run: (cd /tmp && skydive --help >/dev/null)

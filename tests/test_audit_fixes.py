@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,7 +13,7 @@ from fastapi.testclient import TestClient
 from skydive.agent import AgentConfig, SkydiveAgent
 from skydive.ax_tree import AXTreeDiffer
 from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
+from skydive.input_guard import InputGuard, UserInputConflict
 from skydive.mcp_server import TOOLS, SkydiveMCPServer
 from skydive.native_client import NativeWaylandClient
 from skydive.pointing import locate_target_checked

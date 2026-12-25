@@ -7,7 +7,9 @@ zero impact on the host desktop.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -17,6 +19,24 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+VALID_TRANSFORMS: frozenset[str] = frozenset({
+    "normal",
+    "90",
+    "180",
+    "270",
+    "flipped",
+    "flipped-90",
+    "flipped-180",
+    "flipped-270",
+})
+_SEAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MIN_SEAT_WIDTH = 320
+MAX_SEAT_WIDTH = 7680
+MIN_SEAT_HEIGHT = 240
+MAX_SEAT_HEIGHT = 4320
+MIN_SEAT_SCALE = 0.25
+MAX_SEAT_SCALE = 4.0
 
 _ATSPI_CONF_CANDIDATES = (
     "/usr/share/defaults/at-spi2/accessibility.conf",
@@ -78,6 +98,25 @@ class SeatConfig:
     enable_atspi: bool = True
     sway_bin: str | None = None
     seat_id: str | None = None
+
+
+def validate_seat_config(cfg: SeatConfig) -> tuple[bool, str]:
+    """Validate SeatConfig fields before interpolating into sway.cfg or filesystem paths."""
+    if isinstance(cfg.width, bool) or not isinstance(cfg.width, int) or not (MIN_SEAT_WIDTH <= cfg.width <= MAX_SEAT_WIDTH):
+        return False, f"invalid_width:{cfg.width}"
+    if isinstance(cfg.height, bool) or not isinstance(cfg.height, int) or not (MIN_SEAT_HEIGHT <= cfg.height <= MAX_SEAT_HEIGHT):
+        return False, f"invalid_height:{cfg.height}"
+    if isinstance(cfg.scale, bool) or not isinstance(cfg.scale, (int, float)):
+        return False, f"invalid_scale:{cfg.scale}"
+    sc = float(cfg.scale)
+    if not math.isfinite(sc) or not (MIN_SEAT_SCALE <= sc <= MAX_SEAT_SCALE):
+        return False, f"invalid_scale:{cfg.scale}"
+    if not isinstance(cfg.transform, str) or cfg.transform not in VALID_TRANSFORMS:
+        return False, f"invalid_transform:{cfg.transform!r}"
+    if cfg.seat_id is not None:
+        if not isinstance(cfg.seat_id, str) or not _SEAT_ID_RE.match(cfg.seat_id) or cfg.seat_id.lower() == "host":
+            return False, f"invalid_seat_id:{cfg.seat_id!r}"
+    return True, ""
 
 
 @dataclass
@@ -174,6 +213,9 @@ class SeatManager:
 
     def create(self, config: SeatConfig | None = None) -> dict[str, Any]:
         cfg = config or SeatConfig()
+        ok_cfg, cfg_err = validate_seat_config(cfg)
+        if not ok_cfg:
+            return {"ok": False, "status": "failed", "error": f"invalid_seat_config:{cfg_err}"}
         seat_id = cfg.seat_id or f"seat_{uuid.uuid4().hex[:8]}"
         if seat_id in self._seats:
             return {"ok": False, "status": "blocked", "error": f"seat_already_exists:{seat_id}"}

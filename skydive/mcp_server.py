@@ -15,7 +15,7 @@ from . import __version__
 from .adapters.atspi_adapter import AtspiSemanticAdapter
 from .adapters.browser_cdp import BrowserCdpAdapter
 from .adapters.vision_pointing import VisionPointingAdapter
-from .agent import AgentConfig, SkydiveAgent
+from .agent import AgentConfig, SkydiveAgent, default_model_name
 from .contracts import make_batch_result
 from .input_guard import UserInputConflict
 from .procedures import ProcedureRunner, ProcedureStore, procedure_from_dict
@@ -104,7 +104,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "goal": {"type": "string"},
-                "model": {"type": "string", "default": "deepseek/deepseek-v4.1-flash-1214"},
+                "model": {"type": "string", "default": ""},
                 "api_base": {"type": "string", "default": ""},
                 "api_key": {"type": "string", "default": "", "description": "Optional explicit API key override; omit to use endpoint-bound env credentials."},
                 "include_ax": {"type": "boolean", "default": False},
@@ -175,7 +175,11 @@ TOOLS = [
                 "width": {"type": "integer", "default": 1920},
                 "height": {"type": "integer", "default": 1080},
                 "scale": {"type": "number", "default": 1.0},
-                "transform": {"type": "string", "default": "normal"},
+                "transform": {
+                    "type": "string",
+                    "enum": ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"],
+                    "default": "normal",
+                },
                 "enable_atspi": {"type": "boolean", "default": True},
                 "seat_id": {"type": "string"},
             },
@@ -712,7 +716,7 @@ class SkydiveMCPServer:
                 config=AgentConfig(
                     api_base=str(args.get("api_base") or ""),
                     api_key=str(args.get("api_key") or ""),
-                    model=str(args.get("model") or "deepseek/deepseek-v4.1-flash-1214"),
+                    model=str(args.get("model") or default_model_name()),
                     include_ax=bool(args.get("include_ax", False)),
                     max_turns=int(args.get("max_turns", 15)),
                 ),
