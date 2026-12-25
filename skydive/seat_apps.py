@@ -31,7 +31,7 @@ def find_chromium_binary() -> str:
 def chromium_env_flags() -> list[str]:
     """Optional container/CI flags (opt-in via SKYDIVE_CHROMIUM_NO_SANDBOX=1)."""
     if os.environ.get("SKYDIVE_CHROMIUM_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
-        return ["--no-sandbox", "--test-type", "--disable-gpu", "--disable-dev-shm-usage"]
+        return ["--no-sandbox", "--test-type", "--disable-infobars", "--disable-gpu", "--disable-dev-shm-usage"]
     return []
 
 
