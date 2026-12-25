@@ -129,7 +129,8 @@ class SkydiveRuntime:
             return {"ok": False, "status": "blocked", "error": obs_err}
         pos = self.client.hypr.cursor_pos() if self.client.hypr.available else None
         cur = pos if pos is not None else (self.executor.cursor_x, self.executor.cursor_y)
-        self.guard.resume_after_takeover(cur, observation_id)
+        active_addr = self.executor._active_window_addr()
+        self.guard.resume_after_takeover(cur, observation_id, actual_window_addr=active_addr)
         self.executor.cursor_x, self.executor.cursor_y = cur
         self.executor._synced_cursor = True
         return {

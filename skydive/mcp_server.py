@@ -451,6 +451,7 @@ class SkydiveMCPServer:
             seat_key=seat_key,
         )
         win = rt.client.hypr.active_window() if rt.client.hypr.available else {}
+        pos = rt.client.hypr.cursor_pos() if rt.client.hypr.available else None
         ax_res = rt.ax.snapshot_atspi(disable_diff=bool(args.get("disable_diff", False))) if args.get("include_ax", False) else {}
         obs = rt.observations.record(frame, window=win or None, ax_revision=getattr(rt.ax, "revision", 0))
         meta = {
@@ -462,7 +463,7 @@ class SkydiveMCPServer:
             "output_scale": frame.output_scale,
             "output_transform": frame.output_transform,
             "image": [frame.width, frame.height],
-            "cursor": [rt.executor.cursor_x, rt.executor.cursor_y],
+            "cursor": list(pos) if pos is not None else [rt.executor.cursor_x, rt.executor.cursor_y],
             "cap_ms": frame.cap_ms,
             "enc_ms": frame.enc_ms,
             "hash": frame.frame_hash,
@@ -686,12 +687,18 @@ class SkydiveMCPServer:
         if name == "skydive_focus":
             if args.get("workspace"):
                 res = self.client.hypr.switch_workspace(args["workspace"])
+                expected_addr = None
             else:
                 res = self.client.hypr.focus_window(
                     address=args.get("address"),
                     window_class=args.get("window_class"),
                     title=args.get("title"),
                 )
+                expected_addr = res.get("address") or (res.get("window") or {}).get("address")
+            if res.get("ok"):
+                sync_info = await self.executor.sync_after_focus(expected_addr)
+                self._last_hash = ""
+                res = {**res, **sync_info}
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name in ("skydive_ax", "skydive_ax_state"):

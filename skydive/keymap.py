@@ -127,13 +127,38 @@ SYMBOLIC_HOTKEYS: dict[str, list[str]] = {
 }
 
 
-def parse_key_spec(spec: str) -> tuple[list[tuple[int, int]], int | None]:
-    """Parse a key or chord like 'ctrl+shift+t' or 'enter' -> (modifiers, main_keycode).
+def parse_key_spec(spec: str | list[str]) -> tuple[list[tuple[int, int]], int | None]:
+    """Parse a key or chord like 'ctrl+shift+t', ['ctrl', 'k'], or 'enter' -> (modifiers, main_keycode).
     Each modifier is (evdev_keycode, xkb_mod_mask).
     """
-    parts = [p.strip() for p in spec.replace("-", "+").split("+") if p.strip()]
-    if not parts and spec == " ":
-        return [], 57
+    if isinstance(spec, list):
+        parts = [str(p).strip() for p in spec if str(p).strip()]
+        if not parts and spec == [" "]:
+            return [], 57
+    else:
+        if spec == " ":
+            return [], 57
+        stripped = spec.strip()
+        if not stripped:
+            return [], None
+        if "+" in stripped:
+            # Preserve literal '+' as final key (e.g. 'ctrl++') while splitting chord separators.
+            raw_parts = stripped.split("+")
+            parts = []
+            i = 0
+            while i < len(raw_parts):
+                tok = raw_parts[i].strip()
+                if tok:
+                    parts.append(tok)
+                elif i == len(raw_parts) - 1 and parts:
+                    parts.append("+")
+                i += 1
+        elif "-" in stripped and len(stripped) > 1:
+            parts = [p.strip() for p in stripped.split("-") if p.strip()]
+        else:
+            parts = [stripped]
+    if not parts:
+        return [], None
     mods: list[tuple[int, int]] = []
     main_code: int | None = None
     for i, part in enumerate(parts):

@@ -24,6 +24,30 @@ from .timing import AVASTiming, FrameSubmissionFence, monotonic_ms
 from .vfs import TaskVFS
 
 
+def _resolve_chord_spec(cmd: dict[str, Any], *, symbolic: bool = False) -> list[str] | str:
+    """Resolve key/keys/name fields from a press or hotkey command into a chord spec."""
+    raw = cmd.get("keys")
+    if raw is None:
+        raw = cmd.get("name") if symbolic and cmd.get("name") is not None else cmd.get("key")
+    if raw is None and symbolic:
+        raw = cmd.get("key")
+    if isinstance(raw, list):
+        parts = [str(k).strip() for k in raw if str(k).strip()]
+        if not parts:
+            return ""
+        if symbolic and len(parts) == 1 and parts[0] in SYMBOLIC_HOTKEYS:
+            return SYMBOLIC_HOTKEYS[parts[0]]
+        return parts
+    if isinstance(raw, str):
+        if raw == " ":
+            return " "
+        val = raw.strip()
+        if not val:
+            return ""
+        return SYMBOLIC_HOTKEYS.get(val, val) if symbolic else val
+    return ""
+
+
 class TextInputError(RuntimeError):
     """Raised when exact text delivery cannot be guaranteed."""
 
@@ -120,6 +144,41 @@ class DesktopExecutor:
         win = fn() or {}
         addr = str(win.get("address") or "").strip()
         return addr or None
+
+    async def sync_after_focus(
+        self,
+        expected_addr: str | None = None,
+        *,
+        settle_ms: float = 40.0,
+    ) -> dict[str, Any]:
+        """Synchronize synthetic cursor & expected window after an intentional focus/workspace change."""
+        active: dict[str, Any] = {}
+        if self.client.hypr.available:
+            if expected_addr and settle_ms > 0:
+                deadline = monotonic_ms() + settle_ms
+                while True:
+                    cur = self._active_window_addr()
+                    if not cur or cur.lower() == expected_addr.lower() or monotonic_ms() >= deadline:
+                        break
+                    await asyncio.sleep(0.005)
+            pos_fn = getattr(self.client.hypr, "cursor_pos", None)
+            pos = pos_fn() if callable(pos_fn) else None
+            if pos is not None:
+                self.cursor_x, self.cursor_y = int(pos[0]), int(pos[1])
+                self.guard.mark_synthetic_cursor(self.cursor_x, self.cursor_y)
+                self._synced_cursor = True
+            win_fn = getattr(self.client.hypr, "active_window", None)
+            active = (win_fn() or {}) if callable(win_fn) else {}
+        win_addr = expected_addr or str(active.get("address") or "").strip() or None
+        self.guard.mark_synthetic_window(win_addr)
+        return {
+            "cursor": [self.cursor_x, self.cursor_y],
+            "active_window": (
+                {"address": active.get("address"), "class": active.get("class"), "title": active.get("title")}
+                if active
+                else None
+            ),
+        }
 
     async def _guard_check(self, kind: str = "pointer", *, check_focus: bool = False) -> None:
         if not self.guard.enabled:
@@ -266,8 +325,9 @@ class DesktopExecutor:
                     await asyncio.sleep(remaining)
 
     async def press_chord(self, keys: list[str] | str, hold_ms: float | None = None) -> None:
-        spec = "+".join(keys) if isinstance(keys, list) else keys
-        mods, main_code = parse_key_spec(spec)
+        mods, main_code = parse_key_spec(keys)
+        if not mods and main_code is None:
+            raise ValueError(f"Empty key/hotkey specification: {keys!r}")
         mod_mask = 0
         pressed_mods: list[int] = []
         try:
@@ -958,11 +1018,16 @@ class DesktopExecutor:
                 return {"ok": False, "status": "failed", "type": kind, "error": str(exc)}
         elif kind in ("press", "key"):
             await self._guard_check("keyboard")
-            await self.press_chord(str(cmd.get("key", "")), cmd.get("ms"))
+            chord = _resolve_chord_spec(cmd, symbolic=False)
+            if not chord:
+                return {"ok": False, "status": "failed", "type": kind, "error": f"{kind} requires non-empty 'key' or 'keys'"}
+            await self.press_chord(chord, cmd.get("ms"))
         elif kind == "hotkey":
             await self._guard_check("keyboard")
-            name = str(cmd.get("name") or cmd.get("key") or "")
-            await self.press_chord(SYMBOLIC_HOTKEYS.get(name, name))
+            chord = _resolve_chord_spec(cmd, symbolic=True)
+            if not chord:
+                return {"ok": False, "status": "failed", "type": kind, "error": "hotkey requires non-empty 'name', 'key', or 'keys'"}
+            await self.press_chord(chord, cmd.get("ms"))
         elif kind in ("hold", "release"):
             await self._run_hold_or_release(kind, cmd)
         elif kind in ("sleep", "wait"):
@@ -979,12 +1044,12 @@ class DesktopExecutor:
             )
             if out.get("ok"):
                 win_addr = out.get("address") or (out.get("window") or {}).get("address") or self._active_window_addr()
-                self.guard.mark_synthetic_window(win_addr)
+                await self.sync_after_focus(win_addr)
             return self._finish_action(t0, out)
         elif kind == "switch_workspace":
             out = self.client.hypr.switch_workspace(cmd.get("workspace", 1))
             if out.get("ok"):
-                self.guard.mark_synthetic_window(self._active_window_addr())
+                await self.sync_after_focus(None)
             return self._finish_action(t0, out)
         elif kind == "launch":
             return self._finish_action(t0, self.client.hypr.launch(str(cmd.get("command", ""))))
