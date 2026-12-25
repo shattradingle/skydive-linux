@@ -24,7 +24,7 @@ METRICS: tuple[tuple[str, str, str], ...] = (
     ("vlm_calls", "VLM / Planner Calls", "lower"),
     ("image_bytes", "Avg Image Bytes", "lower"),
     ("verified_rate", "Verified Completion Rate", "higher"),
-    ("verified_jobs_per_human_hour", "Verified Jobs / Human-Hour", "higher"),
+    ("verified_jobs_per_human_hour", "Verified Jobs / Hour (wall or ref)", "higher"),
 )
 
 

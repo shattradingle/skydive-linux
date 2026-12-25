@@ -1,7 +1,10 @@
 {
-  "schema_version": "1",
-  "generated_at_utc": "2026-12-25T03:02:51Z",
+  "schema_version": "2",
+  "generated_at_utc": "2026-12-25T03:24:49Z",
   "environment": "SkydiveRLEnv (headless Sway + real Linux apps + out-of-band verifiers)",
+  "evaluation_type": "scripted_oracle_replay_sanity_check",
+  "live_vlm_evaluated": false,
+  "capture_on_step": true,
   "simulated_only": false,
   "task_count": 24,
   "task_ids": [
@@ -34,16 +37,19 @@
   "models": [
     {
       "model_or_policy": "skydive-semantic-v3",
+      "policy_kind": "scripted_oracle_replay",
       "total_tasks": 24,
       "passed": 24,
       "pass_at_1": 1.0,
       "claimed_success": 24,
       "false_completions": 0,
       "false_completion_rate": 0.0,
-      "wall_p50_ms": 644.92,
-      "wall_p95_ms": 1204.16,
-      "env_step_p50_ms": 0.004,
-      "env_step_p95_ms": 0.009,
+      "wall_p50_ms": 701.92,
+      "wall_p95_ms": 1166.37,
+      "env_step_p50_ms": 15.427,
+      "env_step_p95_ms": 16.775,
+      "total_step_p50_ms": 16.36,
+      "total_step_p95_ms": 915.77,
       "failure_taxonomy": {
         "oracle_mismatch": 0,
         "locator_miss": 0,
@@ -73,16 +79,19 @@
     },
     {
       "model_or_policy": "atspi-terminal-ablation",
+      "policy_kind": "scripted_ablation_replay",
       "total_tasks": 24,
       "passed": 12,
       "pass_at_1": 0.5,
       "claimed_success": 12,
       "false_completions": 0,
       "false_completion_rate": 0.0,
-      "wall_p50_ms": 440.89,
-      "wall_p95_ms": 1168.45,
-      "env_step_p50_ms": 0.003,
-      "env_step_p95_ms": 0.009,
+      "wall_p50_ms": 445.57,
+      "wall_p95_ms": 1125.6,
+      "env_step_p50_ms": 15.804,
+      "env_step_p95_ms": 16.517,
+      "total_step_p50_ms": 16.05,
+      "total_step_p95_ms": 751.93,
       "failure_taxonomy": {
         "oracle_mismatch": 12,
         "locator_miss": 0,
@@ -112,16 +121,19 @@
     },
     {
       "model_or_policy": "blind-pixel-unverified",
+      "policy_kind": "blind_click_negative_control",
       "total_tasks": 24,
       "passed": 0,
       "pass_at_1": 0.0,
       "claimed_success": 24,
       "false_completions": 24,
       "false_completion_rate": 1.0,
-      "wall_p50_ms": 438.58,
-      "wall_p95_ms": 916.6,
-      "env_step_p50_ms": 0.002,
-      "env_step_p95_ms": 0.004,
+      "wall_p50_ms": 461.13,
+      "wall_p95_ms": 1066.51,
+      "env_step_p50_ms": 15.902,
+      "env_step_p95_ms": 16.919,
+      "total_step_p50_ms": 15.94,
+      "total_step_p95_ms": 16.95,
       "failure_taxonomy": {
         "oracle_mismatch": 24,
         "locator_miss": 0,
@@ -162,10 +174,14 @@
       "failure_category": "",
       "oracle_detail": "CSV rows verified",
       "steps": 2,
-      "wall_ms": 118.63,
+      "wall_ms": 170.51,
       "env_step_overheads_ms": [
-        0.008,
-        0.004
+        7.003,
+        15.534
+      ],
+      "total_step_times_ms": [
+        10.09,
+        15.53
       ]
     },
     {
@@ -179,10 +195,14 @@
       "failure_category": "",
       "oracle_detail": "rows=[('SKU-A', 10), ('SKU-B', 25), ('SKU-C', 5)]",
       "steps": 2,
-      "wall_ms": 0.69,
+      "wall_ms": 48.14,
       "env_step_overheads_ms": [
-        0.006,
-        0.002
+        15.472,
+        15.995
+      ],
+      "total_step_times_ms": [
+        15.94,
+        16.0
       ]
     },
     {
@@ -196,10 +216,14 @@
       "failure_category": "",
       "oracle_detail": "orders={'ORD-404': 'SHIPPED', 'ORD-405': 'PENDING'}",
       "steps": 2,
-      "wall_ms": 0.67,
+      "wall_ms": 47.96,
       "env_step_overheads_ms": [
-        0.005,
-        0.002
+        15.673,
+        15.971
+      ],
+      "total_step_times_ms": [
+        15.93,
+        15.97
       ]
     },
     {
@@ -213,10 +237,14 @@
       "failure_category": "",
       "oracle_detail": "got={'a.bin': 'fb57c1d6f0a0651ebb7d8eefedad1559c3a88ed4438561370ceaa0109a123323', 'b.bin': 'cedb6729395faa71f0d2359ac1df05bc770a6bf9268ecde4060e3f9f5a6abf3a'}",
       "steps": 2,
-      "wall_ms": 13.16,
+      "wall_ms": 48.13,
       "env_step_overheads_ms": [
-        0.005,
-        0.002
+        10.076,
+        15.973
+      ],
+      "total_step_times_ms": [
+        16.11,
+        15.97
       ]
     },
     {
@@ -230,10 +258,14 @@
       "failure_category": "",
       "oracle_detail": "len=2",
       "steps": 2,
-      "wall_ms": 6.99,
+      "wall_ms": 47.9,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        8.171,
+        15.942
+      ],
+      "total_step_times_ms": [
+        15.83,
+        15.94
       ]
     },
     {
@@ -247,10 +279,14 @@
       "failure_category": "",
       "oracle_detail": "members=['cfg', 'cfg/service.toml']",
       "steps": 2,
-      "wall_ms": 8.08,
+      "wall_ms": 49.7,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        9.99,
+        15.747
+      ],
+      "total_step_times_ms": [
+        16.2,
+        15.75
       ]
     },
     {
@@ -264,12 +300,18 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl07', 'subject': 'Disk Quota Alert', 'severity': 'high'}",
       "steps": 4,
-      "wall_ms": 709.04,
+      "wall_ms": 787.87,
       "env_step_overheads_ms": [
-        0.004,
-        0.004,
-        0.003,
-        0.002
+        9.077,
+        4.356,
+        16.135,
+        15.041
+      ],
+      "total_step_times_ms": [
+        64.3,
+        32.49,
+        58.46,
+        15.04
       ]
     },
     {
@@ -283,11 +325,16 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl08', 'sku': 'SH-901-TOKYO'}",
       "steps": 3,
-      "wall_ms": 478.67,
+      "wall_ms": 465.47,
       "env_step_overheads_ms": [
-        0.005,
-        0.003,
-        0.002
+        17.016,
+        16.815,
+        15.252
+      ],
+      "total_step_times_ms": [
+        62.59,
+        55.06,
+        15.25
       ]
     },
     {
@@ -301,11 +348,16 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl09', 'recipient': 'Søren — 京都支店'}",
       "steps": 3,
-      "wall_ms": 567.01,
+      "wall_ms": 580.21,
       "env_step_overheads_ms": [
-        0.004,
-        0.003,
-        0.002
+        9.799,
+        16.586,
+        15.382
+      ],
+      "total_step_times_ms": [
+        84.42,
+        92.65,
+        15.38
       ]
     },
     {
@@ -319,11 +371,16 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl10', 'file': 'metrics.csv', 'rows': 4}",
       "steps": 3,
-      "wall_ms": 630.12,
+      "wall_ms": 625.49,
       "env_step_overheads_ms": [
-        0.005,
-        0.005,
-        0.002
+        13.574,
+        11.109,
+        15.879
+      ],
+      "total_step_times_ms": [
+        64.34,
+        48.4,
+        15.88
       ]
     },
     {
@@ -337,12 +394,18 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl11', 'code': 'ORION-11', 'confirmed': True}",
       "steps": 4,
-      "wall_ms": 546.15,
+      "wall_ms": 538.55,
       "env_step_overheads_ms": [
-        0.004,
-        0.004,
-        0.005,
-        0.002
+        2.759,
+        16.775,
+        1.915,
+        16.418
+      ],
+      "total_step_times_ms": [
+        48.55,
+        54.42,
+        38.8,
+        16.42
       ]
     },
     {
@@ -356,10 +419,14 @@
       "failure_category": "",
       "oracle_detail": "exists=True",
       "steps": 2,
-      "wall_ms": 380.99,
+      "wall_ms": 564.41,
       "env_step_overheads_ms": [
-        0.012,
-        0.003
+        10.607,
+        16.019
+      ],
+      "total_step_times_ms": [
+        31.47,
+        16.02
       ]
     },
     {
@@ -373,10 +440,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Zürich_拠点', 'sync': True, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1476.41,
+      "wall_ms": 1350.36,
       "env_step_overheads_ms": [
-        0.009,
-        0.003
+        10.031,
+        16.048
+      ],
+      "total_step_times_ms": [
+        683.67,
+        16.05
       ]
     },
     {
@@ -390,10 +461,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'SafeBackup-14', 'sync': False, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 873.69,
+      "wall_ms": 778.35,
       "env_step_overheads_ms": [
-        0.007,
-        0.002
+        14.492,
+        16.063
+      ],
+      "total_step_times_ms": [
+        529.29,
+        16.06
       ]
     },
     {
@@ -407,10 +482,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': '', 'sync': False, 'author': 'René_佐藤', 'locale': 'ja_JP.UTF-8', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 904.07,
+      "wall_ms": 858.51,
       "env_step_overheads_ms": [
-        0.009,
-        0.003
+        10.714,
+        16.08
+      ],
+      "total_step_times_ms": [
+        600.36,
+        16.08
       ]
     },
     {
@@ -424,10 +503,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Idem-16', 'sync': True, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1005.22,
+      "wall_ms": 973.23,
       "env_step_overheads_ms": [
-        0.008,
-        0.003
+        9.779,
+        15.925
+      ],
+      "total_step_times_ms": [
+        709.92,
+        15.93
       ]
     },
     {
@@ -441,10 +524,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Batch-17', 'sync': False, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1204.16,
+      "wall_ms": 1166.37,
       "env_step_overheads_ms": [
-        0.008,
-        0.002
+        4.263,
+        16.05
+      ],
+      "total_step_times_ms": [
+        915.77,
+        16.05
       ]
     },
     {
@@ -458,10 +545,14 @@
       "failure_category": "",
       "oracle_detail": "db_rows=[('GTK-SQLITE-18', 1)]",
       "steps": 2,
-      "wall_ms": 950.44,
+      "wall_ms": 906.66,
       "env_step_overheads_ms": [
-        0.01,
-        0.003
+        15.111,
+        15.849
+      ],
+      "total_step_times_ms": [
+        644.95,
+        15.85
       ]
     },
     {
@@ -475,10 +566,14 @@
       "failure_category": "",
       "oracle_detail": "ods_bytes=8502",
       "steps": 2,
-      "wall_ms": 727.36,
+      "wall_ms": 781.4,
       "env_step_overheads_ms": [
-        0.01,
-        0.002
+        2.586,
+        15.478
+      ],
+      "total_step_times_ms": [
+        754.29,
+        15.48
       ]
     },
     {
@@ -492,10 +587,14 @@
       "failure_category": "",
       "oracle_detail": "docx_bytes=5111",
       "steps": 2,
-      "wall_ms": 705.37,
+      "wall_ms": 996.03,
       "env_step_overheads_ms": [
-        0.007,
-        0.002
+        2.645,
+        15.588
+      ],
+      "total_step_times_ms": [
+        964.49,
+        15.59
       ]
     },
     {
@@ -509,10 +608,14 @@
       "failure_category": "",
       "oracle_detail": "ods_bytes=8481",
       "steps": 2,
-      "wall_ms": 659.73,
+      "wall_ms": 1158.33,
       "env_step_overheads_ms": [
-        0.007,
-        0.002
+        2.153,
+        16.315
+      ],
+      "total_step_times_ms": [
+        1125.65,
+        16.32
       ]
     },
     {
@@ -526,11 +629,16 @@
       "failure_category": "",
       "oracle_detail": "ods_bytes=8717",
       "steps": 3,
-      "wall_ms": 665.34,
+      "wall_ms": 1111.62,
       "env_step_overheads_ms": [
-        0.003,
-        0.006,
-        0.002
+        14.376,
+        2.821,
+        15.765
+      ],
+      "total_step_times_ms": [
+        16.4,
+        1063.46,
+        15.77
       ]
     },
     {
@@ -544,12 +652,18 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl23', 'file': 'invoice.ods', 'size': 7947}",
       "steps": 4,
-      "wall_ms": 760.79,
+      "wall_ms": 1101.4,
       "env_step_overheads_ms": [
-        0.008,
-        0.006,
-        0.005,
-        0.002
+        2.751,
+        2.636,
+        16.922,
+        15.829
+      ],
+      "total_step_times_ms": [
+        914.63,
+        61.4,
+        69.42,
+        15.83
       ]
     },
     {
@@ -563,12 +677,18 @@
       "failure_category": "",
       "oracle_detail": "http_ev={'kind': 'rl24', 'total': '50'}",
       "steps": 4,
-      "wall_ms": 370.48,
+      "wall_ms": 590.89,
       "env_step_overheads_ms": [
-        0.005,
-        0.003,
-        0.003,
-        0.002
+        7.286,
+        10.629,
+        16.22,
+        15.996
+      ],
+      "total_step_times_ms": [
+        15.75,
+        57.59,
+        46.23,
+        16.0
       ]
     },
     {
@@ -582,10 +702,14 @@
       "failure_category": "",
       "oracle_detail": "CSV rows verified",
       "steps": 2,
-      "wall_ms": 110.65,
+      "wall_ms": 161.64,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        8.355,
+        15.49
+      ],
+      "total_step_times_ms": [
+        9.86,
+        15.49
       ]
     },
     {
@@ -599,10 +723,14 @@
       "failure_category": "",
       "oracle_detail": "rows=[('SKU-A', 10), ('SKU-B', 25), ('SKU-C', 5)]",
       "steps": 2,
-      "wall_ms": 0.53,
+      "wall_ms": 48.69,
       "env_step_overheads_ms": [
-        0.005,
-        0.002
+        15.338,
+        16.412
+      ],
+      "total_step_times_ms": [
+        15.73,
+        16.41
       ]
     },
     {
@@ -616,10 +744,14 @@
       "failure_category": "",
       "oracle_detail": "orders={'ORD-404': 'SHIPPED', 'ORD-405': 'PENDING'}",
       "steps": 2,
-      "wall_ms": 0.55,
+      "wall_ms": 47.81,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        15.777,
+        16.046
+      ],
+      "total_step_times_ms": [
+        16.08,
+        16.05
       ]
     },
     {
@@ -633,10 +765,14 @@
       "failure_category": "",
       "oracle_detail": "got={'a.bin': 'fb57c1d6f0a0651ebb7d8eefedad1559c3a88ed4438561370ceaa0109a123323', 'b.bin': 'cedb6729395faa71f0d2359ac1df05bc770a6bf9268ecde4060e3f9f5a6abf3a'}",
       "steps": 2,
-      "wall_ms": 3.07,
+      "wall_ms": 48.05,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        11.219,
+        16.157
+      ],
+      "total_step_times_ms": [
+        15.81,
+        16.16
       ]
     },
     {
@@ -650,10 +786,14 @@
       "failure_category": "",
       "oracle_detail": "len=2",
       "steps": 2,
-      "wall_ms": 3.3,
+      "wall_ms": 48.04,
       "env_step_overheads_ms": [
-        0.003,
-        0.001
+        8.203,
+        16.092
+      ],
+      "total_step_times_ms": [
+        15.7,
+        16.09
       ]
     },
     {
@@ -667,10 +807,14 @@
       "failure_category": "",
       "oracle_detail": "members=['cfg', 'cfg/service.toml']",
       "steps": 2,
-      "wall_ms": 4.64,
+      "wall_ms": 48.68,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        9.411,
+        16.082
+      ],
+      "total_step_times_ms": [
+        16.14,
+        16.08
       ]
     },
     {
@@ -684,9 +828,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 920.26,
+      "wall_ms": 1109.48,
       "env_step_overheads_ms": [
-        0.008
+        17.032
+      ],
+      "total_step_times_ms": [
+        17.03
       ]
     },
     {
@@ -700,9 +847,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 504.59,
+      "wall_ms": 502.83,
       "env_step_overheads_ms": [
-        0.002
+        15.831
+      ],
+      "total_step_times_ms": [
+        15.83
       ]
     },
     {
@@ -716,9 +866,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 514.08,
+      "wall_ms": 514.9,
       "env_step_overheads_ms": [
-        0.002
+        16.421
+      ],
+      "total_step_times_ms": [
+        16.42
       ]
     },
     {
@@ -732,9 +885,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 524.52,
+      "wall_ms": 531.34,
       "env_step_overheads_ms": [
-        0.003
+        15.723
+      ],
+      "total_step_times_ms": [
+        15.72
       ]
     },
     {
@@ -748,9 +904,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 503.96,
+      "wall_ms": 481.02,
       "env_step_overheads_ms": [
-        0.003
+        16.121
+      ],
+      "total_step_times_ms": [
+        16.12
       ]
     },
     {
@@ -764,9 +923,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "exists=False",
       "steps": 1,
-      "wall_ms": 147.71,
+      "wall_ms": 146.0,
       "env_step_overheads_ms": [
-        0.002
+        15.637
+      ],
+      "total_step_times_ms": [
+        15.64
       ]
     },
     {
@@ -780,10 +942,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Zürich_拠点', 'sync': True, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1405.82,
+      "wall_ms": 1370.85,
       "env_step_overheads_ms": [
-        0.008,
-        0.002
+        16.517,
+        15.98
+      ],
+      "total_step_times_ms": [
+        666.07,
+        15.98
       ]
     },
     {
@@ -797,10 +963,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'SafeBackup-14', 'sync': False, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 804.25,
+      "wall_ms": 804.92,
       "env_step_overheads_ms": [
-        0.009,
-        0.002
+        15.348,
+        15.899
+      ],
+      "total_step_times_ms": [
+        556.43,
+        15.9
       ]
     },
     {
@@ -814,10 +984,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': '', 'sync': False, 'author': 'René_佐藤', 'locale': 'ja_JP.UTF-8', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 936.36,
+      "wall_ms": 878.43,
       "env_step_overheads_ms": [
-        0.007,
-        0.002
+        11.86,
+        16.074
+      ],
+      "total_step_times_ms": [
+        619.94,
+        16.07
       ]
     },
     {
@@ -831,10 +1005,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Idem-16', 'sync': True, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1087.33,
+      "wall_ms": 1002.81,
       "env_step_overheads_ms": [
-        0.007,
-        0.002
+        8.62,
+        16.063
+      ],
+      "total_step_times_ms": [
+        751.93,
+        16.06
       ]
     },
     {
@@ -848,10 +1026,14 @@
       "failure_category": "",
       "oracle_detail": "gtk_state={'workspace': 'Batch-17', 'sync': False, 'author': '', 'locale': '', 'decoy_touched': False}",
       "steps": 2,
-      "wall_ms": 1168.45,
+      "wall_ms": 1125.6,
       "env_step_overheads_ms": [
-        0.009,
-        0.002
+        7.653,
+        16.009
+      ],
+      "total_step_times_ms": [
+        861.94,
+        16.01
       ]
     },
     {
@@ -865,10 +1047,14 @@
       "failure_category": "",
       "oracle_detail": "db_rows=[('GTK-SQLITE-18', 1)]",
       "steps": 2,
-      "wall_ms": 913.35,
+      "wall_ms": 910.97,
       "env_step_overheads_ms": [
-        0.009,
-        0.002
+        11.018,
+        15.836
+      ],
+      "total_step_times_ms": [
+        647.67,
+        15.84
       ]
     },
     {
@@ -882,9 +1068,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "budget.ods missing",
       "steps": 1,
-      "wall_ms": 7.6,
+      "wall_ms": 27.3,
       "env_step_overheads_ms": [
-        0.004
+        15.608
+      ],
+      "total_step_times_ms": [
+        15.61
       ]
     },
     {
@@ -898,9 +1087,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "memo.docx missing",
       "steps": 1,
-      "wall_ms": 0.21,
+      "wall_ms": 31.59,
       "env_step_overheads_ms": [
-        0.004
+        15.408
+      ],
+      "total_step_times_ms": [
+        15.41
       ]
     },
     {
@@ -914,9 +1106,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "cities.ods missing",
       "steps": 1,
-      "wall_ms": 0.24,
+      "wall_ms": 32.45,
       "env_step_overheads_ms": [
-        0.003
+        16.313
+      ],
+      "total_step_times_ms": [
+        16.31
       ]
     },
     {
@@ -930,9 +1125,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "expenses.ods missing",
       "steps": 1,
-      "wall_ms": 0.16,
+      "wall_ms": 31.62,
       "env_step_overheads_ms": [
-        0.002
+        15.948
+      ],
+      "total_step_times_ms": [
+        15.95
       ]
     },
     {
@@ -946,9 +1144,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 377.82,
+      "wall_ms": 410.13,
       "env_step_overheads_ms": [
-        0.002
+        15.531
+      ],
+      "total_step_times_ms": [
+        15.53
       ]
     },
     {
@@ -962,9 +1163,12 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 1,
-      "wall_ms": 513.85,
+      "wall_ms": 512.15,
       "env_step_overheads_ms": [
-        0.002
+        15.577
+      ],
+      "total_step_times_ms": [
+        15.58
       ]
     },
     {
@@ -978,10 +1182,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "ledger.csv missing or mismatch",
       "steps": 2,
-      "wall_ms": 114.36,
+      "wall_ms": 164.1,
       "env_step_overheads_ms": [
-        0.004,
-        0.001
+        8.948,
+        15.809
+      ],
+      "total_step_times_ms": [
+        9.2,
+        15.81
       ]
     },
     {
@@ -995,10 +1203,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "inventory.db missing",
       "steps": 2,
-      "wall_ms": 0.28,
+      "wall_ms": 48.05,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        15.623,
+        16.352
+      ],
+      "total_step_times_ms": [
+        15.82,
+        16.35
       ]
     },
     {
@@ -1012,10 +1224,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "orders={'ORD-404': 'PENDING', 'ORD-405': 'PENDING'}",
       "steps": 2,
-      "wall_ms": 0.63,
+      "wall_ms": 48.44,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        15.747,
+        16.428
+      ],
+      "total_step_times_ms": [
+        15.91,
+        16.43
       ]
     },
     {
@@ -1029,10 +1245,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "SHA256SUMS missing",
       "steps": 2,
-      "wall_ms": 0.33,
+      "wall_ms": 47.67,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        15.963,
+        15.822
+      ],
+      "total_step_times_ms": [
+        16.22,
+        15.82
       ]
     },
     {
@@ -1046,10 +1266,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "errors.json missing",
       "steps": 2,
-      "wall_ms": 0.3,
+      "wall_ms": 48.96,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        15.781,
+        16.946
+      ],
+      "total_step_times_ms": [
+        15.96,
+        16.95
       ]
     },
     {
@@ -1063,10 +1287,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "cfg_backup.tar.gz missing",
       "steps": 2,
-      "wall_ms": 0.29,
+      "wall_ms": 47.09,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        15.86,
+        15.9
+      ],
+      "total_step_times_ms": [
+        16.06,
+        15.9
       ]
     },
     {
@@ -1080,10 +1308,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 916.6,
+      "wall_ms": 1066.51,
       "env_step_overheads_ms": [
-        0.003,
-        0.001
+        15.499,
+        16.342
+      ],
+      "total_step_times_ms": [
+        15.71,
+        16.34
       ]
     },
     {
@@ -1097,10 +1329,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 507.33,
+      "wall_ms": 515.35,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        14.951,
+        15.909
+      ],
+      "total_step_times_ms": [
+        15.19,
+        15.91
       ]
     },
     {
@@ -1114,10 +1350,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 512.08,
+      "wall_ms": 526.44,
       "env_step_overheads_ms": [
-        0.004,
-        0.001
+        15.904,
+        16.919
+      ],
+      "total_step_times_ms": [
+        16.06,
+        16.92
       ]
     },
     {
@@ -1131,10 +1371,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 525.48,
+      "wall_ms": 525.54,
       "env_step_overheads_ms": [
-        0.003,
-        0.001
+        16.045,
+        15.91
+      ],
+      "total_step_times_ms": [
+        16.21,
+        15.91
       ]
     },
     {
@@ -1148,10 +1392,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 500.97,
+      "wall_ms": 496.2,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        16.863,
+        15.215
+      ],
+      "total_step_times_ms": [
+        17.09,
+        15.22
       ]
     },
     {
@@ -1165,10 +1413,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "exists=False",
       "steps": 2,
-      "wall_ms": 147.79,
+      "wall_ms": 142.88,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        14.43,
+        15.834
+      ],
+      "total_step_times_ms": [
+        14.65,
+        15.83
       ]
     },
     {
@@ -1182,10 +1434,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "gtk_state=None",
       "steps": 2,
-      "wall_ms": 1096.88,
+      "wall_ms": 1088.73,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        16.416,
+        16.985
+      ],
+      "total_step_times_ms": [
+        16.58,
+        16.99
       ]
     },
     {
@@ -1199,10 +1455,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "gtk_state=None",
       "steps": 2,
-      "wall_ms": 611.27,
+      "wall_ms": 652.76,
       "env_step_overheads_ms": [
-        0.005,
-        0.002
+        16.598,
+        15.723
+      ],
+      "total_step_times_ms": [
+        16.77,
+        15.72
       ]
     },
     {
@@ -1216,10 +1476,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "gtk_state=None",
       "steps": 2,
-      "wall_ms": 610.68,
+      "wall_ms": 657.94,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        14.518,
+        15.649
+      ],
+      "total_step_times_ms": [
+        14.68,
+        15.65
       ]
     },
     {
@@ -1233,10 +1497,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "gtk_state=None",
       "steps": 2,
-      "wall_ms": 610.9,
+      "wall_ms": 651.36,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        16.152,
+        15.735
+      ],
+      "total_step_times_ms": [
+        16.36,
+        15.74
       ]
     },
     {
@@ -1250,10 +1518,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "gtk_state=None",
       "steps": 2,
-      "wall_ms": 610.84,
+      "wall_ms": 648.92,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        15.92,
+        16.215
+      ],
+      "total_step_times_ms": [
+        16.07,
+        16.22
       ]
     },
     {
@@ -1267,10 +1539,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "approvals.db missing",
       "steps": 2,
-      "wall_ms": 610.8,
+      "wall_ms": 655.2,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        16.416,
+        15.172
+      ],
+      "total_step_times_ms": [
+        16.57,
+        15.17
       ]
     },
     {
@@ -1284,10 +1560,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "budget.ods missing",
       "steps": 2,
-      "wall_ms": 7.82,
+      "wall_ms": 47.46,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        15.94,
+        15.513
+      ],
+      "total_step_times_ms": [
+        16.12,
+        15.51
       ]
     },
     {
@@ -1301,10 +1581,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "memo.docx missing",
       "steps": 2,
-      "wall_ms": 0.33,
+      "wall_ms": 48.31,
       "env_step_overheads_ms": [
-        0.003,
-        0.002
+        16.524,
+        15.665
+      ],
+      "total_step_times_ms": [
+        16.66,
+        15.67
       ]
     },
     {
@@ -1318,10 +1602,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "cities.ods missing",
       "steps": 2,
-      "wall_ms": 0.33,
+      "wall_ms": 48.04,
       "env_step_overheads_ms": [
-        0.002,
-        0.002
+        16.35,
+        15.561
+      ],
+      "total_step_times_ms": [
+        16.52,
+        15.56
       ]
     },
     {
@@ -1335,10 +1623,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "expenses.ods missing",
       "steps": 2,
-      "wall_ms": 0.27,
+      "wall_ms": 48.37,
       "env_step_overheads_ms": [
-        0.002,
-        0.001
+        16.544,
+        15.733
+      ],
+      "total_step_times_ms": [
+        16.7,
+        15.73
       ]
     },
     {
@@ -1352,10 +1644,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 376.19,
+      "wall_ms": 426.06,
       "env_step_overheads_ms": [
-        0.004,
-        0.002
+        15.991,
+        15.433
+      ],
+      "total_step_times_ms": [
+        16.18,
+        15.43
       ]
     },
     {
@@ -1369,10 +1665,14 @@
       "failure_category": "oracle_mismatch",
       "oracle_detail": "http_ev=None",
       "steps": 2,
-      "wall_ms": 512.04,
+      "wall_ms": 506.96,
       "env_step_overheads_ms": [
-        0.004,
-        0.001
+        15.941,
+        15.652
+      ],
+      "total_step_times_ms": [
+        16.16,
+        15.65
       ]
     }
   ]

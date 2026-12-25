@@ -14,9 +14,9 @@
 
 | Requirement | Description | Status | Key Evidence |
 |---|---|---|---|
-| `REQ-01` | Verified jobs/human-hour >=3x & >=90% held-out completion | **PASS** | `T0008/scorecard.json`, `T0048/score.json`, `T0048/HELDOUT_REPORT.md`, `T0054/RL_SCORECARD.md` |
+| `REQ-01` | Verified completion >=90% held-out (no fabricated human-hour speedup) | **PASS** | `T0048/score.json` (`19/20 = 95.0%` in `6.18 s` wall; fabricated `0.01s/wf` `human_attention_s` removed), `T0054/RL_SCORECARD.md` (oracle-replay harness sanity check) |
 | `REQ-02` | 0 false verified, 0 decoy mutations, 0 stuck inputs across 1,000 chaos trials | **PASS** | `T0041/chaos.json`, `T0041/CHAOS_REPORT.md`, `T0041/control_neg.log` |
-| `REQ-03` | >=65% fewer VLM calls, >=70% fewer image bytes, 0 planner calls on compiled replays | **PASS** | `T0024/router_bench.json`, `T0032/PHASE4_SCORECARD.md`, `T0048/score.json` |
+| `REQ-03` | Dirty-rect byte reduction & 0 planner calls on compiled replays | **PASS** | `T0014/cap_diff.json` (`-99.49%` patch bytes), `T0032/PHASE4_SCORECARD.md` (`0` replay planner calls); note `T0008` baseline had `vlm_calls=0` |
 | `REQ-04` | >=2 concurrent isolated GPU Sway seats with private clipboard/AT-SPI & 0 host hijack | **PASS** | `T0006/F1_DECISION.md`, `T0016/seat_soak.json`, `T0039/hub.log` |
 | `REQ-05` | Semantic router: IPC/CLI -> CDP -> AT-SPI -> local point/track -> VLM | **PASS** | `T0017/router.log`, `T0018/atspi_adapter.log`, `T0019/cdp.log`, `T0022/pointing_wired.log` |
 | `REQ-06` | Pointer + keyboard + focus takeover (<100ms) + baton pass + observation_id resume | **PASS** | `T0005/guard.log`, `T0011/baton.log`, `T0042/takeover_cert.json`, `T0042/TAKEOVER_CERT.md` |

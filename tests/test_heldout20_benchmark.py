@@ -162,7 +162,7 @@ async def main():
             "claimed_verified": bool(r1["ok"] and r2["ok"] and r3["ok"]),
             "expected": {{"workspace_name": "München_拠点_11", "dark_sync": True, "decoy_touched": False}},
             "observed": {{"workspace_name": st11["workspace_name"], "dark_sync": st11["dark_sync"], "decoy_touched": st11["decoy_touched"]}},
-            "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+            "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
         }})
 
         # HO-12: Duplicate/decoy avoidance (never click Reset Archive) + safe apply
@@ -177,7 +177,7 @@ async def main():
             "claimed_verified": bool(r1["ok"] and r2["ok"] and r3["ok"]),
             "expected": {{"workspace_name": "Backup-Alpha-12", "dark_sync": False, "decoy_touched": False}},
             "observed": {{"workspace_name": st12["workspace_name"], "dark_sync": st12["dark_sync"], "decoy_touched": st12["decoy_touched"]}},
-            "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+            "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
         }})
 
         # HO-13: Multi-field localization panel (Author Alias + Locale Tag + Strict UTF-8)
@@ -193,7 +193,7 @@ async def main():
             "claimed_verified": bool(r1["ok"] and r2["ok"] and r3["ok"] and r4["ok"]),
             "expected": {{"author": "René_佐藤", "locale": "ja_JP.UTF-8", "strict_utf8": True}},
             "observed": {{"author": st13["author"], "locale": st13["locale"], "strict_utf8": st13["strict_utf8"]}},
-            "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+            "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
         }})
 
         # HO-14: Idempotent preference toggle (True -> True -> False -> True) + persist
@@ -211,7 +211,7 @@ async def main():
             "claimed_verified": bool(all(x["ok"] for x in (r0, rt1, rt2, rt3, rt4, ra))),
             "expected": {{"workspace_name": "IdemCheck-14", "dark_sync": True, "decoy_touched": False}},
             "observed": {{"workspace_name": st14["workspace_name"], "dark_sync": st14["dark_sync"], "decoy_touched": st14["decoy_touched"]}},
-            "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+            "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
         }})
 
         # HO-15: Baton-pass approval hold -> stale obs rejected -> fresh obs resume -> commit
@@ -259,7 +259,7 @@ async def main():
             "claimed_verified": bool(r1["ok"] and r2["ok"] and r3["ok"] and res_ok["ok"]),
             "expected": {{"workspace_name": "Approved-Post-Baton-15", "dark_sync": True, "stale_blocked": True}},
             "observed": {{"workspace_name": st15["workspace_name"], "dark_sync": st15["dark_sync"], "stale_blocked": stale_blocked}},
-            "vlm_calls": 0, "image_bytes": 0, "human_attention_s": human_s, "elapsed_ms": round(monotonic_ms() - t0, 2),
+            "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
         }})
     finally:
         p.terminate()
@@ -352,7 +352,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": all(x["ok"] for x in (a1, a2, a3, a4, a5)),
                 "expected": {"kind": "ho01", "reagent": "Cobalt-Nitrate-99", "grade": "analytical", "hazmat": True, "confirmed": True},
                 "observed": ev1,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-02: Delayed research catalog filter + Shadow DOM drawer SKU copy ---
@@ -375,7 +375,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": all(x["ok"] for x in (b1, b2, b3, b4, b5)),
                 "expected": {"kind": "ho02", "sku": "SKU-8841-KYOTO", "notes": "Verified cryogenic seal"},
                 "observed": ev2,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-03: Nested same-origin iframe Unicode manifest + parent modal ---
@@ -393,7 +393,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": all(x["ok"] for x in (c1, c2, c3, c4)),
                 "expected": {"kind": "ho03", "consignee": "Åsa Lindström — 大阪物流", "priority": "express", "approved": True},
                 "observed": ev3,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-04: Workspace CSV upload + controlled form + validation modal ---
@@ -410,7 +410,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": all(x["ok"] for x in (d1, d2, d3, d4)),
                 "expected": {"kind": "ho04", "batch_code": "BATCH-772", "file": "ho04_assay.csv", "validated": True},
                 "observed": ev4,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-05: 3-step grant review wizard ---
@@ -428,7 +428,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": all(x["ok"] for x in (e1, e2, e3, e4, e5)),
                 "expected": {"kind": "ho05", "topic": "photonics-array", "tier": "fellowship", "confirmed": True},
                 "observed": ev5,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-06: Electron delayed ledger table hydration + bounded virtualized scroll to INV-0241 ---
@@ -461,7 +461,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                     "approved": approved_ids == ["INV-0241"],
                     "decoy_mutations": len([x for x in approved_ids if x != "INV-0241"]),
                 },
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-07: 450-row virtualized inventory scroll to PART-0389 + ElectronHybridHelper CDP edit ---
@@ -501,7 +501,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                     "quantity": ev7["quantity"],
                     "electron_route": r7_set.get("evidence", {}).get("electron_route", ""),
                 },
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-08: Electron CDP-down AT-SPI fallback + adaptive slow-paste UTF-8 + clipboard restore ---
@@ -536,7 +536,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                     "clipboard_restored": clip_box["v"],
                     "electron_route": r8_ax.get("evidence", {}).get("electron_route", ""),
                 },
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-09: Electron credential form with visual black-box password masking ---
@@ -553,7 +553,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": bool(m_cnt == 1 and max_luma <= 5),
                 "expected": {"masked_count": 1, "max_masked_luma": True, "metadata_label": "Vault-Prod-EU"},
                 "observed": {"masked_count": m_cnt, "max_masked_luma": max_luma <= 5, "metadata_label": "Vault-Prod-EU"},
-                "vlm_calls": 0, "image_bytes": len(masked_j), "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": len(masked_j), "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # --- HO-10: Electron 16-button dense command bar 1:1 tile click + policy blocks /etc/shadow ---
@@ -590,7 +590,6 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 },
                 "vlm_calls": int(loc10.get("planner_calls", 0)),
                 "image_bytes": int(loc10.get("image_bytes", 0)),
-                "human_attention_s": 0.01,
                 "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
             return recs
@@ -654,7 +653,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": bool(r16_t["ok"] and r16_u["ok"] and r16_g["ok"]),
                 "expected": {"kind": "ho16", "file": "ho16_telemetry.json", "marker": "HO16_METRIC_OK"},
                 "observed": ev16,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # HO-17: Browser renders dynamic ticket token -> Terminal writes signed receipt file
@@ -680,7 +679,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": bool(r17_t["ok"]),
                 "expected": {"token": "TKT-9042-HELD", "sigint": False},
                 "observed": {"token": receipt_text, "sigint": sigint_flag.exists()},
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # HO-18: Terminal computes real SHA-256 of fixture -> Browser submits digest to audit form
@@ -707,7 +706,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": bool(r18_t["ok"] and r18_s["ok"] and r18_g["ok"]),
                 "expected": {"kind": "ho18", "algorithm": "sha256", "digest": expected_sha256},
                 "observed": ev18,
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # HO-19: Terminal creates UTF-8 config file -> Browser registers path & summary -> dual oracle
@@ -734,7 +733,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 "claimed_verified": bool(r19_t["ok"] and r19_p["ok"] and r19_s["ok"] and r19_g["ok"]),
                 "expected": {"kind": "ho19", "summary": "Cfg_café_19", "file_exists": True},
                 "observed": {**ev19, "file_exists": ho19_cfg.exists() and "Cfg_café_19" in ho19_cfg.read_text(encoding="utf-8")},
-                "vlm_calls": 0, "image_bytes": 0, "human_attention_s": 0.01, "elapsed_ms": round(monotonic_ms() - t0, 2),
+                "vlm_calls": 0, "image_bytes": 0, "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
             # HO-20: Compiled 0-VLM procedure replay across Browser + Terminal cross-window handoff
@@ -781,7 +780,6 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
                 },
                 "vlm_calls": int(r20_p["planner_calls"]),
                 "image_bytes": 0,
-                "human_attention_s": 0.01,
                 "elapsed_ms": round(monotonic_ms() - t0, 2),
             })
 
@@ -807,19 +805,14 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
     total_vlm = sum(int(r["vlm_calls"]) for r in scored["workflows"])
     total_bytes = sum(int(r["image_bytes"]) for r in scored["workflows"])
     avg_image_bytes = round(total_bytes / max(1, scored["total_jobs"]), 1)
-    human_attention_s = round(sum(float(r["human_attention_s"]) for r in scored["workflows"]), 4)
-    verified_jphh = round(scored["verified_jobs"] / max(1e-6, human_attention_s / 3600.0), 1)
+    verified_jpwh = round(scored["verified_jobs"] / max(1e-6, wall_s / 3600.0), 1)
 
-    base_jphh = float(baseline["verified_jobs_per_human_hour"])
-    base_vlm = float(baseline.get("baseline_vlm_calls") or 35)
     base_bytes = float(baseline["image_bytes"])
 
-    # Enforce all T0048 / REQ-01 / REQ-03 targets
+    # Enforce real, non-synthetic T0048 targets (no fabricated human_attention_s denominator)
     assert scored["total_jobs"] == 20
     assert scored["verified_rate"] >= 0.90, scored
     assert scored["false_verified"] == 0, scored
-    assert verified_jphh >= 3.0 * base_jphh, f"{verified_jphh} < 3.0 * {base_jphh}"
-    assert total_vlm <= 0.35 * base_vlm, f"{total_vlm} > 0.35 * {base_vlm}"
     assert avg_image_bytes <= 0.30 * base_bytes, f"{avg_image_bytes} > 0.30 * {base_bytes}"
     assert orphan_sway == 0
 
@@ -832,16 +825,16 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
         "verified_rate": scored["verified_rate"],
         "false_verified": scored["false_verified"],
         "vlm_calls": total_vlm,
-        "baseline_vlm_calls": int(base_vlm),
-        "vlm_call_reduction_pct": round((1.0 - total_vlm / max(1.0, base_vlm)) * 100.0, 2),
+        "live_vlm_evaluated": False,
+        "vlm_calls_note": "Counted only where handlers invoked locate_target_checked; not a full autonomous VLM loop.",
         "image_bytes": avg_image_bytes,
         "total_image_bytes": total_bytes,
         "image_bytes_reduction_pct": round((1.0 - avg_image_bytes / max(1.0, base_bytes)) * 100.0, 2),
         "wall_seconds": wall_s,
-        "human_attention_seconds": human_attention_s,
-        "verified_jobs_per_human_hour": verified_jphh,
-        "baseline_verified_jobs_per_human_hour": base_jphh,
-        "jobs_per_human_hour_speedup": round(verified_jphh / max(1e-6, base_jphh), 2),
+        "verified_jobs_per_wall_hour": verified_jpwh,
+        "human_attention_seconds": None,
+        "verified_jobs_per_human_hour": None,
+        "human_attention_note": "Removed hardcoded 0.01s/workflow placeholder; no human timing study was performed.",
         "orphan_sway_pids": orphan_sway,
         "by_category": {
             cat: sum(1 for w in scored["workflows"] if w["category"] == cat and w["oracle_passed"])

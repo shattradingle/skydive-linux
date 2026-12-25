@@ -137,6 +137,8 @@ async def test_rl_scorecard_multi_policy_smoke():
         policies=["skydive-semantic-v3", "atspi-terminal-ablation", "blind-pixel-unverified"],
         task_ids=subset,
     )
+    assert data["evaluation_type"] == "scripted_oracle_replay_sanity_check"
+    assert data["live_vlm_evaluated"] is False
     assert data["simulated_only"] is False
     assert data["orphan_sway_pids"] == 0
     by_p = {m["model_or_policy"]: m for m in data["models"]}
@@ -149,4 +151,4 @@ async def test_rl_scorecard_multi_policy_smoke():
     assert by_p["blind-pixel-unverified"]["false_completion_rate"] == 1.0
     assert by_p["blind-pixel-unverified"]["failure_taxonomy"]["oracle_mismatch"] == 4
     md = render_scorecard_markdown(data)
-    assert "skydive-semantic-v3" in md and "Failure Taxonomy" in md
+    assert "skydive-semantic-v3" in md and "Failure Taxonomy" in md and "no live VLM evaluated" in md

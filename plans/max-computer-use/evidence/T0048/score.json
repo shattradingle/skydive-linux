@@ -6,16 +6,16 @@
   "verified_rate": 0.95,
   "false_verified": 0,
   "vlm_calls": 1,
-  "baseline_vlm_calls": 35,
-  "vlm_call_reduction_pct": 97.14,
+  "live_vlm_evaluated": false,
+  "vlm_calls_note": "Counted only where handlers invoked locate_target_checked; not a full autonomous VLM loop.",
   "image_bytes": 458.9,
   "total_image_bytes": 9178,
   "image_bytes_reduction_pct": 99.63,
-  "wall_seconds": 6.18,
-  "human_attention_seconds": 0.2405,
-  "verified_jobs_per_human_hour": 284407.5,
-  "baseline_verified_jobs_per_human_hour": 7578.9,
-  "jobs_per_human_hour_speedup": 37.53,
+  "wall_seconds": 4.99,
+  "verified_jobs_per_wall_hour": 13707.4,
+  "human_attention_seconds": null,
+  "verified_jobs_per_human_hour": null,
+  "human_attention_note": "Removed hardcoded 0.01s/workflow placeholder; no human timing study was performed.",
   "orphan_sway_pids": 0,
   "by_category": {
     "browser_research_form_modal": 5,
@@ -44,8 +44,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 914.32,
+      "elapsed_ms": 508.88,
       "oracle_passed": true
     },
     {
@@ -64,8 +63,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 371.59,
+      "elapsed_ms": 305.36,
       "oracle_passed": true
     },
     {
@@ -86,8 +84,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 332.39,
+      "elapsed_ms": 259.63,
       "oracle_passed": true
     },
     {
@@ -108,8 +105,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 280.77,
+      "elapsed_ms": 161.11,
       "oracle_passed": true
     },
     {
@@ -130,8 +126,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 311.72,
+      "elapsed_ms": 177.54,
       "oracle_passed": true
     },
     {
@@ -150,8 +145,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 147.19,
+      "elapsed_ms": 133.52,
       "oracle_passed": true
     },
     {
@@ -170,8 +164,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 171.63,
+      "elapsed_ms": 193.79,
       "oracle_passed": true
     },
     {
@@ -190,8 +183,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 46.28,
+      "elapsed_ms": 45.86,
       "oracle_passed": true
     },
     {
@@ -210,8 +202,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 3778,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 2.07,
+      "elapsed_ms": 19.76,
       "oracle_passed": true
     },
     {
@@ -230,8 +221,7 @@
       },
       "vlm_calls": 1,
       "image_bytes": 5400,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 88.02,
+      "elapsed_ms": 74.24,
       "oracle_passed": true
     },
     {
@@ -250,8 +240,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 477.71,
+      "elapsed_ms": 423.51,
       "oracle_passed": true
     },
     {
@@ -270,8 +259,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 440.3,
+      "elapsed_ms": 420.44,
       "oracle_passed": true
     },
     {
@@ -290,8 +278,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 426.7,
+      "elapsed_ms": 319.78,
       "oracle_passed": false
     },
     {
@@ -310,8 +297,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 778.97,
+      "elapsed_ms": 782.85,
       "oracle_passed": true
     },
     {
@@ -330,8 +316,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.0505,
-      "elapsed_ms": 453.28,
+      "elapsed_ms": 345.46,
       "oracle_passed": true
     },
     {
@@ -350,8 +335,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 187.42,
+      "elapsed_ms": 216.59,
       "oracle_passed": true
     },
     {
@@ -368,8 +352,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 147.97,
+      "elapsed_ms": 138.06,
       "oracle_passed": true
     },
     {
@@ -388,8 +371,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 252.61,
+      "elapsed_ms": 209.18,
       "oracle_passed": true
     },
     {
@@ -403,14 +385,13 @@
       },
       "observed": {
         "kind": "ho19",
-        "path": "/tmp/pytest-of-zero/pytest-523/test_heldout20_real_world_benc0/workspace/ho19_cfg.toml",
+        "path": "/tmp/pytest-of-zero/pytest-530/test_heldout20_real_world_benc0/workspace/ho19_cfg.toml",
         "summary": "Cfg_café_19",
         "file_exists": true
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 425.27,
+      "elapsed_ms": 216.78,
       "oracle_passed": true
     },
     {
@@ -431,8 +412,7 @@
       },
       "vlm_calls": 0,
       "image_bytes": 0,
-      "human_attention_s": 0.01,
-      "elapsed_ms": 275.13,
+      "elapsed_ms": 213.1,
       "oracle_passed": true
     }
   ]

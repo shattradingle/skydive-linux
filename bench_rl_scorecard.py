@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Reproducible Harbor/OSWorld-style multi-agent / multi-VLM scorecard over SkydiveRLEnv (T0054).
+"""Reproducible Harbor/OSWorld-style RL harness scorecard over SkydiveRLEnv (T0054).
 
 Evaluates real Linux desktop tasks (Terminal/SQLite, Chromium CDP, GTK4, LibreOffice/Cross-App)
 inside isolated headless Sway seats with deterministic out-of-band state verifiers.
+
+NOTE: The built-in policies (`skydive-semantic-v3`, `atspi-terminal-ablation`,
+`blind-pixel-unverified`) are deterministic scripted checks (reference-action replay,
+adapter ablation, and blind-click negative control) used to verify the environment and
+its out-of-band oracles. They are NOT live VLM `pass@1` model evaluations.
 Zero mocked desktops, zero hardcoded timings, zero fake speedup numbers.
 """
 from __future__ import annotations
@@ -49,6 +54,7 @@ async def _run_policy_episode(
 
     claimed_success = False
     step_overheads: list[float] = []
+    total_step_times: list[float] = []
     steps_taken = 0
 
     if policy_name == "skydive-semantic-v3":
@@ -57,6 +63,7 @@ async def _run_policy_episode(
             sr = await env.step(act)
             steps_taken += 1
             step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
+            total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
             if act.get("type") != "finish" and not sr.info.get("ok"):
                 all_ok = False
                 break
@@ -70,6 +77,7 @@ async def _run_policy_episode(
             sr = await env.step({"type": "finish"})
             steps_taken += 1
             step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
+            total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
             claimed_success = False
         else:
             all_ok = True
@@ -77,6 +85,7 @@ async def _run_policy_episode(
                 sr = await env.step(act)
                 steps_taken += 1
                 step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
+                total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
                 if act.get("type") != "finish" and not sr.info.get("ok"):
                     all_ok = False
                     break
@@ -90,6 +99,7 @@ async def _run_policy_episode(
         sr2 = await env.step({"type": "finish"})
         steps_taken = 2
         step_overheads.extend([float(sr1.info.get("env_step_ms", 0.0)), float(sr2.info.get("env_step_ms", 0.0))])
+        total_step_times.extend([float(sr1.info.get("total_step_ms", 0.0)), float(sr2.info.get("total_step_ms", 0.0))])
         claimed_success = True
 
     else:
@@ -112,6 +122,7 @@ async def _run_policy_episode(
         "steps": steps_taken,
         "wall_ms": wall_ms,
         "env_step_overheads_ms": step_overheads,
+        "total_step_times_ms": total_step_times,
     }
 
 
@@ -120,6 +131,7 @@ async def run_scorecard(
     policies: list[str],
     task_ids: list[str] | None = None,
     episode_timeout_s: float = 45.0,
+    capture_on_step: bool = False,
 ) -> dict[str, Any]:
     catalog = build_default_task_catalog()
     selected_ids = task_ids if task_ids else sorted(catalog.keys())
@@ -129,7 +141,7 @@ async def run_scorecard(
     all_episodes: list[dict[str, Any]] = []
 
     for policy in policies:
-        env = SkydiveRLEnv(tasks=catalog, capture_on_step=False)
+        env = SkydiveRLEnv(tasks=catalog, capture_on_step=capture_on_step)
         episodes: list[dict[str, Any]] = []
         try:
             for tid in selected_ids:
@@ -153,6 +165,7 @@ async def run_scorecard(
                         "steps": 0,
                         "wall_ms": round(monotonic_ms() - t_ep0, 2),
                         "env_step_overheads_ms": [],
+                        "total_step_times_ms": [],
                     }
                 episodes.append(ep)
                 all_episodes.append(ep)
@@ -165,6 +178,7 @@ async def run_scorecard(
         false_c = sum(1 for e in episodes if e["false_completion"])
         walls = [float(e["wall_ms"]) for e in episodes]
         env_steps = [ms for e in episodes for ms in e["env_step_overheads_ms"]]
+        total_steps = [ms for e in episodes for ms in e.get("total_step_times_ms", [])]
         tax = {k: 0 for k in FAILURE_TAXONOMY}
         for e in episodes:
             fc = e["failure_category"]
@@ -179,8 +193,14 @@ async def run_scorecard(
             if e["passed"]:
                 by_cat[c]["passed"] += 1
 
+        kind_map = {
+            "skydive-semantic-v3": "scripted_oracle_replay",
+            "atspi-terminal-ablation": "scripted_ablation_replay",
+            "blind-pixel-unverified": "blind_click_negative_control",
+        }
         model_summaries.append({
             "model_or_policy": policy,
+            "policy_kind": kind_map.get(policy, "unknown"),
             "total_tasks": total,
             "passed": passed,
             "pass_at_1": round(passed / max(1, total), 4),
@@ -191,15 +211,20 @@ async def run_scorecard(
             "wall_p95_ms": round(_p95(walls), 2) if walls else 0.0,
             "env_step_p50_ms": round(statistics.median(env_steps), 3) if env_steps else 0.0,
             "env_step_p95_ms": round(_p95(env_steps), 3) if env_steps else 0.0,
+            "total_step_p50_ms": round(statistics.median(total_steps), 2) if total_steps else 0.0,
+            "total_step_p95_ms": round(_p95(total_steps), 2) if total_steps else 0.0,
             "failure_taxonomy": tax,
             "by_category": by_cat,
         })
 
     orphan_sway = len(_sway_pids() - before_sway)
     return {
-        "schema_version": "1",
+        "schema_version": "2",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "environment": "SkydiveRLEnv (headless Sway + real Linux apps + out-of-band verifiers)",
+        "evaluation_type": "scripted_oracle_replay_sanity_check",
+        "live_vlm_evaluated": False,
+        "capture_on_step": capture_on_step,
         "simulated_only": False,
         "task_count": len(selected_ids),
         "task_ids": selected_ids,
@@ -210,26 +235,32 @@ async def run_scorecard(
 
 
 def render_scorecard_markdown(data: dict[str, Any]) -> str:
+    cap_mode = "enabled (real Wayland screencopy + hash per step)" if data.get("capture_on_step") else "disabled (dispatch overhead only)"
     lines = [
-        "# Skydive Verifiable Linux RL Scorecard (Harbor/OSWorld-Style)",
+        "# Skydive Verifiable Linux RL Harness — Oracle-Replay Sanity Check",
         "",
         f"- **Generated (UTC):** `{data['generated_at_utc']}`",
         f"- **Environment:** `{data['environment']}`",
+        f"- **Evaluation Type:** `{data.get('evaluation_type', 'scripted_oracle_replay_sanity_check')}` (**no live VLM evaluated**)",
+        f"- **`capture_on_step`:** `{cap_mode}`",
         f"- **Tasks Evaluated:** `{data['task_count']}` real Linux tasks (Terminal/SQLite, Chromium CDP, GTK4, LibreOffice/Cross-App)",
         f"- **Orphan Sway PIDs:** `{data['orphan_sway_pids']}`",
         "",
-        "## Model / Policy Comparison",
+        "> **Scope note:** Built-in entries replay author-written reference actions (`scripted_oracle_replay`), an adapter-ablated replay (`scripted_ablation_replay`), and a blind-click negative control. They verify the RL environment and out-of-band state oracles end-to-end — they are **not** autonomous VLM `pass@1` benchmark scores.",
         "",
-        "| Model / Policy | pass@1 | False Completion Rate | Wall p50 (ms) | Wall p95 (ms) | Env-Step p50 (ms) | Env-Step p95 (ms) |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "## Scripted Harness & Verifier Sanity Check",
+        "",
+        "| Harness Entry | Kind | Oracle Verified | False Completion Rate | Wall p50 (ms) | Wall p95 (ms) | Env Overhead p50/p95 (ms) | Total Step p50/p95 (ms) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for m in data["models"]:
         lines.append(
-            f"| `{m['model_or_policy']}` | "
+            f"| `{m['model_or_policy']}` | `{m.get('policy_kind', 'scripted')}` | "
             f"**{m['passed']}/{m['total_tasks']} ({m['pass_at_1'] * 100:.1f}%)** | "
             f"{m['false_completions']}/{m['claimed_success']} ({m['false_completion_rate'] * 100:.1f}%) | "
             f"{m['wall_p50_ms']:.1f} | {m['wall_p95_ms']:.1f} | "
-            f"{m['env_step_p50_ms']:.3f} | {m['env_step_p95_ms']:.3f} |"
+            f"{m['env_step_p50_ms']:.3f} / {m['env_step_p95_ms']:.3f} | "
+            f"{m.get('total_step_p50_ms', 0.0):.2f} / {m.get('total_step_p95_ms', 0.0):.2f} |"
         )
     lines.extend(["", "## Failure Taxonomy Breakdown", ""])
     for m in data["models"]:
@@ -240,14 +271,15 @@ def render_scorecard_markdown(data: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Run reproducible multi-policy/multi-VLM RL scorecard over real headless Sway Linux tasks.")
+    ap = argparse.ArgumentParser(description="Run reproducible RL harness oracle-replay sanity check over real headless Sway Linux tasks.")
     ap.add_argument(
         "--policies",
         default="skydive-semantic-v3,atspi-terminal-ablation,blind-pixel-unverified",
-        help="Comma-separated list of policies/models to evaluate.",
+        help="Comma-separated list of scripted harness checks to evaluate.",
     )
     ap.add_argument("--tasks", default="", help="Optional comma-separated subset of task IDs (default: all 24).")
     ap.add_argument("--episode-timeout-s", type=float, default=45.0, help="Per-episode timeout in seconds (default 45.0).")
+    ap.add_argument("--capture-on-step", action="store_true", help="Capture a real Wayland frame on every step to measure true obs+step latency.")
     ap.add_argument("--out", default="", help="Optional Markdown scorecard path.")
     ap.add_argument("--json-out", default="", help="Optional JSON scorecard path.")
     args = ap.parse_args(argv)
@@ -255,7 +287,14 @@ def main(argv: list[str] | None = None) -> int:
     policies = [p.strip() for p in args.policies.split(",") if p.strip()]
     task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()] or None
 
-    data = asyncio.run(run_scorecard(policies=policies, task_ids=task_ids, episode_timeout_s=args.episode_timeout_s))
+    data = asyncio.run(
+        run_scorecard(
+            policies=policies,
+            task_ids=task_ids,
+            episode_timeout_s=args.episode_timeout_s,
+            capture_on_step=args.capture_on_step,
+        )
+    )
     md = render_scorecard_markdown(data)
 
     if args.out:
