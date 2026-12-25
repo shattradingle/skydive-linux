@@ -75,24 +75,42 @@ def test_native_makefile_builds_from_clean_archive_parallel(tmp_path):
 
 
 def test_pyproject_setuptools_package_discovery_clean():
-    """Verify setuptools discovers only the skydive package in flat layout."""
+    """Verify pyproject.toml package discovery selects only skydive.* in flat layout without needing setuptools at test runtime."""
+    import fnmatch
     import tomllib
 
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
     assert "build-system" in data
     find_cfg = data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {})
-    assert "skydive*" in find_cfg.get("include", [])
+    includes = list(find_cfg.get("include", ["*"]))
+    excludes = list(find_cfg.get("exclude", []))
+    assert "skydive*" in includes
 
-    # Run setuptools PackageFinder directly on ROOT to verify only skydive is found
-    from setuptools import find_packages
+    # Pure-stdlib flat-layout package discovery matching setuptools.PackageFinder rules
+    discovered: list[str] = []
+    for init_py in sorted(ROOT.rglob("__init__.py")):
+        rel_dir = init_py.parent.relative_to(ROOT)
+        if any(part.startswith(".") or part in {"build", "dist", "__pycache__"} for part in rel_dir.parts):
+            continue
+        pkg = ".".join(rel_dir.parts)
+        if not pkg:
+            continue
+        if any(fnmatch.fnmatch(pkg, pat) for pat in includes) and not any(
+            fnmatch.fnmatch(pkg, pat) for pat in excludes
+        ):
+            discovered.append(pkg)
 
-    pkgs = find_packages(
-        where=str(ROOT),
-        include=find_cfg.get("include", ["*"]),
-        exclude=find_cfg.get("exclude", []),
-    )
-    assert "skydive" in pkgs
-    assert all(p == "skydive" or p.startswith("skydive.") for p in pkgs), f"unexpected packages: {pkgs}"
+    assert "skydive" in discovered
+    assert all(p == "skydive" or p.startswith("skydive.") for p in discovered), f"unexpected packages: {discovered}"
+
+    # Cross-check against setuptools.find_packages when setuptools is available
+    try:
+        from setuptools import find_packages
+    except ImportError:
+        find_packages = None
+    if find_packages is not None:
+        pkgs = find_packages(where=str(ROOT), include=includes, exclude=excludes)
+        assert sorted(pkgs) == sorted(discovered)
 
 
 def test_cli_works_outside_checkout_with_pythonpath(tmp_path):

@@ -1,6 +1,4 @@
-"""Ultra-fast stdio MCP server exposing Skydive-Linux primitives to any AI agent
-(Gemini Neon in T3 Code, DeepSeek V4.1 Flash in pi, Codex, Claude, etc.).
-"""
+"""Low-latency stdio MCP server exposing Skydive-Linux primitives to any MCP-compatible client."""
 from __future__ import annotations
 
 import asyncio

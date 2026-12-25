@@ -1,9 +1,9 @@
-"""Presence-First Visual Pointing Adapter for ActionRouter, DesktopExecutor, and MCP (T0022).
+"""Presence-First Visual Pointing Adapter for ActionRouter, DesktopExecutor, and MCP.
 
-Implements Fork F3 (`T0021`) hybrid visual pointing:
-  1. Native `CAP_REGION` window crop extraction (logical display coords, HiDPI-safe via T0013)
-  2. Presence-first grounding via VLM HTTP (`locate_target_checked`) and/or F3-winning
-     zero-spend local Tesseract TSV (`locate_target_ocr`)
+Implements hybrid visual pointing:
+  1. Native `CAP_REGION` window crop extraction (logical display coords, HiDPI-safe)
+  2. Presence-first grounding via VLM HTTP (`locate_target_checked`) and/or
+     local Tesseract TSV (`locate_target_ocr`)
   3. True multi-view zoomed re-crop corroboration (`corroborate=True` captures a fresh
      tighter `CAP_REGION` around the predicted bbox and passes it as `corroborate_jpeg`)
   4. Strict zero-click safety: NEVER dispatches pointer events on `absent`, `ambiguous`,
@@ -206,7 +206,7 @@ class VisionPointingAdapter:
             if res.status == "unavailable" and eff_provider == "auto" and url is None and self.url is None and self.http_client is None:
                 res = locate_target_ocr(jpeg, desc, crop_rect=eff_crop, display_size=display_size)
         else:
-            # F3 winning zero-spend default when no VLM endpoint is configured
+            # Default to local Tesseract OCR when no VLM endpoint is configured
             res = locate_target_ocr(jpeg, desc, crop_rect=eff_crop, display_size=display_size)
 
         zoom_crop: tuple[int, int, int, int] | None = None

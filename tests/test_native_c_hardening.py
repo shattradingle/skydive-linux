@@ -1,4 +1,4 @@
-"""T0053: Native C ASan+UBSan hardening (odd-width CAP_DIFF, JSON escaping, downscale_3to2), pointing cleanup, and mock-benchmark quarantine."""
+"""Native C ASan+UBSan hardening (odd-width CAP_DIFF, JSON escaping, downscale_3to2) and pointing cleanup."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from skydive.job_suite import run_headless_job_suite
 from skydive.pointing import locate_target_ocr
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -140,9 +139,8 @@ async def test_live_asan_ubsan_skydive_wl_odd_width_cap_diff_under_sway():
         mgr.stop_all()
 
 
-@pytest.mark.asyncio
-async def test_pointing_jargon_cleaned_and_job_suite_mock_quarantined():
-    """Verifies internal fork jargon removed from pointing.py and mocked speedup theater removed from job_suite.py."""
+def test_pointing_jargon_cleaned_and_mocked_job_suite_removed():
+    """Verifies internal fork jargon removed from pointing.py, C hardening holds, and mocked job_suite.py is gone."""
     doc = locate_target_ocr.__doc__ or ""
     assert "F3-winning" not in doc and "F3" not in doc
 
@@ -151,9 +149,5 @@ async def test_pointing_jargon_cleaned_and_job_suite_mock_quarantined():
     assert "(const uint64_t *)cur_row" not in c_src
     assert "(const uint64_t *)prev_row" not in c_src
 
-    report = await run_headless_job_suite(seed=42)
-    assert report["manifest"]["simulated_only"] is True
-    assert report["manifest"]["benchmark_valid"] is False
-    assert report["metrics"]["verified_jobs_per_human_hour"] is None
-    assert "verified_jobs_per_human_hour_speedup" not in report["metrics"]
-    assert "planner_calls_reduction_pct" not in report["metrics"]
+    assert not (REPO_ROOT / "skydive" / "job_suite.py").exists()
+    assert not (REPO_ROOT / "bench_jobs.py").exists()
