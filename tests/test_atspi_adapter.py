@@ -1,9 +1,7 @@
 """T0018: Full Direct AT-SPI2 Semantic Adapter unit + live headless Sway GTK4 tests."""
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -214,11 +212,11 @@ async def test_atspi_adapter_all_primitives_verified_zero_pixels():
     ctx = ActionContext(seat_id="unit-seat", app_filter="demo-gtk")
 
     # 1. set_value (EditableText + exact readback)
-    r_val = await router.execute({"type": "set_value", "target": "Username", "value": "zahin-αβγ"}, ctx)
+    r_val = await router.execute({"type": "set_value", "target": "Username", "value": "sample-αβγ"}, ctx)
     assert r_val["ok"] is True and r_val["status"] == "verified"
     assert r_val["route"] == "atspi_direct" and r_val["planner_calls"] == 0 and r_val["image_bytes"] == 0
     assert r_val["evidence"]["exact_value_match"] is True
-    assert nodes["entry"].text == "zahin-αβγ"
+    assert nodes["entry"].text == "sample-αβγ"
 
     # 2. ensure_checked (Action + fresh state readback; idempotent second call does 0 extra clicks)
     r_chk = await router.execute({"type": "ensure_checked", "target": "Enable Telemetry", "checked": True}, ctx)

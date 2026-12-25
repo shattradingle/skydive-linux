@@ -4,9 +4,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import http.server
+import logging
 import json
-import os
-import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -145,8 +144,8 @@ class _RLWebOracle:
         owner = self
 
         class _H(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_a: Any) -> None:
-                pass
+            def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+                logging.getLogger(__name__).debug("Fixture request status=%s bytes=%s", code, size)
 
             def do_GET(self) -> None:
                 b = _RL_WEB_PAGES.get(self.path, "<html><body>404</body></html>").encode("utf-8")

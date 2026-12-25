@@ -1,10 +1,8 @@
 """T0015: Real-app input hardening and native EOF modifier-release watchdog tests."""
 from __future__ import annotations
 
-import asyncio
 import http.server
 import json
-import os
 import shutil
 import socket
 import subprocess
@@ -16,25 +14,13 @@ from typing import Any
 
 import pytest
 
-from skydive.executor import DesktopExecutor, ExecutorSettings
+from skydive.seat_apps import find_chromium_binary
+from skydive.executor import DesktopExecutor
 from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient, find_wl_binary
+from skydive.native_client import find_wl_binary
 from skydive.seat import SeatConfig, SeatManager
 from skydive.timing import FrameSubmissionFence
 from skydive.window_control import WindowControlError, WindowController
-
-CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
-
-
-def _find_chromium() -> str:
-    for p in CHROMIUM_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return ""
 
 
 def _free_port() -> int:
@@ -322,7 +308,7 @@ def test_held_key_and_button_array_clamping_and_dedup():
 @pytest.mark.integration
 def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
     sway_bin = shutil.which("sway")
-    chromium_bin = _find_chromium()
+    chromium_bin = find_chromium_binary()
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not wl_bin.exists():
         pytest.skip("sway, chromium, or skydive_wl not installed")

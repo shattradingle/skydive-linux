@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skydive-linux"
-version = "0.2.0"
+dynamic = ["version"]
+readme = "README.md"
 description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
 license = "MIT"
 requires-python = ">=3.11"
@@ -12,6 +13,9 @@ dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
 
 [project.scripts]
 skydive = "skydive.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "skydive.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]

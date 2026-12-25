@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Harbor/OSWorld-style RL harness scorecard over SkydiveRLEnv (T0054).
-
-Evaluates real Linux desktop tasks (Terminal/SQLite, Chromium CDP, GTK4, LibreOffice/Cross-App)
-inside isolated headless Sway seats with deterministic out-of-band state verifiers.
-
-NOTE: The built-in policies (`skydive-semantic-v3`, `atspi-terminal-ablation`,
-`blind-pixel-unverified`) are deterministic scripted checks (reference-action replay,
-adapter ablation, and blind-click negative control) used to verify the environment and
-its out-of-band oracles. They are NOT live VLM `pass@1` model evaluations.
-Zero mocked desktops, zero hardcoded timings, zero fake speedup numbers.
-"""
+"""Replay reference actions and negative controls against the Linux desktop task harness."""
 from __future__ import annotations
 
 import argparse
@@ -18,7 +8,6 @@ import json
 import math
 import statistics
 import subprocess
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,9 +26,10 @@ def _p95(vals: list[float]) -> float:
 
 
 def _sway_pids() -> set[int]:
-    r = subprocess.run(["pgrep", "-x", "sway"], capture_output=True, text=True)
-    if r.returncode != 0:
+    r = subprocess.run(["pgrep", "-x", "sway"], capture_output=True, text=True, timeout=5)
+    if r.returncode == 1:
         return set()
+    r.check_returncode()
     return {int(x) for x in r.stdout.split() if x.isdigit()}
 
 
@@ -52,58 +42,33 @@ async def _run_policy_episode(
     t0 = monotonic_ms()
     await env.reset(task.task_id)
 
-    claimed_success = False
     step_overheads: list[float] = []
     total_step_times: list[float] = []
     steps_taken = 0
 
-    if policy_name == "skydive-semantic-v3":
-        all_ok = True
-        for act in task.reference_actions:
-            sr = await env.step(act)
-            steps_taken += 1
-            step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
-            total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
-            if act.get("type") != "finish" and not sr.info.get("ok"):
-                all_ok = False
-                break
-            if sr.done:
-                break
-        claimed_success = all_ok
-
+    replay = policy_name == "skydive-semantic-v3" or (
+        policy_name == "atspi-terminal-ablation" and not (task.needs_browser or task.needs_office)
+    )
+    if replay:
+        actions = task.reference_actions
     elif policy_name == "atspi-terminal-ablation":
-        # Ablation policy lacking Browser CDP & LibreOffice adapters: abstains cleanly on unsupported domains
-        if task.needs_browser or task.needs_office:
-            sr = await env.step({"type": "finish"})
-            steps_taken += 1
-            step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
-            total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
-            claimed_success = False
-        else:
-            all_ok = True
-            for act in task.reference_actions:
-                sr = await env.step(act)
-                steps_taken += 1
-                step_overheads.append(float(sr.info.get("env_step_ms", 0.0)))
-                total_step_times.append(float(sr.info.get("total_step_ms", 0.0)))
-                if act.get("type") != "finish" and not sr.info.get("ok"):
-                    all_ok = False
-                    break
-                if sr.done:
-                    break
-            claimed_success = all_ok
-
+        actions = [{"type": "finish"}]
     elif policy_name == "blind-pixel-unverified":
-        # Blind coordinate baseline: clicks center of headless Sway seat and claims completion without oracle checks
-        sr1 = await env.step({"type": "click", "x": 640, "y": 360})
-        sr2 = await env.step({"type": "finish"})
-        steps_taken = 2
-        step_overheads.extend([float(sr1.info.get("env_step_ms", 0.0)), float(sr2.info.get("env_step_ms", 0.0))])
-        total_step_times.extend([float(sr1.info.get("total_step_ms", 0.0)), float(sr2.info.get("total_step_ms", 0.0))])
-        claimed_success = True
-
+        actions = [{"type": "click", "x": 640, "y": 360}, {"type": "finish"}]
     else:
-        raise ValueError(f"Unknown RL policy/model {policy_name!r}")
+        raise ValueError(f"Unknown replay check {policy_name!r}")
+
+    claimed_success = replay or policy_name == "blind-pixel-unverified"
+    for action in actions:
+        step = await env.step(action)
+        steps_taken += 1
+        step_overheads.append(float(step.info["env_step_ms"]))
+        total_step_times.append(float(step.info["total_step_ms"]))
+        if replay and action.get("type") != "finish" and not step.info.get("ok"):
+            claimed_success = False
+            break
+        if step.done:
+            break
 
     vr = await env.verify()
     wall_ms = round(monotonic_ms() - t0, 2)
@@ -135,9 +100,11 @@ async def run_scorecard(
 ) -> dict[str, Any]:
     catalog = build_default_task_catalog()
     selected_ids = task_ids if task_ids else sorted(catalog.keys())
+    if not policies:
+        raise ValueError("Select at least one replay check")
     before_sway = _sway_pids()
 
-    model_summaries: list[dict[str, Any]] = []
+    check_summaries: list[dict[str, Any]] = []
     all_episodes: list[dict[str, Any]] = []
 
     for policy in policies:
@@ -195,15 +162,15 @@ async def run_scorecard(
 
         kind_map = {
             "skydive-semantic-v3": "scripted_oracle_replay",
-            "atspi-terminal-ablation": "scripted_ablation_replay",
+            "atspi-terminal-ablation": "terminal_gtk_subset_replay",
             "blind-pixel-unverified": "blind_click_negative_control",
         }
-        model_summaries.append({
-            "model_or_policy": policy,
+        check_summaries.append({
+            "check": policy,
             "policy_kind": kind_map.get(policy, "unknown"),
             "total_tasks": total,
             "passed": passed,
-            "pass_at_1": round(passed / max(1, total), 4),
+            "completion_rate": round(passed / max(1, total), 4),
             "claimed_success": claimed,
             "false_completions": false_c,
             "false_completion_rate": round(false_c / max(1, claimed), 4),
@@ -219,7 +186,7 @@ async def run_scorecard(
 
     orphan_sway = len(_sway_pids() - before_sway)
     return {
-        "schema_version": "2",
+        "schema_version": "3",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "environment": "SkydiveRLEnv (headless Sway + real Linux apps + out-of-band verifiers)",
         "evaluation_type": "scripted_oracle_replay_sanity_check",
@@ -229,7 +196,7 @@ async def run_scorecard(
         "task_count": len(selected_ids),
         "task_ids": selected_ids,
         "orphan_sway_pids": orphan_sway,
-        "models": model_summaries,
+        "checks": check_summaries,
         "episodes": all_episodes,
     }
 
@@ -237,7 +204,7 @@ async def run_scorecard(
 def render_scorecard_markdown(data: dict[str, Any]) -> str:
     cap_mode = "enabled (real Wayland screencopy + hash per step)" if data.get("capture_on_step") else "disabled (dispatch overhead only)"
     lines = [
-        "# Skydive Verifiable Linux RL Harness — Oracle-Replay Sanity Check",
+        "# Skydive desktop task replay",
         "",
         f"- **Generated (UTC):** `{data['generated_at_utc']}`",
         f"- **Environment:** `{data['environment']}`",
@@ -246,26 +213,26 @@ def render_scorecard_markdown(data: dict[str, Any]) -> str:
         f"- **Tasks Evaluated:** `{data['task_count']}` real Linux tasks (Terminal/SQLite, Chromium CDP, GTK4, LibreOffice/Cross-App)",
         f"- **Orphan Sway PIDs:** `{data['orphan_sway_pids']}`",
         "",
-        "> **Scope note:** Built-in entries replay author-written reference actions (`scripted_oracle_replay`), an adapter-ablated replay (`scripted_ablation_replay`), and a blind-click negative control. They verify the RL environment and out-of-band state oracles end-to-end — they are **not** autonomous VLM `pass@1` benchmark scores.",
+        "The checks use reference actions, a terminal and GTK4 subset replay, and a blind-click negative control. Application state determines completion.",
         "",
         "## Scripted Harness & Verifier Sanity Check",
         "",
         "| Harness Entry | Kind | Oracle Verified | False Completion Rate | Wall p50 (ms) | Wall p95 (ms) | Env Overhead p50/p95 (ms) | Total Step p50/p95 (ms) |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for m in data["models"]:
+    for m in data["checks"]:
         lines.append(
-            f"| `{m['model_or_policy']}` | `{m.get('policy_kind', 'scripted')}` | "
-            f"**{m['passed']}/{m['total_tasks']} ({m['pass_at_1'] * 100:.1f}%)** | "
+            f"| `{m['check']}` | `{m.get('policy_kind', 'scripted')}` | "
+            f"**{m['passed']}/{m['total_tasks']} ({m['completion_rate'] * 100:.1f}%)** | "
             f"{m['false_completions']}/{m['claimed_success']} ({m['false_completion_rate'] * 100:.1f}%) | "
             f"{m['wall_p50_ms']:.1f} | {m['wall_p95_ms']:.1f} | "
             f"{m['env_step_p50_ms']:.3f} / {m['env_step_p95_ms']:.3f} | "
             f"{m.get('total_step_p50_ms', 0.0):.2f} / {m.get('total_step_p95_ms', 0.0):.2f} |"
         )
     lines.extend(["", "## Failure Taxonomy Breakdown", ""])
-    for m in data["models"]:
+    for m in data["checks"]:
         nonzero = {k: v for k, v in m["failure_taxonomy"].items() if v > 0}
-        lines.append(f"- **`{m['model_or_policy']}`:** `{nonzero or {'none': 0}}` — by category: `{m['by_category']}`")
+        lines.append(f"- **`{m['check']}`:** `{nonzero or {'none': 0}}` — by category: `{m['by_category']}`")
     lines.append("")
     return "\n".join(lines)
 
@@ -283,8 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default="", help="Optional Markdown scorecard path.")
     ap.add_argument("--json-out", default="", help="Optional JSON scorecard path.")
     args = ap.parse_args(argv)
+    if not math.isfinite(args.episode_timeout_s) or args.episode_timeout_s <= 0:
+        ap.error("--episode-timeout-s must be finite and positive")
 
     policies = [p.strip() for p in args.policies.split(",") if p.strip()]
+    if not policies:
+        ap.error("--policies must select at least one replay check")
     task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()] or None
 
     data = asyncio.run(
@@ -307,7 +278,16 @@ def main(argv: list[str] | None = None) -> int:
         jp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(md)
-    return 0 if data["orphan_sway_pids"] == 0 else 1
+    if any(ep["failure_category"] == "timeout" for ep in data["episodes"]):
+        return 1
+    for check in data["checks"]:
+        if check["check"] == "skydive-semantic-v3" and check["passed"] != check["total_tasks"]:
+            return 1
+        if check["check"] == "blind-pixel-unverified" and check["false_completions"] != check["total_tasks"]:
+            return 1
+        if check["check"] == "atspi-terminal-ablation" and check["false_completions"]:
+            return 1
+    return int(data["orphan_sway_pids"] != 0)
 
 
 if __name__ == "__main__":

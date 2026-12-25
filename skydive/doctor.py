@@ -24,29 +24,10 @@ from urllib.parse import urlparse
 
 from .input_guard import InputGuard
 from .native_client import NativeWaylandClient, find_wl_binary
+from .seat_apps import find_chromium_binary
 from .tracking import tracking_backend
 
 _log = logging.getLogger(__name__)
-
-_CHROMIUM_CANDIDATES: tuple[str, ...] = (
-    "/home/zero/.opencode/bin/chromium",
-    "chromium",
-    "google-chrome",
-    "chromium-browser",
-)
-
-
-def _find_chromium() -> str:
-    for cand in _CHROMIUM_CANDIDATES:
-        if os.path.isabs(cand):
-            if os.path.exists(cand) and os.access(cand, os.X_OK):
-                return cand
-        else:
-            found = shutil.which(cand)
-            if found:
-                return found
-    return ""
-
 
 def _binary_supports_cap_diff(path: Path) -> bool:
     if not path.is_file():
@@ -103,7 +84,7 @@ def _probe_isolated_seat() -> dict[str, Any]:
 
 
 def _probe_browser_cdp() -> dict[str, Any]:
-    chrom = _find_chromium()
+    chrom = find_chromium_binary()
     pw = bool(importlib.util.find_spec("playwright"))
     return {
         "available": bool(chrom and pw),

@@ -1,2 +1,0 @@
-Task: RL-03 (wrong sibling mutation)
-verify(): passed=False reward=0.0 failure_category='oracle_mismatch' detail=orders={'ORD-404': 'PENDING', 'ORD-405': 'SHIPPED'}

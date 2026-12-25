@@ -1,16 +1,13 @@
-"""T0046: Zero-doc-drift parity tests for SKILL.md, README.md, and docs/TROUBLESHOOTING.md."""
+"""Check the repository documentation against the public MCP tool catalog."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-import yaml
-
-from skydive.executor import ExecutorSettings
 from skydive.mcp_server import TOOLS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILL_PATH = Path("/home/zero/.dsh/skills/skydive/SKILL.md")
 README_PATH = REPO_ROOT / "README.md"
 TROUBLESHOOT_PATH = REPO_ROOT / "docs" / "TROUBLESHOOTING.md"
 
@@ -18,7 +15,6 @@ KNOWN_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 NON_TOOL_IDENTIFIERS: frozenset[str] = frozenset({
     "skydive_wl",
     "skydive_linux",
-    "skydive_ci_dashboard",
     "skydive_win",
     "skydive_ax_state",
 })
@@ -32,50 +28,20 @@ def find_unknown_mcp_tools(text: str) -> list[str]:
     return unknown
 
 
-def parse_skill_frontmatter(text: str) -> dict:
-    assert text.startswith("---\n"), "SKILL.md missing opening YAML frontmatter"
-    end = text.index("\n---\n", 4)
-    raw_yaml = text[4:end]
-    parsed = yaml.safe_load(raw_yaml)
-    assert isinstance(parsed, dict), "SKILL.md frontmatter must parse to a dict"
-    return parsed
+def test_contract_lists_registered_tools_and_defaults():
+    contract = (REPO_ROOT / "docs" / "CONTRACT_V3.md").read_text(encoding="utf-8")
+    rows = dict(re.findall(r"^\| `(skydive_\w+)` \| (.+)$", contract, re.M))
+    assert rows.keys() == KNOWN_TOOL_NAMES
 
-
-def test_skill_md_frontmatter_tools_defaults_and_priority_order():
-    text = SKILL_PATH.read_text(encoding="utf-8")
-
-    # 1. Valid YAML frontmatter
-    fm = parse_skill_frontmatter(text)
-    assert fm.get("name") == "skydive"
-    assert isinstance(fm.get("description"), str) and len(fm["description"]) >= 20
-
-    # 2. Every `skydive_*` tool referenced in SKILL.md exists verbatim in TOOLS, and all 19 tools are covered
-    unknown = find_unknown_mcp_tools(text)
-    assert unknown == [], f"SKILL.md references unknown MCP tools: {unknown}"
-    referenced = set(_TOOL_TOKEN_RE.findall(text)) & KNOWN_TOOL_NAMES
-    assert referenced == KNOWN_TOOL_NAMES, f"SKILL.md missing live MCP tools: {sorted(KNOWN_TOOL_NAMES - referenced)}"
-
-    # 3. Documented defaults match live TOOLS inputSchema and ExecutorSettings verbatim
-    tool_map = {t["name"]: t["inputSchema"]["properties"] for t in TOOLS}
-    settings = ExecutorSettings()
-    assert f"scale={tool_map['skydive_snapshot']['scale']['default']}" in text
-    assert f"quality={tool_map['skydive_snapshot']['quality']['default']}" in text
-    assert f"max_turns={tool_map['skydive_run_subtask']['max_turns']['default']}" in text
-    assert f"press_ms={settings.press_ms}" in text
-    assert f"clipboard_restore_delay_ms={settings.clipboard_restore_delay_ms}" in text
-    assert f'coord_space="{settings.coord_space}"' in text
-    assert f'cursor_speed="{settings.cursor_speed}"' in text
-    assert "settle_ms=50" in text
-
-    # 4. Cold-agent priority rubric: isolated seat -> procedure -> semantic (CDP/AT-SPI) -> locate -> snapshot
-    idx_seat = text.index("skydive_seat_create")
-    idx_proc = text.index("skydive_procedure_run")
-    idx_sem = text.index("skydive_dom")
-    idx_loc = text.index("skydive_locate")
-    idx_snap = text.index("skydive_snapshot")
-    assert idx_seat < idx_proc < idx_sem < idx_loc < idx_snap, (
-        "SKILL.md must order isolated seats -> procedures -> semantic CDP/AT-SPI -> locate -> snapshot"
-    )
+    tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS}
+    for name, fields in {
+        "skydive_snapshot": ("scale", "quality"),
+        "skydive_batch": ("coord_space", "cursor_speed", "snapshot_after"),
+        "skydive_run_subtask": ("max_turns",),
+    }.items():
+        for field in fields:
+            default = json.dumps(tools[name][field]["default"])
+            assert f"`{field}` (`{default}`)" in rows[name]
 
 
 def test_readme_and_troubleshooting_have_zero_unknown_tools_and_valid_links():

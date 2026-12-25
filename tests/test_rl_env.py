@@ -5,6 +5,7 @@ import shutil
 import statistics
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -13,7 +14,6 @@ from skydive.rl_env import SkydiveRLEnv
 from skydive.rl_tasks import build_default_task_catalog
 from skydive.seat_apps import find_chromium_binary
 
-EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "plans" / "max-computer-use" / "evidence" / "T0054"
 
 HAS_RL_DEPS = bool(
     shutil.which("sway")
@@ -99,11 +99,18 @@ async def test_rl_env_reset_step_verify_all_4_app_families_and_under_15ms_env_ov
 @pytest.mark.integration
 @pytest.mark.skipif(not shutil.which("sway"), reason="sway not installed")
 @pytest.mark.asyncio
-async def test_rl_env_negative_wrong_action_returns_zero_reward_and_oracle_mismatch():
+async def test_rl_env_negative_wrong_action_returns_zero_reward_and_oracle_mismatch(tmp_path):
     """Negative: deliberately wrong SQLite action yields passed=False, reward=0.0, failure_category='oracle_mismatch'."""
     before_sway = _sway_pids()
     env = SkydiveRLEnv(capture_on_step=False)
     try:
+        observation = await env.reset("RL-03")
+        workspace = Path(observation.workspace_dir)
+        with TemporaryDirectory(prefix=f"{workspace.name}-", dir=workspace.parent) as adjacent:
+            outside_database = Path(adjacent) / "orders.db"
+            blocked = await env.step({"type": "sqlite_exec", "db": str(outside_database), "sql": "SELECT 1"})
+            assert blocked.info["status"] == "blocked"
+            assert not outside_database.exists()
         await env.reset("RL-03")
         # Deliberately mutate wrong order ORD-405 instead of ORD-404!
         sr1 = await env.step({"type": "sqlite_exec", "db": "orders.db", "sql": "UPDATE orders SET status='SHIPPED' WHERE id='ORD-405';"})
@@ -115,8 +122,7 @@ async def test_rl_env_negative_wrong_action_returns_zero_reward_and_oracle_misma
         assert vr.reward == 0.0
         assert vr.failure_category == "oracle_mismatch"
 
-        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-        (EVIDENCE_DIR / "rl_neg.log").write_text(
+        (tmp_path / "rl_neg.log").write_text(
             f"Task: RL-03 (wrong sibling mutation)\n"
             f"verify(): passed={vr.passed} reward={vr.reward} failure_category={vr.failure_category!r} detail={vr.oracle_detail}\n",
             encoding="utf-8",
@@ -131,7 +137,7 @@ async def test_rl_env_negative_wrong_action_returns_zero_reward_and_oracle_misma
 @pytest.mark.skipif(not HAS_RL_DEPS, reason="sway/dbus/chromium/libreoffice not installed")
 @pytest.mark.asyncio
 async def test_rl_scorecard_multi_policy_smoke():
-    """Verifies multi-policy scorecard emits pass@1, false_completion_rate, wall p50/p95, env-step overhead, and failure taxonomy."""
+    """Compare replay completion and false claims against application state."""
     subset = ["RL-01", "RL-07", "RL-13", "RL-19"]
     data = await run_scorecard(
         policies=["skydive-semantic-v3", "atspi-terminal-ablation", "blind-pixel-unverified"],
@@ -141,13 +147,13 @@ async def test_rl_scorecard_multi_policy_smoke():
     assert data["live_vlm_evaluated"] is False
     assert data["simulated_only"] is False
     assert data["orphan_sway_pids"] == 0
-    by_p = {m["model_or_policy"]: m for m in data["models"]}
-    assert by_p["skydive-semantic-v3"]["pass_at_1"] == 1.0
+    by_p = {m["check"]: m for m in data["checks"]}
+    assert by_p["skydive-semantic-v3"]["completion_rate"] == 1.0
     assert by_p["skydive-semantic-v3"]["false_completion_rate"] == 0.0
     assert by_p["skydive-semantic-v3"]["env_step_p50_ms"] < 15.0
-    assert by_p["atspi-terminal-ablation"]["pass_at_1"] == 0.5
+    assert by_p["atspi-terminal-ablation"]["completion_rate"] == 0.5
     assert by_p["atspi-terminal-ablation"]["false_completion_rate"] == 0.0
-    assert by_p["blind-pixel-unverified"]["pass_at_1"] == 0.0
+    assert by_p["blind-pixel-unverified"]["completion_rate"] == 0.0
     assert by_p["blind-pixel-unverified"]["false_completion_rate"] == 1.0
     assert by_p["blind-pixel-unverified"]["failure_taxonomy"]["oracle_mismatch"] == 4
     md = render_scorecard_markdown(data)

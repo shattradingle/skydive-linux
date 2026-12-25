@@ -45,7 +45,6 @@ from skydive.seat import SeatConfig
 from skydive.seat_apps import SeatAppLauncher
 from skydive.timing import FrameSubmissionFence, monotonic_ms
 
-EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "plans" / "max-computer-use" / "evidence" / "T0040"
 HAS_LIVE_DEPS = bool(
     shutil.which("sway")
     and shutil.which("dbus-run-session")
@@ -459,7 +458,6 @@ async def test_phase5_100_job_4_app_concurrent_stress_gate(tmp_path: Path):
     assert stuck_inputs == 0
     assert orphan_sway == 0
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     report = {
         "gate": "Phase 5 Integration Gate (T0040)",
         "concurrent_seats": 2,
@@ -473,11 +471,11 @@ async def test_phase5_100_job_4_app_concurrent_stress_gate(tmp_path: Path):
         "orphan_sway_pids": orphan_sway,
         "wall_seconds": wall_s,
     }
-    (EVIDENCE_DIR / "4app_stress.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (tmp_path / "4app_stress.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 @pytest.mark.asyncio
-async def test_phase5_negative_broken_paste_rejected_by_independent_oracle():
+async def test_phase5_negative_broken_paste_rejected_by_independent_oracle(tmp_path):
     """Negative: injecting a broken/corrupted paste value is caught and rejected by the independent oracle (zero self-grading)."""
     electron = ElectronHybridHelper(paste_settle_max_ms=60.0, paste_poll_ms=10.0)
     clip = {"v": "PRIOR"}
@@ -499,8 +497,7 @@ async def test_phase5_negative_broken_paste_rejected_by_independent_oracle():
     assert res["status"] == "unverified"
     assert corrupted_field["v"] != "Order_café_東京"
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    (EVIDENCE_DIR / "oracle_neg.log").write_text(
+    (tmp_path / "oracle_neg.log").write_text(
         f"Broken paste injected: expected='Order_café_東京' got={corrupted_field['v']!r}\n"
         f"Independent oracle result: ok={res['ok']} status={res['status']} error={res['error']}\n",
         encoding="utf-8",

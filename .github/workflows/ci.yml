@@ -26,11 +26,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install editable and build wheel cleanly
+      - name: Build and install the wheel
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir /tmp/dist
-          python -m pip install -e ".[bench,tracking]" pytest pytest-asyncio
+          python -m pip install /tmp/dist/skydive_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio
 
       - name: Verify CLI outside checkout
         run: (cd /tmp && skydive --help >/dev/null)
@@ -38,16 +38,8 @@ jobs:
       - name: Run display-free unit test suite
         run: pytest -q -m "not integration"
 
-      - name: Run performance & cost regression gate
-        run: |
-          python3 bench_report.py \
-            --baseline plans/max-computer-use/evidence/T0008/scorecard.json \
-            --current plans/max-computer-use/evidence/T0040/4app_stress.json \
-            --max-p95-regression 0.20 \
-            --out /tmp/skydive_ci_dashboard.md
-
   integration-sway:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -58,42 +50,53 @@ jobs:
             gcc make pkg-config \
             libwayland-dev wayland-protocols libwayland-bin \
             libxkbcommon-dev libturbojpeg0-dev \
-            sway wl-clipboard dbus-x11 at-spi2-core zenity \
-            python3-gi gir1.2-atspi-2.0
+            sway wl-clipboard dbus-x11 at-spi2-core zenity foot tesseract-ocr \
+            python3-gi gir1.2-atspi-2.0 gir1.2-gtk-4.0 python3-venv \
+            libreoffice-calc libreoffice-writer
 
       - name: Build native Wayland daemon
-        run: make -C native clean && make -C native -j4 all
+        run: make -C native -j4 all
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install package with tracking and bench extras
+      - name: Install Python dependencies and Chromium
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[bench,tracking]" pytest pytest-asyncio
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install -e '.[all]' pytest pytest-asyncio
+          .venv/bin/python -m playwright install --with-deps chromium
+          browser=$(.venv/bin/python -c 'from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              print(playwright.chromium.executable_path)')
+          test -x "$browser"
+          printf 'SKYDIVE_CHROMIUM_BIN=%s\n' "$browser" >> "$GITHUB_ENV"
 
-      - name: Run integration suite under private headless Sway (1920x1080 and 1280x720)
+      - name: Test two resolutions on private headless Sway
         run: |
-          for RES in "1920x1080" "1280x720"; do
-            echo "=== Testing headless Sway at $RES ==="
-            CFG=$(mktemp)
-            echo "output HEADLESS-1 resolution $RES" > "$CFG"
-            XDG_RUNTIME_DIR=$(mktemp -d)
-            export XDG_RUNTIME_DIR
-            WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$CFG" &
-            SWAY_PID=$!
-            for _ in $(seq 1 50); do
-              SOCK=$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -n1 || true)
-              [ -n "$SOCK" ] && break
+          run_suite() (
+            runtime_dir=$(mktemp -d)
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+            unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
+            printf 'output HEADLESS-1 resolution %s\n' "$1" > "$runtime_dir/sway.conf"
+            sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &
+            sway_pid=$!
+            trap 'kill "$sway_pid" 2>/dev/null || true; wait "$sway_pid" 2>/dev/null || true; rm -rf -- "${runtime_dir:?}"' EXIT
+            for attempt in {1..50}; do
+              for socket in "$runtime_dir"/wayland-*; do
+                if [[ -S "$socket" ]]; then
+                  export WAYLAND_DISPLAY="${socket##*/}"
+                  break 2
+                fi
+              done
+              if ! kill -0 "$sway_pid" 2>/dev/null; then break; fi
               sleep 0.1
             done
-            WAYLAND_DISPLAY=$(basename "$SOCK") dbus-run-session -- pytest -q -m integration
-            if [ "$RES" = "1280x720" ]; then
-              WAYLAND_DISPLAY=$(basename "$SOCK") python3 bench_latency.py --frames 15 --diff --json > /tmp/ci_live_bench.json || true
+            if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+              cat "$runtime_dir/sway.log" >&2
+              exit 1
             fi
-            kill "$SWAY_PID" 2>/dev/null || true
-            wait "$SWAY_PID" 2>/dev/null || true
-            rm -rf "$XDG_RUNTIME_DIR" "$CFG"
-          done
+            dbus-run-session -- .venv/bin/python -m pytest -q -rs -m integration
+            if [[ $1 == 1280x720 ]]; then
+              dbus-run-session -- .venv/bin/python bench_latency.py -n 15 --diff --json
+            fi
+          )
+          run_suite 1920x1080
+          run_suite 1280x720

@@ -9,7 +9,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import numpy as np
@@ -20,16 +19,13 @@ from starlette.websockets import WebSocketDisconnect
 
 from skydive.agent import AgentConfig, SkydiveAgent
 from skydive.compiler import TraceCompiler
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
 from skydive.policy import SecurityPolicy, redact_for_log, resolve_api_key
-from skydive.procedures import Procedure, ProcedureStep, ProcedureStore
+from skydive.procedures import ProcedureStore
 from skydive.server import create_app
 from skydive.telemetry import TaskTrace
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from skydive.timing import FrameMeta, monotonic_ms
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EVIDENCE_DIR = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0050"
 
 CANARIES: dict[str, str] = {
     "password": "CANARY_PW_991",
@@ -255,7 +251,6 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     assert auth_pct == 100.0, f"auth_caught={auth_caught}/{auth_checks}"
     assert shell_true_hits == [], f"Unsafe shell=True found: {shell_true_hits}"
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     summary = {
         "audit": "T0050 Security, Privacy & Secret-Redaction Final Audit (REQ-11)",
         "canary_leaks": len(leaks),
@@ -270,8 +265,8 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
         "password_mask_max_luma": int(arr[98:122, 70:290].max()),
         "allow_launch_default": default_pol.allow_launch,
     }
-    (EVIDENCE_DIR / "security_audit.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    (EVIDENCE_DIR / "SECURITY_AUDIT.md").write_text(
+    (tmp_path / "security_audit.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "SECURITY_AUDIT.md").write_text(
         "\n".join([
             "# Skydive Final Security, Privacy & Secret-Redaction Audit (T0050 / REQ-11)",
             "",
@@ -287,7 +282,7 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     )
 
 
-def test_security_final_audit_negative_leak_detector_catches_unredacted_canary():
+def test_security_final_audit_negative_leak_detector_catches_unredacted_canary(tmp_path):
     """Negative: verifies the audit's leak detector immediately catches an intentionally unredacted canary secret."""
     bad_artifacts = {
         "clean_log": "redacted=<REDACTED>",
@@ -297,8 +292,7 @@ def test_security_final_audit_negative_leak_detector_catches_unredacted_canary()
     assert len(leaks) == 1
     assert leaks[0] == {"source": "intentional_leak", "canary": "password"}
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    (EVIDENCE_DIR / "scanner_neg.log").write_text(
+    (tmp_path / "scanner_neg.log").write_text(
         f"Intentional unredacted canary fed to scanner -> caught {len(leaks)} leak(s): {leaks}\n",
         encoding="utf-8",
     )

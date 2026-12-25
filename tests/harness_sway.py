@@ -19,11 +19,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
+from skydive.seat_apps import find_chromium_binary
+
 TERMINAL_CANDIDATES = (
     shutil.which("alacritty") or "",
     shutil.which("kitty") or "",
@@ -336,7 +333,7 @@ class HeadlessSwayHarness:
         profile_dir: Path | None = None,
         cdp_port: int | None = None,
     ) -> tuple[subprocess.Popen[Any], int]:
-        chrome = _first_existing(CHROMIUM_CANDIDATES)
+        chrome = find_chromium_binary()
         if not chrome:
             raise RuntimeError("chromium binary not found")
         assert self.runtime_dir is not None

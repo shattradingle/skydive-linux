@@ -20,7 +20,7 @@ def probe_cdp_port(cdp_url: str, *, timeout_s: float = 0.4) -> bool:
     try:
         with urllib.request.urlopen(f"{base}/json/version", timeout=timeout_s) as resp:
             return resp.status == 200
-    except Exception:
+    except (OSError, ValueError):
         return False
 
 

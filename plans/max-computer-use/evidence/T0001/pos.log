@@ -1,3 +1,0 @@
-{"out": "/home/zero/code/skydive-linux/plans/max-computer-use/evidence/T0001/baseline.json", "git_rev": "869bc00", "mix": "baseline6", "verified_rate": 1.0, "p50_ms": 6.17, "p95_ms": 8.8, "vlm_calls": 0, "image_bytes": 92302}
-..                                                                       [100%]
-2 passed in 1.36s

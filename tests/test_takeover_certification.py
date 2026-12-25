@@ -17,20 +17,17 @@ import os
 import socket
 import statistics
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
 
 from skydive.baton import BATON_REASONS, BatonState
 from skydive.hypr_ipc import HyprIPC
-from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
+from skydive.input_guard import InputGuard, QuietPeriods
 from skydive.mcp_server import SkydiveMCPServer
-from skydive.seat import SeatConfig, SeatManager
+from skydive.seat import SeatConfig
 from skydive.timing import FrameMeta, epoch_ms, monotonic_ms
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-EVIDENCE_DIR = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0042"
 
 
 class _InstrumentedHyprBridge:
@@ -106,7 +103,7 @@ def _audit_live_hyprland_readonly() -> dict[str, Any]:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_live_sway_70_trial_takeover_and_baton_certification():
+async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
     srv = SkydiveMCPServer()
     created = await srv.sessions.create_seat(SeatConfig(seat_id="takeover-cert", width=1280, height=720))
     assert created.get("ok") is True, created
@@ -440,8 +437,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification():
         },
     }
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    (EVIDENCE_DIR / "takeover_cert.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "takeover_cert.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     assert total_trials == 70
     assert p95_ms < 100.0, f"p95_abort_ms={p95_ms} >= 100"

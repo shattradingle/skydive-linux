@@ -1,4 +1,4 @@
-"""Tests for bench_jobs.py Day-1 baseline manifest and deterministic replay (T0001)."""
+"""Check contract-suite reporting and the optional capture measurement boundary."""
 from __future__ import annotations
 
 import json
@@ -36,6 +36,8 @@ async def test_baseline6_manifest_schema_and_determinism():
         assert key in r1
 
     assert r1["mix"] == "baseline6"
+    assert r1["p50_ms"] is None and r1["p95_ms"] is None
+    assert r1["vlm_calls"] is None
     assert r1["verified_rate"] >= 0.90
     assert r1["false_verified_rate"] == 0.0
     assert r1["suite"]["manifest"]["total_trials"] > 0

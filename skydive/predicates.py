@@ -17,6 +17,7 @@ changing the framebuffer every 16 ms NEVER falsely satisfy a semantic predicate.
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -493,7 +494,8 @@ async def evaluate_predicate(
             if inspect.isawaitable(val):
                 val = await val
             return isinstance(val, str) and (needle in val)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Clipboard predicate unavailable (%s)", type(exc).__name__)
             return False
 
     return _eval_sync_leaf(pred, spec, ctx)

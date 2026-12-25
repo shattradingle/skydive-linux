@@ -15,7 +15,6 @@ from skydive.seat import SeatConfig, SeatManager
 from skydive.timing import FrameSubmissionFence, monotonic_ms
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EVIDENCE_DIR = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0034"
 HAS_SWAY = bool(shutil.which("sway") and shutil.which("swaymsg") and shutil.which("dbus-run-session"))
 
 
@@ -114,7 +113,7 @@ async def test_capture_ceiling_asan_500_frames_with_resizes_and_ring_fast_reads(
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_SWAY, reason="sway/swaymsg not installed")
 @pytest.mark.asyncio
-async def test_capture_ceiling_negative_ring_rejects_stale_generation_and_mismatched_params():
+async def test_capture_ceiling_negative_ring_rejects_stale_generation_and_mismatched_params(tmp_path):
     """Negative: 10 rapid resolution changes during active ring capture NEVER return prior generation or wrong scale/quality."""
     mgr = SeatManager()
     seat_id = f"ring-neg-{os.getpid()}"
@@ -168,5 +167,4 @@ async def test_capture_ceiling_negative_ring_rejects_stale_generation_and_mismat
     finally:
         mgr.stop(seat_id)
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    (EVIDENCE_DIR / "ring_neg.log").write_text("\n".join(logs) + "\n", encoding="utf-8")
+    (tmp_path / "ring_neg.log").write_text("\n".join(logs) + "\n", encoding="utf-8")

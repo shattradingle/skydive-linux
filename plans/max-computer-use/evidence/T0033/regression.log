@@ -1,3 +1,0 @@
-snapshot 100 p50_ms 12.4 p95_ms 16.89
-batch 100 p50_ms 11.64 p95_ms 16.92
-mock_turn 100 p50_ms 17.89 p95_ms 49.09

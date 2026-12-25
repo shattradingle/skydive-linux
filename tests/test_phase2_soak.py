@@ -18,29 +18,15 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.baton import BatonController
+from skydive.seat_apps import find_chromium_binary
 from skydive.executor import DesktopExecutor, ExecutorSettings
 from skydive.hypr_ipc import HyprIPC
 from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient, find_wl_binary
+from skydive.native_client import find_wl_binary
 from skydive.runtime import DesktopSessionOwner, build_runtime
 from skydive.seat import SeatConfig, SeatManager
 from skydive.session_registry import SessionRegistry
-from skydive.timing import FrameSubmissionFence, ObservationRegistry, monotonic_ms
-
-CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
-
-
-def _find_chromium() -> str:
-    for p in CHROMIUM_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return ""
+from skydive.timing import monotonic_ms
 
 
 def _free_port() -> int:
@@ -246,7 +232,7 @@ async def test_phase2_lock_race_blocked_without_interference():
 @pytest.mark.asyncio
 async def test_phase2_parallel_isolated_seat_50_job_soak():
     sway_bin = shutil.which("sway")
-    chromium_bin = _find_chromium()
+    chromium_bin = find_chromium_binary()
     zenity_bin = shutil.which("zenity")
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not zenity_bin or not wl_bin.exists():

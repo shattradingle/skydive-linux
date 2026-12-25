@@ -1,9 +1,0 @@
-Semantic clones (557 Python funcs scanned, >= 0.88): 12
-  - sim=1.0  plans/max-computer-use/evidence/T0007/run_f2.py:186 _p95  <->  plans/max-computer-use/evidence/T0021/run_f3.py:54 _p95
-  - sim=0.983  plans/max-computer-use/evidence/T0006/run_f1.py:56 _wait_cdp  <->  plans/max-computer-use/evidence/T0007/run_f2.py:193 _wait_cdp
-  - sim=0.977  skydive/ax_tree.py:900 ensure_checked_state  <->  skydive/ax_tree.py:1080 set_numeric_value
-  - sim=0.975  skydive/ax_tree.py:900 ensure_checked_state  <->  skydive/ax_tree.py:1133 grab_focus
-  - sim=0.974  skydive/ax_tree.py:218 _select_atspi_child  <->  skydive/ax_tree.py:226 _is_atspi_child_selected
-  - sim=0.973  plans/max-computer-use/evidence/T0007/run_f2.py:135 __init__  <->  skydive/rl_tasks/catalog.py:137 __init__
-  - sim=0.973  plans/max-computer-use/evidence/T0021/run_f3.py:247 _ocr_pass  <->  skydive/pointing.py:241 _ocr_tsv_hits
-  - sim=0.971  skydive/ax_tree.py:1080 set_numeric_value  <->  skydive/ax_tree.py:1133 grab_focus

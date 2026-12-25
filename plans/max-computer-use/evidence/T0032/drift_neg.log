@@ -1,3 +1,0 @@
-W1 Trial 10 drift_invalidated=True wrong_clicks=0 reason=app_mismatch:chromium_order@2.0_vs_chromium_order@1.0
-W2 Trial 10 drift_invalidated=True wrong_clicks=0 reason=app_mismatch:gtk4_prefs@2.0_vs_1.0+renamed_button
-W3 Trial 10 drift_invalidated=True wrong_clicks=0 reason=target_not_found:Confirm Export

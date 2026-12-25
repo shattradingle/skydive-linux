@@ -32,7 +32,6 @@ import random
 import signal
 import subprocess
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -41,15 +40,13 @@ from skydive.ax_tree import AXTreeDiffer, ReadbackResult
 from skydive.contracts import validate_action
 from skydive.executor import DesktopExecutor, ExecutorSettings
 from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
-from skydive.native_client import NativeWaylandClient, find_wl_binary
+from skydive.native_client import find_wl_binary
 from skydive.runtime import build_runtime
 from skydive.seat import SeatConfig, SeatManager
 from skydive.streaming_parser import StreamingCommandParser
 from skydive.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
 from skydive.window_control import WindowController
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-EVIDENCE_DIR = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0041"
 
 FAULT_CLASSES: tuple[str, ...] = (
     "output_resize",
@@ -461,7 +458,7 @@ async def _run_trial_malformed_sse_stream(rng: random.Random) -> dict[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest):
+async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest, tmp_path):
     trials = int(request.config.getoption("--trials"))
     inject_bug = bool(request.config.getoption("--inject-unguarded-bug"))
     rng = random.Random(20261225)
@@ -521,16 +518,7 @@ async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest):
         "per_class": per_class,
     }
 
-    if not inject_bug and trials >= 1000:
-        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = EVIDENCE_DIR / "chaos.json"
-        existing: dict[str, Any] = {}
-        if out_path.exists():
-            with contextlib.suppress(Exception):
-                existing = json.loads(out_path.read_text(encoding="utf-8"))
-        if "native_sway_subset" in existing:
-            summary["native_sway_subset"] = existing["native_sway_subset"]
-        out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "chaos.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     assert summary["unhandled_exceptions"] == 0, f"unhandled_exceptions={summary['unhandled_exceptions']}"
     assert summary["false_verified"] == 0, f"false_verified={summary['false_verified']}"
@@ -543,7 +531,7 @@ async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureRequest):
+async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureRequest, tmp_path):
     """Real native `skydive_wl` EOF, SIGKILL, and live output resize subset inside isolated headless Sway."""
     if request.config.getoption("--inject-unguarded-bug"):
         pytest.skip("Negative control runs fast 1000-trial check only")
@@ -659,9 +647,4 @@ async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureReques
     assert results["orphan_pids"] == 0
     assert results["leaked_fds"] == 0, f"native subset leaked {results['leaked_fds']} fds"
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = EVIDENCE_DIR / "chaos.json"
-    if out_path.exists():
-        data = json.loads(out_path.read_text(encoding="utf-8"))
-        data["native_sway_subset"] = results
-        out_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    (tmp_path / "native_chaos.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

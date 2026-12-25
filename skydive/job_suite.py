@@ -1,10 +1,4 @@
-"""Quarantined unit-only simulated contract/abstention test suite (NOT a real benchmark).
-
-This module uses in-memory Python mocks (`_SimulatedDesktop`, `_SimulatedHypr`) solely to
-verify executor abstention, readback, and safety invariants without a display server.
-Do NOT cite its outputs for throughput, latency, or speedup benchmarks — use the live
-isolated-seat suites (`tests/test_heldout20_benchmark.py` and `bench_rl_scorecard.py`).
-"""
+"""Exercise verification and abstention against an in-memory desktop fixture."""
 from __future__ import annotations
 
 import asyncio

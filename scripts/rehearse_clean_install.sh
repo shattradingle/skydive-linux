@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# T0049: Cold-Start & Clean-Archive Installation Rehearsal (REQ-12).
+# Rehearse the source archive and wheel install from a supported Wayland session.
 # Exports a clean git archive into /tmp/sky-clean-*, verifies zero pre-generated Wayland
 # headers/binaries/.pyc exist, builds native/skydive_wl (-Werror), builds & installs a
 # PEP 517 wheel in an isolated /tmp/sky-venv-*, verifies outside-repo import/CLI/doctor,
@@ -22,11 +22,11 @@ done
 CLEAN_DIR="$(mktemp -d /tmp/sky-clean-XXXXXX)"
 VENV_DIR="$(mktemp -d /tmp/sky-venv-XXXXXX)"
 WHEEL_DIR="$(mktemp -d /tmp/sky-wheel-XXXXXX)"
-TMP_IDX="$(mktemp /tmp/sky-idx-XXXXXX)"
-rm -f "$TMP_IDX"
+TMP_INDEX_DIR="$(mktemp -d /tmp/sky-index-XXXXXX)"
+TMP_IDX="$TMP_INDEX_DIR/index"
 
 cleanup() {
-  rm -rf "$CLEAN_DIR" "$VENV_DIR" "$WHEEL_DIR" "$TMP_IDX"
+  rm -rf -- "${CLEAN_DIR:?}" "${VENV_DIR:?}" "${WHEEL_DIR:?}" "${TMP_INDEX_DIR:?}"
 }
 trap cleanup EXIT
 

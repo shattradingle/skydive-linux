@@ -20,22 +20,10 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from skydive.seat_apps import find_chromium_binary
 from skydive.native_client import NativeWaylandClient, find_wl_binary
 from skydive.seat import SeatConfig, SeatManager
 from skydive.timing import FrameSubmissionFence, monotonic_ms
-
-CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
-
-
-def _find_chromium() -> str:
-    for p in CHROMIUM_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return ""
 
 
 def _free_port() -> int:
@@ -179,7 +167,7 @@ class _DiffTestServer:
 @pytest.mark.asyncio
 async def test_cap_diff_static_and_moving_patch_benchmark():
     sway_bin = shutil.which("sway")
-    chromium_bin = _find_chromium()
+    chromium_bin = find_chromium_binary()
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not wl_bin.exists():
         pytest.skip("sway, chromium, or skydive_wl not installed")

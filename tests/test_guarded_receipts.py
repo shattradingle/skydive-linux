@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import time
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -149,7 +148,7 @@ async def test_guarded_stale_set_value_recovers_once_and_irreversible_gates_thro
         return {"frame_gen": fresh_gen, "frame_epoch_ms": now_ms, "observation_id": "obs_fresh_2"}
 
     r_set = await ex.execute_guarded(
-        {"type": "set_value", "target": "Customer", "value": "Zahin"},
+        {"type": "set_value", "target": "Customer", "value": "Sample Customer"},
         frame_gen=stale_gen,
         frame_epoch_ms=now_ms,
         observation_in="obs_stale_1",
@@ -164,7 +163,7 @@ async def test_guarded_stale_set_value_recovers_once_and_irreversible_gates_thro
     assert refresh_calls == 1
     assert r_set["observation_in"] == "obs_stale_1"
     assert r_set["observation_out"] == "obs_fresh_2"
-    assert h.field_value == "Zahin"
+    assert h.field_value == "Sample Customer"
 
     # 2. irreversible=True MUST invoke ClickPacing.reviewer even when pacing.mode == "monitor"
     r_ok = await ex.execute_guarded(

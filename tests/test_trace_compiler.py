@@ -21,7 +21,6 @@ from skydive.telemetry import TaskTrace
 from tests.test_procedures_wired import _ProcOracleServer
 
 ROOT = Path(__file__).resolve().parent.parent
-EV_DIR = ROOT / "plans/max-computer-use/evidence/T0026"
 
 
 def test_trace_compiler_refuses_unverified_raw_coords_and_password_traces(tmp_path):
@@ -160,8 +159,7 @@ async def test_live_trace_compile_canary_alice_replay_bob_42_zero_vlm(tmp_path):
         assert oracle.submissions[1] == {"name": "BOB_42", "tier": "max", "agree": True}
 
         # Persist T0026 compiler audit evidence
-        EV_DIR.mkdir(parents=True, exist_ok=True)
-        (EV_DIR / "compiler_audit.json").write_text(
+        (tmp_path / "compiler_audit.json").write_text(
             json.dumps({
                 "ok": True,
                 "procedure_name": compiled_proc.name,

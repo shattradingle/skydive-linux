@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -307,7 +308,7 @@ asyncio.run(main())
         zproc = harness.launch_zenity_entry(entry_text="initial_val", title="T0003 Direct")
         proc = subprocess.run(
             ["python3", "-c", probe],
-            env=dict(harness.env, PYTHONPATH="/home/zero/code/skydive-linux"),
+            env=dict(harness.env, PYTHONPATH=str(Path(__file__).resolve().parents[1])),
             capture_output=True,
             text=True,
             timeout=10.0,

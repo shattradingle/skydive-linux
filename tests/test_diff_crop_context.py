@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 import numpy as np
@@ -21,7 +19,6 @@ from skydive.timing import AVASTiming, FrameMeta, FrameSubmissionFence, Observat
 from skydive.vfs import TaskVFS
 from skydive.ax_tree import AXTreeDiffer
 
-EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "plans" / "max-computer-use" / "evidence" / "T0028"
 
 
 def _encode_jpeg(arr: np.ndarray, quality: int = 82) -> bytes:
@@ -229,7 +226,7 @@ def _sse_response(ndjson: str) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coords():
+async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coords(tmp_path):
     """6-turn simulated dialog cuts transmitted JPEG bytes >=70% vs full-frame-every-turn and keeps exact coords."""
     # 5 small UI updates across 6 turns (turn 4 is intentionally unchanged -> 0 bytes!)
     turn_mutations: dict[int, tuple[int, int, int, int, tuple[int, int, int], str] | None] = {
@@ -316,7 +313,6 @@ async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coor
     assert clicks_diff == clicks_full
     assert clicks_diff[-1] == (int(round(625 * 1279 / 1000)), int(round(690 * 719 / 1000)))
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     proof = {
         "ok": True,
         "turns": 6,
@@ -330,7 +326,7 @@ async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coor
         "clicks_exact_match": clicks_diff == clicks_full,
         "last_click_px": list(clicks_diff[-1]),
     }
-    (EVIDENCE_DIR / "diff_ctx.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
+    (tmp_path / "diff_ctx.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
 
 
 @pytest.mark.asyncio

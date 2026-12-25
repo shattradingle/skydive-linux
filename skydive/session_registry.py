@@ -1,6 +1,7 @@
 """Multi-seat session registry with per-seat locks, observations, and teardown (T0012)."""
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -78,13 +79,14 @@ class SessionRegistry:
             return {"ok": False, "status": "absent", "error": f"seat_not_found:{key}"}
         try:
             await rt.executor.release_all()
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Could not release inputs for seat %s (%s)", key, type(exc).__name__)
         try:
             await rt.client.close()
         finally:
             rt.release_owner()
-        return self.seat_manager.stop(key)
+            stopped = self.seat_manager.stop(key)
+        return stopped
 
     async def close_all_isolated(self) -> None:
         for sid in [k for k in list(self._runtimes.keys()) if k != "host"]:

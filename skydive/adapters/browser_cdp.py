@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -240,8 +241,8 @@ class BrowserCdpAdapter:
                 try:
                     if existing.is_connected():
                         return existing, ""
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).debug("Cached CDP connection unavailable (%s)", type(exc).__name__)
                 self._browsers.pop(norm, None)
 
             if self._pw is None:

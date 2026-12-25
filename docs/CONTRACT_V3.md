@@ -1,10 +1,10 @@
-# Skydive-Linux Contract v3 Specification (Frozen)
+# Skydive API contract
 
-This document freezes the v3 schemas across **MCP (`TOOLS`)**, **FastAPI HTTP/WS (`/openapi.json`)**, and **CLI (`skydive --help`)**, while preserving full backward compatibility with v2 callers (`contract_version="2"` on `skydive_batch` with additive v3 receipt fields; `contract_version="3"` on `ActionRouter` and `make_job_receipt()`).
+This reference describes the MCP, HTTP, WebSocket, and CLI interfaces. MCP batches retain v2 fields and include additional receipt fields. Router and job receipts use contract version 3.
 
 ## 1. Status Vocabulary & Receipt Contract
 
-### Truthful Statuses
+### Statuses
 - `verified` — independent oracle / readback / predicate confirmed the intended state.
 - `executed_unverified` — OS inputs were delivered without an independent post-condition predicate.
 - `blocked` — preflight / policy / `observation_id` / `HUMAN_HOLD` / lock prevented side effects (`0` OS mutations).
@@ -39,7 +39,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 2. Frozen MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 19 Tools)
+## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 19 Tools)
 
 | Tool | Required Args | Properties & Defaults |
 |---|---|---|
@@ -72,7 +72,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 3. Frozen HTTP / WebSocket API (`skydive.server.create_app()`)
+## 3. HTTP / WebSocket API (`skydive.server.create_app()`)
 
 | Route | Methods | Purpose |
 |---|---|---|
@@ -90,9 +90,9 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 4. Frozen CLI Subcommands (`skydive --help`)
+## 4. CLI Subcommands (`skydive --help`)
 
-- `skydive doctor [--json]` — Doctor v2 probing all 9 capability groups (exits `1` when `mode="unavailable"`).
+- `skydive doctor [--json]` — Report capture, input, and optional capabilities. Exits `1` when full control is unavailable.
 - `skydive bench` — Steady-state Wayland capture, Hyprland IPC, and SSE parser benchmark.
 - `skydive cap <out>` — Single screenshot capture with cursor overlay.
 - `skydive ax [--app <name>]` — Active-window scoped AT-SPI2 dump.
@@ -100,4 +100,4 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 - `skydive mcp` — Stdio JSON-RPC MCP server.
 - `skydive serve [--host 127.0.0.1] [--port 8799] [--ring] [--allow-remote --auth-token ...]` — HTTP/WS + `SwarmSeatHub` daemon.
 - `skydive win {cap,act,fit}` — Window-scoped capture, dry-run/guarded actions, and floating fit.
-- `skydive proc {list,run,compile}` — List, replay (`0` VLM calls), and compile secret-free parameterized procedures.
+- `skydive proc {list,run,compile}` — List, replay (`0` VLM calls), or compile parameterized procedures.

@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""Performance regression & cost dashboard + CI threshold gate (T0043, REQ-01/03/08).
-
-Compares a current Skydive benchmark/stress JSON against a baseline JSON (e.g. the
-Day-1 frozen scorecard at `plans/max-computer-use/evidence/T0008/scorecard.json`),
-renders a reproducible Markdown + JSON comparison table, and exits non-zero when:
-  - p95 capture/diff latency regresses beyond `--max-p95-regression` (default 0.20 = +20%)
-  - `verified_rate` drops below `--min-verified-rate` (default 0.95)
-  - `false_verified` / `false_verified_rate` is > 0
-"""
+"""Compare two reports from the same benchmark and flag measured regressions."""
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,10 +14,12 @@ METRICS: tuple[tuple[str, str, str], ...] = (
     ("cap_p95_ms", "Capture p95 (ms)", "lower"),
     ("diff_p50_ms", "CAP_DIFF p50 (ms)", "lower"),
     ("diff_p95_ms", "CAP_DIFF p95 (ms)", "lower"),
-    ("vlm_calls", "VLM / Planner Calls", "lower"),
+    ("vlm_calls", "VLM Calls", "lower"),
+    ("planner_calls", "Planner Calls", "lower"),
     ("image_bytes", "Avg Image Bytes", "lower"),
     ("verified_rate", "Verified Completion Rate", "higher"),
-    ("verified_jobs_per_human_hour", "Verified Jobs / Hour (wall or ref)", "higher"),
+    ("verified_jobs_per_human_hour", "Verified Jobs per Human-Hour", "higher"),
+    ("verified_jobs_per_wall_hour", "Verified Jobs per Wall-Hour", "higher"),
 )
 
 
@@ -33,8 +28,8 @@ def _num(val: Any) -> float | None:
         return None
     try:
         f = float(val)
-        return f if f == f else None  # reject NaN
-    except (TypeError, ValueError):
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -51,8 +46,19 @@ def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
     live = data.get("live_capture") if isinstance(data.get("live_capture"), dict) else {}
     suite = data.get("suite") if isinstance(data.get("suite"), dict) else {}
     s_metrics = suite.get("metrics") if isinstance(suite.get("metrics"), dict) else {}
-    cap_block = data.get("capture") if isinstance(data.get("capture"), dict) else {}
-    diff_block = data.get("diff") if isinstance(data.get("diff"), dict) else {}
+    simulated = data.get("benchmark_valid") is False or data.get("simulated_only") is True
+    if simulated:
+        return {
+            **dict.fromkeys(key for key, _, _ in METRICS),
+            "cap_p50_ms": _num(live.get("p50_ms")) if live.get("available") else None,
+            "cap_p95_ms": _num(live.get("p95_ms")) if live.get("available") else None,
+            "image_bytes": _num(live.get("avg_image_bytes")) if live.get("available") else None,
+            "false_verified": None,
+        }
+    cap_block = data.get("capture", data.get("cap_full"))
+    cap_block = cap_block if isinstance(cap_block, dict) else {}
+    diff_block = data.get("diff", data.get("cap_diff"))
+    diff_block = diff_block if isinstance(diff_block, dict) else {}
 
     cap_p50 = _first_num(
         data.get("cap_p50_ms"),
@@ -78,13 +84,15 @@ def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
     )
     vlm_calls = _first_num(
         data.get("vlm_calls"),
+        s_metrics.get("vlm_calls"),
+    )
+    planner_calls = _first_num(
         data.get("planner_calls"),
         s_metrics.get("planner_calls"),
     )
     image_bytes = _first_num(
         data.get("image_bytes"),
         data.get("avg_image_bytes"),
-        data.get("avg_diff_bytes"),
         live.get("avg_image_bytes"),
     )
     verified_rate = _first_num(
@@ -97,15 +105,18 @@ def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
         if v_jobs is not None and t_jobs and t_jobs > 0:
             verified_rate = v_jobs / t_jobs
 
-    jphh = _first_num(
+    human_throughput = _first_num(
         data.get("verified_jobs_per_human_hour"),
         s_metrics.get("verified_jobs_per_human_hour"),
     )
-    if jphh is None:
+    wall_throughput = _first_num(
+        data.get("verified_jobs_per_wall_hour"), s_metrics.get("verified_jobs_per_wall_hour"),
+    )
+    if wall_throughput is None:
         v_jobs = _num(data.get("verified_jobs"))
         wall_s = _num(data.get("wall_seconds"))
         if v_jobs is not None and wall_s and wall_s > 0:
-            jphh = round(v_jobs / (wall_s / 3600.0), 1)
+            wall_throughput = round(v_jobs / (wall_s / 3600.0), 1)
 
     false_verified = _first_num(
         data.get("false_verified"),
@@ -119,9 +130,11 @@ def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
         "diff_p50_ms": diff_p50,
         "diff_p95_ms": diff_p95,
         "vlm_calls": vlm_calls,
+        "planner_calls": planner_calls,
         "image_bytes": image_bytes,
         "verified_rate": verified_rate,
-        "verified_jobs_per_human_hour": jphh,
+        "verified_jobs_per_human_hour": human_throughput,
+        "verified_jobs_per_wall_hour": wall_throughput,
         "false_verified": false_verified,
     }
 
@@ -158,14 +171,15 @@ def compare_reports(
         elif b is not None:
             status = "BASELINE_ONLY"
 
-        # Latency p95 regression gate (> max_p95_regression)
-        if key in ("cap_p95_ms", "diff_p95_ms") and b is not None and c is not None and b > 0:
-            ratio = (c - b) / b
-            if ratio > max_p95_regression:
+        if key in ("cap_p95_ms", "diff_p95_ms") and b is not None and b > 0:
+            if c is None or c <= 0:
+                status = "MISSING_CURRENT"
+                regressions.append(f"Missing current measurement for {key}.")
+            elif (c - b) / b > max_p95_regression:
                 status = "REGRESSION"
                 regressions.append(
-                    f"REGRESSION: {key} regressed by +{ratio * 100.0:.1f}% "
-                    f"({c:.3f} ms vs baseline {b:.3f} ms; max allowed +{max_p95_regression * 100.0:.1f}%)"
+                    f"REGRESSION: {key} rose from {b:.3f} ms to {c:.3f} ms "
+                    f"(maximum increase {max_p95_regression:.0%})."
                 )
 
         # Verified rate gate
@@ -185,6 +199,13 @@ def compare_reports(
             "pct_change": pct_change,
             "status": status,
         })
+
+    comparable_p95 = any(
+        base[key] is not None and base[key] > 0 and cur[key] is not None and cur[key] > 0
+        for key in ("cap_p95_ms", "diff_p95_ms")
+    )
+    if not regressions and not comparable_p95 and cur["verified_rate"] is None and cur["false_verified"] is None:
+        regressions.append("No comparable p95 latency or current verification metric was supplied.")
 
     fv = cur.get("false_verified")
     if fv is not None and fv > 0:
@@ -207,7 +228,7 @@ def _fmt_val(key: str, val: float | None) -> str:
         return "—"
     if key == "verified_rate":
         return f"{val * 100.0:.2f}%"
-    if key in ("vlm_calls", "image_bytes"):
+    if key in ("vlm_calls", "planner_calls", "image_bytes"):
         return f"{int(round(val)):,}"
     return f"{val:.2f}"
 
@@ -230,7 +251,7 @@ def render_markdown(
     current_path: str = "",
 ) -> str:
     lines = [
-        "# Skydive Performance Regression & Cost Dashboard",
+        "# Skydive benchmark comparison",
         "",
         f"- **Verdict:** **`{report['verdict']}`**",
         f"- **Baseline:** `{baseline_path}`",
@@ -257,8 +278,8 @@ def render_markdown(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Compare Skydive benchmark JSONs and enforce CI regression gates.")
-    ap.add_argument("--baseline", required=True, help="Path to baseline JSON (e.g. evidence/T0008/scorecard.json)")
+    ap = argparse.ArgumentParser(description="Compare JSON reports from the same Skydive benchmark.")
+    ap.add_argument("--baseline", required=True, help="Path to the baseline report JSON")
     ap.add_argument("--current", required=True, help="Path to current benchmark/stress JSON")
     ap.add_argument("--out", default="", help="Optional Markdown report output path")
     ap.add_argument("--json-out", default="", help="Optional JSON diff output path")

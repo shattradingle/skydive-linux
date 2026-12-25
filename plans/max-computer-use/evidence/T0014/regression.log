@@ -1,3 +1,0 @@
-snapshot 100 p50_ms 11.88 p95_ms 13.34
-batch 100 p50_ms 11.87 p95_ms 13.18
-CAP n=100 total p50=7.36ms p95=11.66ms | cap_ms p50=5.25 p95=9.18 | enc_ms p50=1.0 p95=3.1

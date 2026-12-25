@@ -1,4 +1,4 @@
-"""Reproducible job & latency benchmark manifest runner for Skydive-Linux."""
+"""Run a simulated contract suite and optionally measure separate Wayland capture latency."""
 from __future__ import annotations
 
 import argparse
@@ -47,9 +47,9 @@ async def _measure_live_capture(samples: int) -> dict[str, Any]:
         return {
             "available": False,
             "samples": 0,
-            "p50_ms": 0.0,
-            "p95_ms": 0.0,
-            "avg_image_bytes": 0,
+            "p50_ms": None,
+            "p95_ms": None,
+            "avg_image_bytes": None,
             "total_image_bytes": 0,
             "compositor": "none",
             "output": "",
@@ -95,16 +95,9 @@ async def run_benchmark(*, mix: str, seed: int = 42, latency_samples: int = 100,
         raise ValueError(f"unsupported mix {mix!r}; expected one of {SUPPORTED_MIXES}")
 
     suite = await run_headless_job_suite(seed=seed)
-    live = (
-        await _measure_live_capture(0 if skip_live_latency else latency_samples)
-    )
+    live = await _measure_live_capture(0 if skip_live_latency else latency_samples)
 
     metrics = suite["metrics"]
-    job_elapsed = [float(j["elapsed_ms"]) for j in suite["jobs"]]
-    p50_ms = live["p50_ms"] if live["available"] else round(statistics.median(job_elapsed), 2)
-    p95_ms = live["p95_ms"] if live["available"] else round(_p95(job_elapsed), 2)
-    image_bytes = live["avg_image_bytes"] if live["available"] else 0
-
     return {
         "schema_version": "1",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -118,10 +111,11 @@ async def run_benchmark(*, mix: str, seed: int = 42, latency_samples: int = 100,
         "verified_rate": metrics["verified_completion_rate"],
         "false_verified_rate": metrics["false_completions_per_claimed_success"],
         "unintended_mutation_rate": metrics["unintended_mutations_per_attempt"],
-        "p50_ms": p50_ms,
-        "p95_ms": p95_ms,
-        "vlm_calls": metrics["planner_calls"],
-        "image_bytes": image_bytes,
+        "p50_ms": live["p50_ms"],
+        "p95_ms": live["p95_ms"],
+        "vlm_calls": None,
+        "planner_calls": metrics["planner_calls"],
+        "image_bytes": live["avg_image_bytes"],
         "verified_jobs_per_human_hour": metrics["verified_jobs_per_human_hour"],
         "live_capture": live,
         "suite": suite,
@@ -136,7 +130,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Skydive-Linux benchmark mix and emit manifest JSON.")
+    parser = argparse.ArgumentParser(description="Run simulated contract checks and optional live capture timing.")
     parser.add_argument("--mix", required=True, help=f"Benchmark mix ({', '.join(SUPPORTED_MIXES)})")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--latency-samples", type=int, default=100)
@@ -165,10 +159,11 @@ def main(argv: list[str] | None = None) -> int:
         "out": str(out_path),
         "git_rev": payload["git_rev"],
         "mix": payload["mix"],
+        "simulated_only": payload["simulated_only"],
         "verified_rate": payload["verified_rate"],
         "p50_ms": payload["p50_ms"],
         "p95_ms": payload["p95_ms"],
-        "vlm_calls": payload["vlm_calls"],
+        "planner_calls": payload["planner_calls"],
         "image_bytes": payload["image_bytes"],
     }))
     return 0

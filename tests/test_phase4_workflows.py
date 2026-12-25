@@ -1,4 +1,4 @@
-"""T0032 Phase 4 Integration Gate: 30-run Compiled Multi-App Workflows & Token Budget Certification.
+"""Check procedure compilation, replay, and drift recovery in three private Sway workflows.
 
 Executes 3 realistic recurring workflows across 10 trials each (30 total runs) inside
 isolated headed Sway seats:
@@ -9,7 +9,7 @@ isolated headed Sway seats:
 For each workflow:
   - Trial 1: executes semantic intents via HierarchicalPlanner + ActionRouter, verifies via oracle,
     and auto-compiles verified TaskTrace into ProcedureStore via TraceCompiler.
-  - Trials 2-9: replays compiled Procedure via ProcedureRunner at 0 planner calls & 0 image bytes
+  - Trials 2-9: replays compiled Procedure via ProcedureRunner without planner calls
     across distinct parameters, restarts, and repositions.
   - Trial 10 (Drift Negative): injects button rename + app version bump, asserts drift_invalidated=True,
     0 wrong clicks, and clean handoff to planner to recover & verify!
@@ -23,20 +23,15 @@ import shutil
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
-import httpx
 import pytest
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
 from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.agent import AgentConfig, SkydiveAgent
 from skydive.compiler import TraceCompiler
 from skydive.procedures import ProcedureRunner, ProcedureStore
 from skydive.router import ActionContext, ActionRouter
@@ -45,8 +40,6 @@ from skydive.seat import SeatConfig, SeatManager
 from skydive.seat_apps import SeatAppLauncher
 from skydive.telemetry import TaskTrace
 
-EVIDENCE_DIR = Path(__file__).resolve().parent.parent / "plans" / "max-computer-use" / "evidence" / "T0032"
-BASELINE_SCORECARD = Path(__file__).resolve().parent.parent / "plans" / "max-computer-use" / "evidence" / "T0008" / "scorecard.json"
 
 HAS_LIVE_DEPS = bool(shutil.which("sway") and shutil.which("dbus-run-session"))
 
@@ -260,7 +253,7 @@ async def main():
             param_map={{"Profile Name": "profile", "Compact Mode": "compact"}},
             canary_literals=("CANARY_SECRET_W2",),
         )
-        trials.append({{"trial": 1, "route": "semantic_router", "verified": True, "planner_calls": 1, "image_bytes": 0}})
+        trials.append({{"trial": 1, "route": "semantic_router", "verified": True}})
 
         # Trials 2-9: Replay compiled procedure at 0 planner calls & 0 image bytes (with real app restart before Trial 6!)
         for idx in range(2, 10):
@@ -311,7 +304,7 @@ async def main():
             time.sleep(0.05)
         st = json.loads(state_file.read_text(encoding="utf-8"))
         assert st["profile"] == "DriftUser" and st["compact"] is True and st["save_label"] == "Apply Settings"
-        trials.append({{"trial": 10, "route": "drift_recovered", "verified": True, "planner_calls": 1, "image_bytes": 0, "drift_invalidated": True, "wrong_clicks": 0}})
+        trials.append({{"trial": 10, "route": "drift_recovered", "verified": True, "drift_invalidated": True, "wrong_clicks": 0}})
     finally:
         app_proc.terminate()
         try:
@@ -340,7 +333,7 @@ asyncio.run(main())
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_LIVE_DEPS, reason="sway/dbus-run-session not installed")
 @pytest.mark.asyncio
-async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: Path):
+async def test_live_compiled_workflows_replay_and_recover_from_drift(tmp_path: Path):
     """Certify Phase 4 across 3 recurring multi-app workflows (30 runs total) + Trial 10 drift invalidation."""
     sway_before = _list_sway_pids()
     store_path = tmp_path / "phase4_procedures.json"
@@ -394,7 +387,7 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
             param_map={"Customer": "customer", "Tier": "tier", "Agree Terms": "agree", "step_0": "url"},
             canary_literals=("CANARY_SECRET_W1",),
         )
-        w1_trials.append({"trial": 1, "route": "semantic_router", "verified": True, "planner_calls": 1, "image_bytes": 0})
+        w1_trials.append({"trial": 1, "route": "semantic_router", "verified": True})
 
         tiers = [("Starter", "starter"), ("Pro", "pro"), ("Max", "max")]
         for idx in range(2, 10):
@@ -446,7 +439,7 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
             res = await router.execute(intent, ctx)
             assert res["ok"] and res["status"] == "verified"
         assert oracle.submissions_w1[-1] == {"customer": "DriftBuyer", "tier": "max", "agree": True}
-        w1_trials.append({"trial": 10, "route": "drift_recovered", "verified": True, "planner_calls": 1, "image_bytes": 0, "drift_invalidated": True, "wrong_clicks": 0})
+        w1_trials.append({"trial": 10, "route": "drift_recovered", "verified": True, "drift_invalidated": True, "wrong_clicks": 0})
 
         # ==================================================================
         # WORKFLOW 2: GTK4 Preference Toggle + Save (10 trials inside same isolated Sway seat)
@@ -496,7 +489,7 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
             param_map={"step_0": "url", "Order ID": "order_id"},
             canary_literals=("CANARY_SECRET_W3",),
         )
-        w3_trials.append({"trial": 1, "route": "semantic_router", "verified": True, "planner_calls": 1, "image_bytes": 0})
+        w3_trials.append({"trial": 1, "route": "semantic_router", "verified": True})
 
         for idx in range(2, 10):
             oid = f"ORD-{1000 + idx}"
@@ -556,7 +549,7 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
         while time.monotonic() < deadline and oracle.submissions_w3[-1]["order_id"] != "ORD-DRIFT":
             time.sleep(0.02)
         assert oracle.submissions_w3[-1] == {"order_id": "ORD-DRIFT"}
-        w3_trials.append({"trial": 10, "route": "drift_recovered", "verified": True, "planner_calls": 1, "image_bytes": 0, "drift_invalidated": True, "wrong_clicks": 0})
+        w3_trials.append({"trial": 10, "route": "drift_recovered", "verified": True, "drift_invalidated": True, "wrong_clicks": 0})
 
     finally:
         if cdp_adapter is not None:
@@ -585,36 +578,18 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
     total_runs = len(all_trials)
     verified_runs = sum(1 for t in all_trials if t["verified"])
     verified_rate = round(verified_runs / total_runs, 4)
-    total_planner_calls = sum(int(t["planner_calls"]) for t in all_trials)
-    total_image_bytes = sum(int(t["image_bytes"]) for t in all_trials)
 
-    # Compare against Phase 1 Day-1 baseline (evidence/T0008/scorecard.json):
-    # Phase 1 baseline: 35 planner calls / 8 jobs (~4.375/job -> 131 planner calls over 30 runs),
-    # avg_image_bytes = 122,638 bytes/turn * 30 runs = 3,679,140 bytes (at 1 frame/run conservative floor)
-    base_data = json.loads(BASELINE_SCORECARD.read_text(encoding="utf-8"))
-    base_bytes_per_frame = int(base_data["live_capture"]["avg_image_bytes"])
-    baseline_planner_30 = 30 * 3  # conservative 3 VLM turns per workflow without procedures/router
-    baseline_bytes_30 = baseline_planner_30 * base_bytes_per_frame
-    planner_reduction_pct = round((1.0 - total_planner_calls / baseline_planner_30) * 100.0, 2)
-    image_bytes_reduction_pct = round((1.0 - total_image_bytes / baseline_bytes_30) * 100.0, 2)
-
+    for trials in (w1_trials, w2_trials, w3_trials):
+        assert [trial["trial"] for trial in trials] == list(range(1, 11))
+        assert [trial["route"] for trial in trials] == ["semantic_router", *(["procedure"] * 8), "drift_recovered"]
     assert total_runs == 30
     assert verified_rate >= 0.90
-    assert planner_reduction_pct >= 70.0
-    assert image_bytes_reduction_pct >= 70.0
 
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     bench = {
-        "gate": "Phase 4 Integration Gate (T0032)",
+        "suite": "Scripted procedure replay and drift checks",
         "total_trials": total_runs,
         "verified_trials": verified_runs,
         "verified_rate": verified_rate,
-        "total_planner_calls": total_planner_calls,
-        "baseline_planner_calls_30": baseline_planner_30,
-        "planner_calls_reduction_pct": planner_reduction_pct,
-        "total_image_bytes": total_image_bytes,
-        "baseline_image_bytes_30": baseline_bytes_30,
-        "image_bytes_reduction_pct": image_bytes_reduction_pct,
         "canary_leaks_in_procedures_json": canary_leaks,
         "drift_invalidated_count": 3,
         "drift_wrong_clicks": 0,
@@ -625,5 +600,5 @@ async def test_phase4_30_run_compiled_workflows_and_token_budget_gate(tmp_path: 
             "w3_cross_export_confirm": w3_trials,
         },
     }
-    (EVIDENCE_DIR / "proc_bench.json").write_text(json.dumps(bench, indent=2), encoding="utf-8")
-    (EVIDENCE_DIR / "drift_neg.log").write_text("\n".join(drift_logs) + "\n", encoding="utf-8")
+    (tmp_path / "proc_bench.json").write_text(json.dumps(bench, indent=2), encoding="utf-8")
+    (tmp_path / "drift_neg.log").write_text("\n".join(drift_logs) + "\n", encoding="utf-8")

@@ -16,20 +16,15 @@ from typing import Any
 from .policy import SecurityPolicy
 from .seat import SeatHandle
 
-_CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
-
-
 def find_chromium_binary() -> str:
-    env_bin = os.environ.get("SKYDIVE_CHROMIUM_BIN", "").strip()
-    if env_bin and os.path.exists(env_bin):
-        return env_bin
-    for p in _CHROMIUM_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
+    """Resolve the configured executable or find a browser on PATH."""
+    configured = os.environ.get("SKYDIVE_CHROMIUM_BIN", "").strip()
+    if configured:
+        return shutil.which(configured) or ""
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        executable = shutil.which(name)
+        if executable:
+            return executable
     return ""
 
 

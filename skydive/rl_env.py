@@ -1,16 +1,9 @@
-"""Harbor/OSWorld-style verifiable Linux RL environment over headless Sway (T0054).
-
-Exposes a deterministic `reset(task_id) -> step(action) -> verify() -> close()` lifecycle
-backed by real isolated headless Sway seats (`SeatManager`), real Linux applications
-(GTK4, Chromium/Firefox, LibreOffice, SQLite, Terminal), and strictly out-of-band
-state verifiers (filesystem, SQLite, HTTP/DOM, OOXML/ODF XML, stdout/exit code).
-
-Zero mocked desktops, zero hardcoded human timings, zero self-graded rewards.
-"""
+"""Run desktop tasks in isolated Sway seats and verify the resulting application state."""
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -21,15 +14,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.atspi_adapter import AtspiSemanticAdapter
 from .adapters.browser_cdp import BrowserCdpAdapter
-from .ax_tree import AXTreeDiffer
 from .native_client import NativeWaylandClient
 from .policy import SecurityPolicy
 from .router import ActionContext, ActionRouter
 from .seat import SeatConfig, SeatHandle, SeatManager
 from .seat_apps import SeatAppLauncher
 from .timing import FrameSubmissionFence, monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 FAILURE_TAXONOMY: tuple[str, ...] = (
     "oracle_mismatch",
@@ -166,14 +159,15 @@ class SkydiveRLEnv:
                 p.terminate()
                 try:
                     p.wait(timeout=2.0)
-                except Exception:
+                except subprocess.TimeoutExpired:
                     p.kill()
+                    p.wait()
         self._episode_procs.clear()
         for fn in self._episode_cleanups:
             try:
                 fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Episode cleanup failed (%s)", type(exc).__name__)
         self._episode_cleanups.clear()
         if self._workspace is not None and self._workspace.exists():
             shutil.rmtree(self._workspace, ignore_errors=True)
@@ -315,7 +309,7 @@ class SkydiveRLEnv:
             db_rel = str(action.get("db") or "")
             sql = str(action.get("sql") or "")
             db_path = (ws / db_rel).resolve()
-            if not str(db_path).startswith(str(ws.resolve())):
+            if not db_path.is_relative_to(ws.resolve()):
                 return {"ok": False, "status": "blocked", "error": "policy_denied:path_escape"}, monotonic_ms() - t_act0
             con = sqlite3.connect(str(db_path))
             try:
@@ -329,7 +323,9 @@ class SkydiveRLEnv:
             src_rel = str(action.get("input") or "")
             fmt = str(action.get("to") or "ods").strip().lower()
             src_path = (ws / src_rel).resolve()
-            if not str(src_path).startswith(str(ws.resolve())) or not src_path.exists():
+            if not src_path.is_relative_to(ws.resolve()):
+                return {"ok": False, "status": "blocked", "error": "policy_denied:path_escape"}, monotonic_ms() - t_act0
+            if not src_path.is_file():
                 return {"ok": False, "status": "absent", "error": f"missing_office_input:{src_rel}"}, monotonic_ms() - t_act0
             lo_prof = ws / ".lo_profile"
             lo_bin = shutil.which("soffice") or shutil.which("libreoffice")
@@ -430,8 +426,9 @@ asyncio.run(run())
                     txt = (await page.locator(sel).inner_text()).strip()
                 if out_file:
                     target_p = (ws / out_file).resolve()
-                    if str(target_p).startswith(str(ws.resolve())):
-                        target_p.write_text(txt + "\n", encoding="utf-8")
+                    if not target_p.is_relative_to(ws.resolve()):
+                        return {"ok": False, "status": "blocked", "error": "policy_denied:path_escape"}, monotonic_ms() - t_act0
+                    target_p.write_text(txt + "\n", encoding="utf-8")
                 return {"ok": True, "status": "verified", "route": "browser_cdp", "text": txt}, monotonic_ms() - t_act0
 
             cmd = dict(action)
@@ -517,15 +514,17 @@ asyncio.run(run())
         if self._cdp is not None:
             try:
                 await asyncio.wait_for(self._cdp.close(), timeout=5.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Browser connection cleanup failed (%s)", type(exc).__name__)
             self._cdp = None
         self._cdp_url = ""
-        if self._wl_client is not None:
-            await self._wl_client.close()
+        try:
+            if self._wl_client is not None:
+                await self._wl_client.close()
+        finally:
             self._wl_client = None
-        self._seat_mgr.stop_all()
-        self._seat = None
-        if self._chrome_profile is not None and self._chrome_profile.exists():
-            shutil.rmtree(self._chrome_profile, ignore_errors=True)
-        self._chrome_profile = None
+            self._seat_mgr.stop_all()
+            self._seat = None
+            if self._chrome_profile is not None and self._chrome_profile.exists():
+                shutil.rmtree(self._chrome_profile, ignore_errors=True)
+            self._chrome_profile = None

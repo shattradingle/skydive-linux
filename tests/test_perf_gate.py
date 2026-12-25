@@ -1,4 +1,4 @@
-"""T0043: Unit tests for bench_report.py performance regression & cost gate."""
+"""Exercise benchmark comparison at the CLI and report boundaries."""
 from __future__ import annotations
 
 import json
@@ -11,9 +11,11 @@ from bench_report import compare_reports, extract_metrics, render_markdown
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_bench_report_passes_t0008_vs_t0040_and_generates_complete_table(tmp_path):
-    baseline = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0008" / "scorecard.json"
-    current = REPO_ROOT / "plans" / "max-computer-use" / "evidence" / "T0040" / "4app_stress.json"
+def test_bench_report_compares_matching_capture_reports(tmp_path):
+    baseline = tmp_path / "baseline.json"
+    current = tmp_path / "current.json"
+    baseline.write_text(json.dumps({"cap_full": {"p50_ms": 6.5, "p95_ms": 10.0}}))
+    current.write_text(json.dumps({"cap_full": {"p50_ms": 6.0, "p95_ms": 9.0}}))
     out_md = tmp_path / "dashboard.md"
     out_json = tmp_path / "dashboard.json"
 
@@ -50,7 +52,7 @@ def test_bench_report_passes_t0008_vs_t0040_and_generates_complete_table(tmp_pat
         assert key in md
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["ok"] is True
-    assert data["current_metrics"]["verified_rate"] == 1.0
+    assert data["current_metrics"]["cap_p95_ms"] == 9.0
 
 
 def test_bench_report_catches_synthetic_p95_latency_and_verified_regressions(tmp_path):
@@ -106,3 +108,27 @@ def test_extract_metrics_supports_bench_latency_and_clean_pass():
     assert m["diff_p95_ms"] == 4.9
     rep = compare_reports({"cap_p95_ms": 10.0, "diff_p95_ms": 5.0}, m, max_p95_regression=0.20)
     assert rep["ok"] is True
+
+
+def test_missing_gate_metrics_cannot_pass():
+    report = compare_reports({"cap_p95_ms": 10.0}, {"cap_full": {"p95_ms": float("inf")}, "verified_rate": 1.0})
+    assert report["ok"] is False
+    assert report["current_metrics"]["cap_p95_ms"] is None
+    assert report["regressions"] == ["Missing current measurement for cap_p95_ms."]
+
+
+def test_wall_clock_throughput_and_planner_calls_keep_their_units():
+    metrics = extract_metrics({"verified_jobs": 2, "wall_seconds": 1800, "planner_calls": 3})
+    assert metrics["verified_jobs_per_wall_hour"] == 4
+    assert metrics["verified_jobs_per_human_hour"] is None
+    assert metrics["planner_calls"] == 3
+    assert metrics["vlm_calls"] is None
+
+
+def test_simulated_contract_results_cannot_pass_a_live_gate():
+    report = compare_reports(
+        {"p95_ms": 12.0},
+        {"simulated_only": True, "p95_ms": 0.01, "verified_rate": 1.0},
+    )
+    assert report["ok"] is False
+    assert report["current_metrics"]["verified_rate"] is None

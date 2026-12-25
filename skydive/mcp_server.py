@@ -53,7 +53,7 @@ TOOLS = [
     },
     {
         "name": "skydive_batch",
-        "description": "Preflight and execute an ordered batch of Skydive actions fail-fast at <0.2ms Wayland virtual-input speed in ONE roundtrip, wait minimally via ActionSettler frame-hash settle, and optionally return the post-action screenshot (with fresh observation_id) + AX diff. Returns contract_version '2' with additive v3 receipt fields (ok, status, verified, route, observation_in, observation_out, predicate, planner_calls, image_bytes, elapsed_ms, failed_step, completed_prefix, skipped_suffix, rolled_back=false). Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, scroll_until, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, select_option, set_numeric, grab_focus, navigate, set_input_files, terminal_run, wait_until.",
+        "description": "Preflight an ordered input batch, stop on failure, and optionally return a new observation with a screenshot and accessibility diff. Returns contract_version '2' with additive v3 receipt fields (ok, status, verified, route, observation_in, observation_out, predicate, planner_calls, image_bytes, elapsed_ms, failed_step, completed_prefix, skipped_suffix, rolled_back=false). Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, scroll_until, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, select_option, set_numeric, grab_focus, navigate, set_input_files, terminal_run, wait_until.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,12 +71,12 @@ TOOLS = [
     },
     {
         "name": "skydive_windows",
-        "description": "Instant (<0.2ms) Hyprland inventory of open windows, workspaces, active window, cursor position, and monitors.",
+        "description": "List open windows, workspaces, the active window, the cursor position, and monitors through Hyprland IPC.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "skydive_focus",
-        "description": "Instant (<0.5ms) deterministic window or workspace focus via Hyprland IPC (by window_class, title substring, address, or workspace).",
+        "description": "Focus a window or workspace through Hyprland IPC using a window class, title substring, address, or workspace.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -5,7 +5,6 @@ import asyncio
 import http.server
 import io
 import json
-import math
 import os
 import shutil
 import socket
@@ -20,25 +19,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from skydive.seat_apps import find_chromium_binary
 from skydive.executor import DesktopExecutor, ExecutorSettings
 from skydive.input_guard import InputGuard
 from skydive.native_client import NativeWaylandClient
 from skydive.runtime import build_runtime
 from skydive.seat import SeatConfig, SeatManager
 from skydive.timing import FrameSubmissionFence
-
-CHROMIUM_CANDIDATES = (
-    "/home/zero/.opencode/bin/chromium",
-    shutil.which("chromium") or "",
-    shutil.which("google-chrome") or "",
-)
-
-
-def _find_chromium() -> str:
-    for p in CHROMIUM_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return ""
 
 
 def _free_port() -> int:
@@ -220,7 +207,7 @@ def test_logical_dimensions_preferred_over_physical_mode():
 @pytest.mark.asyncio
 async def test_live_sway_geometry_matrix():
     sway_bin = shutil.which("sway")
-    chromium_bin = _find_chromium()
+    chromium_bin = find_chromium_binary()
     if not sway_bin or not chromium_bin:
         pytest.skip("sway or chromium not installed")
 
