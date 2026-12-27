@@ -1,0 +1,308 @@
+"""Sub-millisecond local command grammar (0 LLM calls, £0) routing straight into FastActor + HyprIPC."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .fast_actor import ActorStep
+from .keymap import CHAR_TO_KEY, MODIFIER_NAMES, NAMED_KEYS
+
+# Exact natural-language shortcuts -> key chords (0 ms, no model)
+_SHORTCUT_PHRASES: dict[str, str] = {
+    "next tab": "ctrl+tab",
+    "previous tab": "ctrl+shift+tab",
+    "prev tab": "ctrl+shift+tab",
+    "new tab": "ctrl+t",
+    "open new tab": "ctrl+t",
+    "close tab": "ctrl+w",
+    "reopen tab": "ctrl+shift+t",
+    "reopen closed tab": "ctrl+shift+t",
+    "reload": "ctrl+r",
+    "refresh": "ctrl+r",
+    "hard refresh": "ctrl+shift+r",
+    "go back": "alt+left",
+    "back": "alt+left",
+    "go forward": "alt+right",
+    "forward": "alt+right",
+    "find": "ctrl+f",
+    "open find": "ctrl+f",
+    "address bar": "ctrl+l",
+    "focus address bar": "ctrl+l",
+    "zoom in": "ctrl+=",
+    "zoom out": "ctrl+-",
+    "reset zoom": "ctrl+0",
+    "undo": "ctrl+z",
+    "redo": "ctrl+shift+z",
+    "copy": "ctrl+c",
+    "paste": "ctrl+v",
+    "cut": "ctrl+x",
+    "select all": "ctrl+a",
+    "save": "ctrl+s",
+    "escape": "escape",
+    "enter": "enter",
+    "page down": "pagedown",
+    "page up": "pageup",
+    "go to top": "ctrl+home",
+    "top of page": "ctrl+home",
+    "go to bottom": "ctrl+end",
+    "bottom of page": "ctrl+end",
+    "fullscreen": "f11",
+    "toggle fullscreen": "f11",
+    "next window": "alt+tab",
+}
+
+_SCROLL_RE = re.compile(
+    r"^(?:please\s+)?scroll\s+(up|down|left|right)(?:\s+(?:by\s+)?(\d+|a\s+little|a\s+lot|more))?$",
+    re.IGNORECASE,
+)
+_PRESS_RE = re.compile(r"^(?:please\s+)?(?:press|hit|hotkey|key)\s+(.+)$", re.IGNORECASE)
+_TYPE_RE = re.compile(r"^(?:please\s+)?type\s+(.+)$", re.IGNORECASE)
+_CLICK_RE = re.compile(r"^(?:please\s+)?click(?:\s+on)?(?:\s+the)?\s+(.+)$", re.IGNORECASE)
+_DRAG_RE = re.compile(r"^(?:please\s+)?drag\s+(.+?)\s+(?:to|onto|into)\s+(.+)$", re.IGNORECASE)
+_FILL_RE = re.compile(r"^(?:please\s+)?(?:fill|set|enter)\s+(.+?)\s+(?:with|to|as)\s+(.+)$", re.IGNORECASE)
+_FOCUS_RE = re.compile(r"^(?:please\s+)?(?:focus|switch\s+to|go\s+to)\s+(.+)$", re.IGNORECASE)
+_REPEAT_PHRASES = frozenset({"again", "one more", "a little more", "more", "repeat", "do that again"})
+
+
+def _strip_quotes(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _valid_chord(spec: str) -> bool:
+    tokens = [t.strip().lower() for t in re.split(r"[+\s]+", spec.strip()) if t.strip()]
+    if not tokens:
+        return False
+    for tok in tokens:
+        if tok in MODIFIER_NAMES or tok in NAMED_KEYS or (len(tok) == 1 and tok in CHAR_TO_KEY):
+            continue
+        return False
+    return True
+
+
+@dataclass
+class InstantPlan:
+    """Result of parsing a natural-language command at <1 ms with zero LLM calls."""
+
+    matched: bool
+    kind: str = ""  # "shortcut" | "scroll" | "press" | "type" | "click" | "drag" | "fill" | "focus" | "repeat"
+    steps: list[ActorStep] = field(default_factory=list)
+    focus_target: str = ""
+    summary: str = ""
+    raw_command: str = ""
+
+
+class InstantCommandRouter:
+    """Deterministic sub-millisecond command parser matching everyday desktop actions without an LLM."""
+
+    def __init__(self) -> None:
+        self._last_plan: InstantPlan | None = None
+
+    def parse(
+        self,
+        text: str,
+        *,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> InstantPlan:
+        raw = " ".join(str(text or "").strip().split())
+        if not raw:
+            return InstantPlan(matched=False, raw_command="")
+        low = raw.lower().rstrip(".!")
+        if low.startswith("please "):
+            low_clean = low[7:].strip()
+        else:
+            low_clean = low
+
+        # 1. Repeat ("again", "a little more")
+        if low_clean in _REPEAT_PHRASES and self._last_plan is not None:
+            prev = self._last_plan
+            return InstantPlan(
+                matched=True,
+                kind="repeat",
+                steps=list(prev.steps),
+                focus_target=prev.focus_target,
+                summary=f"Repeat: {prev.summary}",
+                raw_command=raw,
+            )
+
+        # 2. Exact built-in shortcuts ("next tab", "zoom in", "undo", ...)
+        if low_clean in _SHORTCUT_PHRASES:
+            chord = _SHORTCUT_PHRASES[low_clean]
+            plan = InstantPlan(
+                matched=True,
+                kind="shortcut",
+                steps=[ActorStep(kind="hotkey", keys=chord, target=low_clean)],
+                summary=f"Shortcut {low_clean} ({chord})",
+                raw_command=raw,
+            )
+            self._last_plan = plan
+            return plan
+
+        # 3. Scroll ("scroll down", "scroll up 5", "scroll down a little")
+        m_scroll = _SCROLL_RE.match(low_clean)
+        if m_scroll:
+            direction = m_scroll.group(1).lower()
+            amt_raw = (m_scroll.group(2) or "").lower().strip()
+            steps_mag = 3.0
+            if amt_raw.isdigit():
+                steps_mag = max(1.0, min(30.0, float(amt_raw)))
+            elif amt_raw == "a little":
+                steps_mag = 1.5
+            elif amt_raw in ("a lot", "more"):
+                steps_mag = 7.0
+            px = steps_mag * 40.0
+            dx, dy = 0.0, 0.0
+            if direction == "down":
+                dy = px
+            elif direction == "up":
+                dy = -px
+            elif direction == "right":
+                dx = px
+            elif direction == "left":
+                dx = -px
+            plan = InstantPlan(
+                matched=True,
+                kind="scroll",
+                steps=[ActorStep(kind="scroll", scroll_dx=dx, scroll_dy=dy, region=region)],
+                summary=f"Scroll {direction} ({int(px)}px)",
+                raw_command=raw,
+            )
+            self._last_plan = plan
+            return plan
+
+        # 4. Direct key / chord ("press ctrl+t", "hit enter", "press cmd+l")
+        m_press = _PRESS_RE.match(raw)
+        if m_press:
+            chord_raw = _strip_quotes(m_press.group(1)).lower()
+            chord_norm = "+".join(t for t in re.split(r"[+\s]+", chord_raw) if t)
+            if _valid_chord(chord_norm):
+                plan = InstantPlan(
+                    matched=True,
+                    kind="press",
+                    steps=[ActorStep(kind="hotkey", keys=chord_norm, target=chord_norm)],
+                    summary=f"Press {chord_norm}",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        # 5. Direct type ("type hello world")
+        m_type = _TYPE_RE.match(raw)
+        if m_type:
+            payload = _strip_quotes(m_type.group(1))
+            if payload:
+                plan = InstantPlan(
+                    matched=True,
+                    kind="type",
+                    steps=[ActorStep(kind="type_text", text=payload)],
+                    summary=f"Type {len(payload)} chars",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        # 6. Drag ("drag Fix GPU cache to Drop Progress")
+        m_drag = _DRAG_RE.match(raw)
+        if m_drag:
+            src = _strip_quotes(m_drag.group(1))
+            dst = _strip_quotes(m_drag.group(2))
+            if src and dst:
+                plan = InstantPlan(
+                    matched=True,
+                    kind="drag",
+                    steps=[ActorStep(kind="drag", target=src, drag_to=dst, region=region)],
+                    summary=f"Drag '{src}' -> '{dst}'",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        # 7. Fill single field ("fill Subject with Q4 Summary")
+        m_fill = _FILL_RE.match(raw)
+        if m_fill:
+            fld = _strip_quotes(m_fill.group(1))
+            val = _strip_quotes(m_fill.group(2))
+            if fld and val:
+                plan = InstantPlan(
+                    matched=True,
+                    kind="fill",
+                    steps=[ActorStep(kind="fill_many", fields=[(fld, val)], region=region)],
+                    summary=f"Fill '{fld}'",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        # 8. Click ("click Apply Filter" or "click Views, Likes, Apply")
+        m_click = _CLICK_RE.match(raw)
+        if m_click:
+            body = m_click.group(1).strip()
+            # Multi-target comma list ("click Views, Likes, Apply") -> click_many burst!
+            if "," in body and not (body.startswith('"') and body.endswith('"')):
+                targets = [_strip_quotes(p) for p in body.split(",") if _strip_quotes(p)]
+                if len(targets) >= 2:
+                    plan = InstantPlan(
+                        matched=True,
+                        kind="click",
+                        steps=[ActorStep(kind="click_many", targets=targets, region=region)],
+                        summary=f"Burst click {len(targets)} targets",
+                        raw_command=raw,
+                    )
+                    self._last_plan = plan
+                    return plan
+            target = _strip_quotes(body)
+            if target:
+                plan = InstantPlan(
+                    matched=True,
+                    kind="click",
+                    steps=[ActorStep(kind="click", target=target, region=region)],
+                    summary=f"Click '{target}'",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        # 9. Focus window ("focus firefox", "switch to terminal")
+        m_focus = _FOCUS_RE.match(raw)
+        if m_focus:
+            win = _strip_quotes(m_focus.group(1))
+            if win:
+                plan = InstantPlan(
+                    matched=True,
+                    kind="focus",
+                    focus_target=win,
+                    summary=f"Focus window '{win}'",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
+
+        return InstantPlan(matched=False, raw_command=raw)
+
+
+def describe_plan(plan: InstantPlan) -> list[dict[str, Any]]:
+    """Serialize planned ActorSteps for dry-run / guide preview receipts."""
+    out: list[dict[str, Any]] = []
+    if plan.focus_target:
+        out.append({"kind": "focus", "window": plan.focus_target})
+    for st in plan.steps:
+        d: dict[str, Any] = {"kind": st.kind}
+        if st.target:
+            d["target"] = st.target
+        if st.targets:
+            d["targets"] = list(st.targets)
+        if st.fields:
+            d["fields"] = [[k, v] for k, v in st.fields]
+        if st.drag_to:
+            d["drag_to"] = st.drag_to
+        if st.text:
+            d["text"] = st.text
+        if st.keys:
+            d["keys"] = st.keys
+        if st.scroll_dx or st.scroll_dy:
+            d["scroll"] = [st.scroll_dx, st.scroll_dy]
+        out.append(d)
+    return out

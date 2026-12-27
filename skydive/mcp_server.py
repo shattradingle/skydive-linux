@@ -17,6 +17,7 @@ from .adapters.atspi_adapter import AtspiSemanticAdapter
 from .adapters.browser_cdp import BrowserCdpAdapter
 from .adapters.vision_pointing import VisionPointingAdapter
 from .agent import AgentConfig, SkydiveAgent, default_model_name
+from .chunk_planner import ChunkPlanner
 from .contracts import make_batch_result
 from .fast_actor import ActorStep, FastActor
 from .input_guard import UserInputConflict
@@ -350,6 +351,34 @@ TOOLS = [
                 "seat_id": {"type": "string"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "skydive_do",
+        "description": "Execute a natural-language desktop instruction through Tier-0 <1ms instant grammar (scroll, tabs, hotkeys, click, drag, fill, focus, repeat — 0 LLM calls) or Tier-1 split-brain ChunkPlanner, supporting live, dry_run (Glass HUD preview, 0 clicks), and guide (Glass HUD explanation cards, 0 clicks) modes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "instruction": {"type": "string"},
+                "mode": {"type": "string", "enum": ["live", "dry_run", "guide"], "default": "live"},
+                "window": {"type": "string"},
+                "region": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                },
+                "overlay": {"type": "boolean", "default": True},
+                "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
+                "planner_url": {"type": "string"},
+                "planner_model": {"type": "string"},
+                "planner_api_key": {"type": "string"},
+                "pointing_url": {"type": "string"},
+                "pointing_model": {"type": "string"},
+                "max_rounds": {"type": "integer", "default": 4},
+                "seat_id": {"type": "string"},
+            },
+            "required": ["instruction"],
         },
     },
 ]
@@ -1021,6 +1050,62 @@ class SkydiveMCPServer:
                 await ov.show()
             return {"content": [{"type": "text", "text": json.dumps({
                 "ok": True, "status": "ready", "seat_id": seat_key, "action": act,
+            })}]}
+
+        if name == "skydive_do":
+            rt, seat_key = self._get_runtime(seat_id)
+            mode = str(args.get("mode") or "live")
+            if mode == "live":
+                assert rt.baton is not None
+                b_ok, b_err = rt.baton.check_agent_allowed()
+                if not b_ok:
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "blocked", "seat_id": seat_key, "error": b_err, "reason": "human_baton_hold",
+                    })}]}
+            default_reg = None
+            reg_arg = args.get("region")
+            if isinstance(reg_arg, list) and len(reg_arg) == 4:
+                default_reg = (int(reg_arg[0]), int(reg_arg[1]), int(reg_arg[2]), int(reg_arg[3]))
+            elif args.get("window") and rt.client.hypr.available:
+                win = rt.client.hypr.find_window(window=str(args["window"]))
+                if win:
+                    at = win.get("at") or [0, 0]
+                    sz = win.get("size") or [0, 0]
+                    if int(sz[0]) > 0 and int(sz[1]) > 0:
+                        default_reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+            use_overlay = bool(args.get("overlay", seat_key == "host"))
+            ov = await self._get_overlay(seat_key, rt) if use_overlay else None
+            planner = ChunkPlanner(
+                rt.client,
+                overlay=ov,
+                safety=ActionSafetyGuard(review_mode=str(args.get("safety_mode") or "block")),
+                planner_url=args.get("planner_url"),
+                planner_api_key=args.get("planner_api_key"),
+                planner_model=args.get("planner_model"),
+                pointing_url=args.get("pointing_url"),
+                pointing_model=args.get("pointing_model"),
+            )
+            do_res = await planner.execute(
+                str(args["instruction"]),
+                mode=mode,
+                region=default_reg,
+                max_rounds=int(args.get("max_rounds", 4)),
+            )
+            return {"content": [{"type": "text", "text": json.dumps({
+                "ok": do_res.ok,
+                "status": do_res.status,
+                "mode": do_res.mode,
+                "route": do_res.route,
+                "reply": do_res.reply,
+                "seat_id": seat_key,
+                "total_ms": do_res.total_ms,
+                "planner_calls": do_res.planner_calls,
+                "clicks_executed": do_res.clicks_executed,
+                "fast_ocr_hits": do_res.fast_ocr_hits,
+                "vlm_calls": do_res.vlm_calls,
+                "kv_cache_hits": do_res.kv_cache_hits,
+                "planned_steps": do_res.planned_steps,
+                "error": do_res.error,
             })}]}
 
         raise ValueError(f"Unknown tool: {name}")

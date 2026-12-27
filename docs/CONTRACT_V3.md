@@ -39,7 +39,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 21 Tools)
+## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 22 Tools)
 
 | Tool | Required Args | Properties & Defaults |
 |---|---|---|
@@ -64,6 +64,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 | `skydive_timing` | — | *(none)* |
 | `skydive_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `seat_id` |
 | `skydive_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
+| `skydive_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `max_rounds` (`4`), `seat_id` |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
@@ -106,3 +107,6 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 - `skydive grounder {status,start,stop}` — Manage the local Vulkan `llama-server` GUI grounder (`:11480`).
 - `skydive chunk <steps_json>` — Run a `FastActor` micro-plan locally with optional `--window`, `--region`, and Glass HUD overlay.
 - `skydive abort` — Trigger an instant `$XDG_RUNTIME_DIR/skydive-abort` override (bindable to a Hyprland hotkey).
+- `skydive do "<instruction>" [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
+- `skydive bar [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
+- `skydive pip <wayland_display>` — Stream an isolated headless Sway seat in a floating PiP window.

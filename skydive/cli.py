@@ -11,6 +11,8 @@ from .adapters.atspi_adapter import AtspiSemanticAdapter
 from .adapters.browser_cdp import BrowserCdpAdapter
 from .agent import AgentConfig, SkydiveAgent
 from .ax_tree import AXTreeDiffer
+from .chunk_planner import ChunkPlanner
+from .command_bar import run_command_bar, run_seat_pip_viewer
 from .compiler import CompileError, TraceCompiler
 from .doctor import run_doctor
 from .fast_actor import FastActor, default_abort_file
@@ -354,6 +356,59 @@ def cmd_abort() -> None:
     print(json.dumps({"ok": True, "abort_file": str(p)}))
 
 
+async def cmd_do(args: argparse.Namespace) -> None:
+    client = NativeWaylandClient()
+    overlay = OverlayClient() if not args.no_overlay else None
+    await client.start()
+    if overlay is not None and not await overlay.start():
+        overlay = None
+    try:
+        reg = None
+        if args.region:
+            vals = [int(v.strip()) for v in args.region.split(",")]
+            if len(vals) != 4:
+                raise SystemExit("--region must be x,y,w,h")
+            reg = (vals[0], vals[1], vals[2], vals[3])
+        elif args.window and client.hypr.available:
+            w = client.hypr.find_window(window=args.window)
+            if w:
+                at, sz = w.get("at") or [0, 0], w.get("size") or [0, 0]
+                if int(sz[0]) > 0 and int(sz[1]) > 0:
+                    reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+        planner = ChunkPlanner(
+            client,
+            overlay=overlay,
+            safety=ActionSafetyGuard(review_mode=args.safety_mode),
+            planner_url=args.api_base or None,
+            planner_api_key=args.api_key or None,
+            planner_model=args.model or None,
+            pointing_url=args.pointing_url or None,
+            pointing_model=args.pointing_model or None,
+        )
+        res = await planner.execute(args.instruction, mode=args.mode, region=reg, max_rounds=args.max_rounds)
+        print(json.dumps({
+            "ok": res.ok,
+            "status": res.status,
+            "mode": res.mode,
+            "route": res.route,
+            "reply": res.reply,
+            "total_ms": res.total_ms,
+            "planner_calls": res.planner_calls,
+            "clicks_executed": res.clicks_executed,
+            "fast_ocr_hits": res.fast_ocr_hits,
+            "vlm_calls": res.vlm_calls,
+            "kv_cache_hits": res.kv_cache_hits,
+            "planned_steps": res.planned_steps,
+            "error": res.error,
+        }, indent=2))
+        if not res.ok:
+            raise SystemExit(1)
+    finally:
+        if overlay is not None:
+            await overlay.close()
+        await client.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="skydive", description="Wayland/wlroots computer-use engine and MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -459,6 +514,34 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("abort", help="Signal instant FastActor abort via $XDG_RUNTIME_DIR/skydive-abort (for Hyprland hotkey)")
 
+    do_p = sub.add_parser("do", help="Run a natural-language desktop command via <1ms instant grammar or split-brain ChunkPlanner")
+    do_p.add_argument("instruction", help='Natural-language command (e.g. "scroll down", "click Apply", "drag A to B")')
+    do_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
+    do_p.add_argument("--window", default="")
+    do_p.add_argument("--region", default="")
+    do_p.add_argument("--no-overlay", action="store_true")
+    do_p.add_argument("--safety-mode", choices=["block", "countdown_cancel"], default="block")
+    do_p.add_argument("--api-base", default="")
+    do_p.add_argument("--api-key", default="")
+    do_p.add_argument("--model", default="")
+    do_p.add_argument("--pointing-url", default="")
+    do_p.add_argument("--pointing-model", default="")
+    do_p.add_argument("--max-rounds", type=int, default=4)
+
+    bar_p = sub.add_parser("bar", help="Launch sleek floating dark-glass command & live-steering bar (Hyprland/Wayland)")
+    bar_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
+    bar_p.add_argument("--window", default="")
+    bar_p.add_argument("--api-base", default="")
+    bar_p.add_argument("--api-key", default="")
+    bar_p.add_argument("--model", default="")
+    bar_p.add_argument("--no-overlay", action="store_true")
+
+    pip_p = sub.add_parser("pip", help="Open a floating PiP viewer window streaming an isolated headless Sway seat")
+    pip_p.add_argument("wayland_display", help="WAYLAND_DISPLAY of the isolated seat (e.g. wayland-2)")
+    pip_p.add_argument("--width", type=int, default=560)
+    pip_p.add_argument("--height", type=int, default=315)
+    pip_p.add_argument("--fps", type=float, default=25.0)
+
     args = p.parse_args(argv)
     if args.cmd == "bench":
         asyncio.run(cmd_bench(args.frames, args.scale, args.quality))
@@ -496,6 +579,19 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(cmd_chunk(args))
     elif args.cmd == "abort":
         cmd_abort()
+    elif args.cmd == "do":
+        asyncio.run(cmd_do(args))
+    elif args.cmd == "bar":
+        run_command_bar(
+            default_mode=args.mode,
+            window_target=args.window,
+            planner_url=args.api_base,
+            planner_model=args.model,
+            planner_api_key=args.api_key,
+            use_overlay=not args.no_overlay,
+        )
+    elif args.cmd == "pip":
+        run_seat_pip_viewer(args.wayland_display, width=args.width, height=args.height, fps=args.fps)
 
 
 if __name__ == "__main__":
