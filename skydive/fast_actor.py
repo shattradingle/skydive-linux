@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from .fast_ocr import FastOCR, get_fast_ocr
 from .pointing import PointingResult, locate_targets_kv_cached
 from .safety_guard import ActionSafetyGuard, SafetyVerdict
 from .settle import SettleResult, wait_for_settle
@@ -52,6 +53,7 @@ class ActorRunResult:
     total_ms: float = 0.0
     steering_message: str = ""
     clicks_executed: int = 0
+    fast_ocr_hits: int = 0
     vlm_calls: int = 0
     kv_cache_hits: int = 0
 
@@ -76,6 +78,8 @@ class FastActor:
         pointing_url: str | None = None,
         pointing_model: str | None = None,
         http_client: httpx.AsyncClient | None = None,
+        fast_ocr: FastOCR | None = None,
+        use_fast_ocr: bool = True,
         abort_file: Path | None = None,
         display_size: tuple[int, int] | None = None,
     ) -> None:
@@ -85,6 +89,8 @@ class FastActor:
         self.pointing_url = pointing_url
         self.pointing_model = pointing_model
         self._http_client = http_client
+        self._use_fast_ocr = use_fast_ocr
+        self._fast_ocr = fast_ocr
         self.abort_file = abort_file or default_abort_file()
         self.display_size = display_size or (
             int(getattr(client, "width", 1920) or 1920),
@@ -211,6 +217,7 @@ class FastActor:
         t_start = monotonic_ms()
         outcomes: list[StepOutcome] = []
         clicks = 0
+        ocr_hits = 0
         vlm_calls = 0
         kv_hits = 0
 
@@ -224,7 +231,7 @@ class FastActor:
                     return ActorRunResult(
                         ok=False, status="aborted", steps=outcomes,
                         total_ms=round(monotonic_ms() - t_start, 2),
-                        clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                        clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                     )
 
                 steer_msg = self._pop_steering()
@@ -235,7 +242,7 @@ class FastActor:
                         ok=True, status="steered", steps=outcomes,
                         total_ms=round(monotonic_ms() - t_start, 2),
                         steering_message=steer_msg,
-                        clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                        clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                     )
 
                 t_step = monotonic_ms()
@@ -246,34 +253,48 @@ class FastActor:
                         await self.overlay.status("working", desc)
 
                     jpeg = await self._capture_masked(region=step.region)
-                    results = await locate_targets_kv_cached(
-                        jpeg,
-                        labels,
-                        url=self.pointing_url,
-                        model=self.pointing_model,
-                        client=http,
-                    )
-                    vlm_calls += len(labels)
-                    if len(labels) > 1:
-                        kv_hits += len(labels) - 1
+                    # Tier 1 (18-38 ms whole-screen): in-process libtesseract.so.5 OCR index
+                    results: list[PointingResult | None] = [None] * len(labels)
+                    if self._use_fast_ocr:
+                        ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+                        if ocr_inst.available:
+                            results = ocr_inst.locate_targets(jpeg, labels)
+                            ocr_hits += sum(1 for r in results if r is not None)
+
+                    # Tier 2 (RX 6600 KV-cached VLM): ONLY for targets OCR couldn't resolve (icons/graphics)
+                    missing_indices = [i for i, r in enumerate(results) if r is None]
+                    if missing_indices:
+                        missing_labels = [labels[i] for i in missing_indices]
+                        vlm_res = await locate_targets_kv_cached(
+                            jpeg,
+                            missing_labels,
+                            url=self.pointing_url,
+                            model=self.pointing_model,
+                            client=http,
+                        )
+                        vlm_calls += len(missing_labels)
+                        if len(missing_labels) > 1:
+                            kv_hits += len(missing_labels) - 1
+                        for i_orig, r_vlm in zip(missing_indices, vlm_res, strict=True):
+                            results[i_orig] = r_vlm
 
                     for lbl, res in zip(labels, results, strict=True):
                         if self._check_external_abort():
                             return ActorRunResult(
                                 ok=False, status="aborted", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
-                                clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
-                        if res.status != "found" or res.point is None:
+                        if res is None or res.status != "found" or res.point is None:
                             outcomes.append(StepOutcome(
                                 index=idx, kind=step.kind, status="not_found",
                                 elapsed_ms=round(monotonic_ms() - t_step, 2),
-                                detail={"target": lbl, "reason": res.reason},
+                                detail={"target": lbl, "reason": res.reason if res else "not_found"},
                             ))
                             return ActorRunResult(
                                 ok=False, status="escalate_planner", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
-                                clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
                         ok_click, blocked_v = await self._execute_click(lbl, res, step.region)
                         if not ok_click:
@@ -289,7 +310,7 @@ class FastActor:
                             return ActorRunResult(
                                 ok=False, status="blocked_safety", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
-                                clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
                         clicks += 1
                         if len(labels) > 1 and step.click_delay_ms > 0:
@@ -350,7 +371,7 @@ class FastActor:
                         return ActorRunResult(
                             ok=False, status="blocked_safety", steps=outcomes,
                             total_ms=round(monotonic_ms() - t_start, 2),
-                            clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                         )
                     await self.client.key(step.key_code, True)
                     await asyncio.sleep(0.002)
@@ -366,7 +387,7 @@ class FastActor:
             return ActorRunResult(
                 ok=True, status="completed", steps=outcomes,
                 total_ms=round(monotonic_ms() - t_start, 2),
-                clicks_executed=clicks, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
             )
         finally:
             if own_http:

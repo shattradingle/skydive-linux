@@ -175,6 +175,7 @@ def test_fast_actor_self_masks_executes_burst_and_halts_on_review_pause(tmp_path
         overlay=overlay,
         safety=ActionSafetyGuard(review_mode="block"),
         http_client=http,
+        use_fast_ocr=False,
         abort_file=tmp_path / "abort",
     )
     steps = [
@@ -222,3 +223,26 @@ def test_fast_actor_external_abort_file_and_live_steering(tmp_path: Path) -> Non
         assert res_steer.clicks_executed == 0
     finally:
         asyncio.run(http.aclose())
+
+
+def test_fast_ocr_inprocess_finds_dark_and_light_ui_labels() -> None:
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    from skydive.fast_ocr import get_fast_ocr
+
+    ocr = get_fast_ocr()
+    if not ocr.available:
+        return
+    im = Image.new("RGB", (600, 300), (20, 24, 30))
+    d = ImageDraw.Draw(im)
+    font = ImageFont.load_default(size=18)
+    d.text((40, 40), "New viewers", fill=(240, 244, 250), font=font)
+    d.rectangle((40, 140, 260, 196), fill=(242, 245, 250))
+    d.text((65, 158), "Apply filter", fill=(15, 20, 28), font=font)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+
+    hits = ocr.locate_targets(buf.getvalue(), ["New viewers checkbox", "Apply filter button", "Nonexistent icon"])
+    assert hits[0] is not None and hits[0].status == "found" and hits[0].source == "fast_ocr"
+    assert hits[1] is not None and hits[1].status == "found" and hits[1].source == "fast_ocr"
+    assert hits[2] is None

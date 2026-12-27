@@ -1,0 +1,233 @@
+"""In-process libtesseract.so.5 fast whole-screen OCR index (~18 ms/frame, zero subprocess spawn)."""
+from __future__ import annotations
+
+import atexit
+import ctypes
+import ctypes.util
+import glob
+import io
+import re
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+from .pointing import PointingResult
+
+_UI_ROLE_SUFFIXES = frozenset({
+    "checkbox", "check", "box", "button", "btn", "link", "tab",
+    "field", "input", "toggle", "switch", "option", "item", "menu", "row",
+})
+
+
+@dataclass
+class OCRWord:
+    line_key: tuple[int, int, int]
+    word: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+def _find_libtesseract() -> str | None:
+    found = ctypes.util.find_library("tesseract")
+    if found:
+        return found
+    for pattern in ("/usr/lib/libtesseract.so.5*", "/usr/lib64/libtesseract.so.5*", "/usr/lib/x86_64-linux-gnu/libtesseract.so.5*"):
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[0]
+    return None
+
+
+def _normalize_tokens(text: str, *, strip_role_suffix: bool = False) -> list[str]:
+    toks = [t for t in re.findall(r"[a-z0-9&]+", text.lower()) if t]
+    if strip_role_suffix and len(toks) > 1 and toks[-1] in _UI_ROLE_SUFFIXES:
+        toks = toks[:-1]
+    return toks
+
+
+def _parse_tsv_words(tsv: str) -> list[OCRWord]:
+    words: list[OCRWord] = []
+    for ln in tsv.splitlines():
+        cols = ln.split("\t")
+        if len(cols) < 12:
+            continue
+        raw = cols[11].strip()
+        if not raw:
+            continue
+        toks = _normalize_tokens(raw)
+        if not toks:
+            continue
+        try:
+            line_key = (int(cols[2]), int(cols[3]), int(cols[4]))
+            x = int(cols[6])
+            y = int(cols[7])
+            bw = int(cols[8])
+            bh = int(cols[9])
+        except ValueError:
+            continue
+        if bw > 0 and bh > 0:
+            words.append(OCRWord(line_key=line_key, word=" ".join(toks), x1=x, y1=y, x2=x + bw, y2=y + bh))
+    return words
+
+
+def _match_phrase(words: list[OCRWord], target_tokens: list[str], iw: int, ih: int) -> PointingResult | None:
+    if not target_tokens or not words:
+        return None
+    n_tok = len(target_tokens)
+    hits: list[tuple[int, int, int, int]] = []
+    for i in range(len(words) - n_tok + 1):
+        span = words[i : i + n_tok]
+        if n_tok > 1 and any(w.line_key != span[0].line_key for w in span[1:]):
+            continue
+        if [w.word for w in span] == target_tokens:
+            x1 = min(w.x1 for w in span)
+            y1 = min(w.y1 for w in span)
+            x2 = max(w.x2 for w in span)
+            y2 = max(w.y2 for w in span)
+            hits.append((x1, y1, x2, y2))
+
+    # Deduplicate near-identical boxes
+    dedup: list[tuple[int, int, int, int]] = []
+    for b in hits:
+        cx, cy = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+        if not any(abs(cx - (d[0] + d[2]) * 0.5) < 16 and abs(cy - (d[1] + d[3]) * 0.5) < 16 for d in dedup):
+            dedup.append(b)
+
+    if len(dedup) != 1:
+        return None
+    x1, y1, x2, y2 = dedup[0]
+    pad_x = max(8, int((x2 - x1) * 0.08))
+    pad_y = max(6, int((y2 - y1) * 0.25))
+    bx1 = max(0.0, (x1 - pad_x) / iw * 1000.0)
+    by1 = max(0.0, (y1 - pad_y) / ih * 1000.0)
+    bx2 = min(1000.0, (x2 + pad_x) / iw * 1000.0)
+    by2 = min(1000.0, (y2 + pad_y) / ih * 1000.0)
+    return PointingResult(
+        status="found",
+        point=((bx1 + bx2) * 0.5, (by1 + by2) * 0.5),
+        bbox=(bx1, by1, bx2, by2),
+        source="fast_ocr",
+        match_count=1,
+    )
+
+
+class FastOCR:
+    """Warm in-process libtesseract.so.5 handle (~18 ms/frame for all UI text at once)."""
+
+    def __init__(self, lang: bytes = b"eng") -> None:
+        self._lock = threading.Lock()
+        self._lib: Any = None
+        self._api: Any = None
+        self._available = False
+        lib_path = _find_libtesseract()
+        if not lib_path:
+            return
+        try:
+            lib = ctypes.CDLL(lib_path)
+            lib.TessBaseAPICreate.restype = ctypes.c_void_p
+            lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPIInit3.restype = ctypes.c_int
+            lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetImage.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+            ]
+            lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPIGetTsvText.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPIGetTsvText.restype = ctypes.c_void_p
+            lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIEnd.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
+
+            api = lib.TessBaseAPICreate()
+            if api and lib.TessBaseAPIInit3(api, None, lang) == 0:
+                lib.TessBaseAPISetPageSegMode(api, 11)  # PSM_SPARSE_TEXT
+                self._lib = lib
+                self._api = api
+                self._available = True
+        except Exception:
+            self._available = False
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    def _scan_gray(self, gray: np.ndarray) -> list[OCRWord]:
+        if not self._available:
+            return []
+        contig = np.ascontiguousarray(gray, dtype=np.uint8)
+        h, w = contig.shape
+        with self._lock:
+            self._lib.TessBaseAPISetImage(self._api, contig.ctypes.data, w, h, 1, w)
+            self._lib.TessBaseAPISetSourceResolution(self._api, 96)
+            ptr = self._lib.TessBaseAPIGetTsvText(self._api, 0)
+            if not ptr:
+                return []
+            try:
+                tsv = ctypes.string_at(ptr).decode("utf-8", errors="ignore")
+            finally:
+                self._lib.TessDeleteText(ptr)
+        return _parse_tsv_words(tsv)
+
+    def locate_targets(self, jpeg_bytes: bytes, targets: list[str]) -> list[PointingResult | None]:
+        """Locate all labeled UI targets in 1-2 warm in-process C++ OCR passes (~18-38 ms total)."""
+        if not self._available or not targets:
+            return [None for _ in targets]
+        img = Image.open(io.BytesIO(jpeg_bytes)).convert("L")
+        iw, ih = max(1, img.width), max(1, img.height)
+        raw_gray = np.asarray(img, dtype=np.uint8)
+        inv_gray = (255 - raw_gray).astype(np.uint8)
+
+        # Pick dominant theme polarity first so homogeneous UIs finish in 1 single ~18 ms pass.
+        # For the secondary dark-text-on-light-button pass inside a dark UI, mask out dark
+        # surroundings to white so Tesseract's Otsu threshold isolates bright buttons cleanly.
+        is_dark = float(raw_gray.mean()) < 128.0
+        if is_dark:
+            first_gray = inv_gray
+            blur = np.asarray(img.filter(ImageFilter.BoxBlur(radius=9)), dtype=np.uint8)
+            second_gray = np.where(blur > 140, raw_gray, 255).astype(np.uint8)
+        else:
+            first_gray = raw_gray
+            blur = np.asarray(img.filter(ImageFilter.BoxBlur(radius=9)), dtype=np.uint8)
+            second_gray = np.where(blur < 115, inv_gray, 255).astype(np.uint8)
+
+        out: list[PointingResult | None] = [None] * len(targets)
+        token_sets = [_normalize_tokens(t, strip_role_suffix=True) for t in targets]
+
+        words1 = self._scan_gray(first_gray)
+        for i, toks in enumerate(token_sets):
+            out[i] = _match_phrase(words1, toks, iw, ih)
+
+        # Only run opposite-polarity pass if any target was missed (e.g. white button on dark modal)
+        if any(r is None for r in out):
+            words2 = self._scan_gray(second_gray)
+            for i, toks in enumerate(token_sets):
+                if out[i] is None:
+                    out[i] = _match_phrase(words2, toks, iw, ih)
+
+        return out
+
+    def close(self) -> None:
+        with self._lock:
+            if self._api is not None and self._lib is not None:
+                self._lib.TessBaseAPIEnd(self._api)
+                self._lib.TessBaseAPIDelete(self._api)
+                self._api = None
+                self._available = False
+
+
+_GLOBAL_OCR: FastOCR | None = None
+_GLOBAL_OCR_LOCK = threading.Lock()
+
+
+def get_fast_ocr() -> FastOCR:
+    global _GLOBAL_OCR
+    with _GLOBAL_OCR_LOCK:
+        if _GLOBAL_OCR is None:
+            _GLOBAL_OCR = FastOCR()
+            atexit.register(_GLOBAL_OCR.close)
+        return _GLOBAL_OCR
