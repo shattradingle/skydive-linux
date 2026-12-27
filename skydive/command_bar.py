@@ -5,6 +5,7 @@ import asyncio
 import os
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from .chunk_planner import ChunkPlanner
@@ -12,6 +13,58 @@ from .fast_actor import default_abort_file
 from .native_client import NativeWaylandClient
 from .overlay import OverlayClient
 from .safety_guard import ActionSafetyGuard
+
+
+@dataclass
+class ArmedReviewState:
+    """Local 300ms-armed Review Pause confirmation gate immune to accidental clicks (DeskDive / Dive Makeup)."""
+
+    instruction: str = ""
+    mode: str = "live"
+    approval_token: str = ""
+    target: str = ""
+    matched_term: str = ""
+    arm_delay_ms: float = 300.0
+    armed_at_monotonic: float = 0.0
+    active: bool = False
+
+    def open(
+        self,
+        *,
+        instruction: str,
+        mode: str,
+        review_prompt: dict[str, Any],
+        now: float | None = None,
+    ) -> None:
+        t_now = time.monotonic() if now is None else float(now)
+        self.instruction = instruction
+        self.mode = mode
+        self.approval_token = str(review_prompt.get("approval_token") or "")
+        self.target = str(review_prompt.get("target") or "")
+        self.matched_term = str(review_prompt.get("matched_term") or "")
+        self.armed_at_monotonic = t_now + (max(0.0, float(self.arm_delay_ms)) / 1000.0)
+        self.active = bool(self.approval_token)
+
+    def is_armed(self, *, now: float | None = None) -> bool:
+        if not self.active or not self.approval_token:
+            return False
+        t_now = time.monotonic() if now is None else float(now)
+        return t_now >= self.armed_at_monotonic
+
+    def consume_approval(self, *, now: float | None = None) -> tuple[str, str, str] | None:
+        """Consume and clear the pending approval if armed; returns `(instruction, mode, token)` or None."""
+        if not self.is_armed(now=now):
+            return None
+        out = (self.instruction, self.mode, self.approval_token)
+        self.clear()
+        return out
+
+    def clear(self) -> None:
+        self.instruction = ""
+        self.approval_token = ""
+        self.target = ""
+        self.matched_term = ""
+        self.active = False
 
 
 def run_command_bar(
@@ -47,6 +100,7 @@ def run_command_bar(
         planner_model=planner_model or None,
     )
     state: dict[str, Any] = {"running": False, "last_esc": 0.0, "ready": False}
+    review_state = ArmedReviewState(arm_delay_ms=300.0)
 
     def _bg_thread() -> None:
         asyncio.set_event_loop(loop)
@@ -75,6 +129,12 @@ def run_command_bar(
       border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px;
     }
     button.stop-btn { background-color: #5c161e; color: #fca5a5; border-color: #ef4444; }
+    button.approve-btn { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; }
+    button.approve-btn:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; }
+    box.review-strip {
+      background-color: #2a1016; border: 1px solid #ef4444; border-radius: 9px; padding: 6px 10px;
+    }
+    label.review-lbl { color: #fecaca; font-size: 12px; font-weight: 700; }
     combobox button { padding: 4px 8px; }
     label.status-lbl { color: #94a3b8; font-size: 12px; padding: 2px 4px; }
     """
@@ -113,10 +173,26 @@ def run_command_bar(
     status_lbl.get_style_context().add_class("status-lbl")
     status_lbl.set_xalign(0.0)
 
+    review_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    review_strip.get_style_context().add_class("review-strip")
+    review_lbl = Gtk.Label(label="")
+    review_lbl.get_style_context().add_class("review-lbl")
+    review_lbl.set_xalign(0.0)
+    review_lbl.set_hexpand(True)
+    approve_btn = Gtk.Button(label="Approve (arming...)")
+    approve_btn.get_style_context().add_class("approve-btn")
+    approve_btn.set_sensitive(False)
+    deny_btn = Gtk.Button(label="Deny")
+    deny_btn.get_style_context().add_class("stop-btn")
+    review_strip.pack_start(review_lbl, True, True, 0)
+    review_strip.pack_start(approve_btn, False, False, 0)
+    review_strip.pack_start(deny_btn, False, False, 0)
+
     row.pack_start(entry, True, True, 0)
     row.pack_start(mode_combo, False, False, 0)
     row.pack_start(stop_btn, False, False, 0)
     vbox.pack_start(row, False, False, 0)
+    vbox.pack_start(review_strip, False, False, 0)
     vbox.pack_start(status_lbl, False, False, 0)
     win.add(vbox)
 
@@ -124,23 +200,31 @@ def run_command_bar(
         status_lbl.set_text(msg)
         return False
 
-    def _do_abort(*_args: Any) -> None:
-        planner.abort()
-        p = default_abort_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(f"{time.time():.6f}\n", encoding="utf-8")
-        GLib.idle_add(_set_status, "Aborted — inputs released")
+    def _hide_review_strip() -> bool:
+        review_state.clear()
+        approve_btn.set_sensitive(False)
+        approve_btn.set_label("Approve")
+        review_strip.hide()
+        return False
 
-    def _on_activate(_widget: Any) -> None:
-        text = entry.get_text().strip()
-        if not text:
-            return
-        entry.set_text("")
-        if state["running"]:
-            planner.steer(text)
-            GLib.idle_add(_set_status, f"Steering live -> {text}")
-            return
-        mode = mode_combo.get_active_id() or "live"
+    def _arm_approve_button() -> bool:
+        if review_state.is_armed():
+            approve_btn.set_label("Approve")
+            approve_btn.set_sensitive(True)
+        return False
+
+    def _show_review_strip(instruction: str, mode: str, rp: dict[str, Any]) -> bool:
+        review_state.open(instruction=instruction, mode=mode, review_prompt=rp)
+        term = review_state.matched_term or "sensitive action"
+        tgt = review_state.target or instruction[:48]
+        review_lbl.set_text(f"Review Pause ({term}): {tgt[:56]}")
+        approve_btn.set_label("Approve (arming...)")
+        approve_btn.set_sensitive(False)
+        review_strip.show_all()
+        GLib.timeout_add(int(review_state.arm_delay_ms), _arm_approve_button)
+        return False
+
+    def _run_instruction(text: str, mode: str, approval_token: str = "") -> None:
         state["running"] = True
         GLib.idle_add(_set_status, f"[{mode}] Running: {text}")
 
@@ -153,7 +237,11 @@ def run_command_bar(
                         at, sz = w.get("at") or [0, 0], w.get("size") or [0, 0]
                         if int(sz[0]) > 0 and int(sz[1]) > 0:
                             reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+                if approval_token:
+                    planner.safety.approval_token = approval_token
                 res = await planner.execute(text, mode=mode, region=reg)
+                if res.status == "blocked_safety" and res.review_prompt:
+                    GLib.idle_add(_show_review_strip, text, mode, res.review_prompt)
                 summary = (
                     f"{res.status} ({res.route}, {res.total_ms:.0f} ms, {res.clicks_executed} clicks) — "
                     f"{res.reply or res.error}"
@@ -162,9 +250,45 @@ def run_command_bar(
             except Exception as exc:
                 GLib.idle_add(_set_status, f"Error: {exc}")
             finally:
+                planner.safety.approval_token = ""
                 state["running"] = False
 
         asyncio.run_coroutine_threadsafe(_exec(), loop)
+
+    def _do_abort(*_args: Any) -> None:
+        planner.abort()
+        p = default_abort_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+        GLib.idle_add(_hide_review_strip)
+        GLib.idle_add(_set_status, "Aborted — inputs released")
+
+    def _on_approve(*_args: Any) -> None:
+        consumed = review_state.consume_approval()
+        if consumed is None or state["running"]:
+            return
+        instr, mode, token = consumed
+        review_strip.hide()
+        _run_instruction(instr, mode, approval_token=token)
+
+    def _on_deny(*_args: Any) -> None:
+        _hide_review_strip()
+        if overlay is not None:
+            asyncio.run_coroutine_threadsafe(overlay.clear(), loop)
+        GLib.idle_add(_set_status, "Review denied — action blocked")
+
+    def _on_activate(_widget: Any) -> None:
+        text = entry.get_text().strip()
+        if not text:
+            return
+        entry.set_text("")
+        if state["running"]:
+            planner.steer(text)
+            GLib.idle_add(_set_status, f"Steering live -> {text}")
+            return
+        _hide_review_strip()
+        mode = mode_combo.get_active_id() or "live"
+        _run_instruction(text, mode)
 
     def _on_key(_w: Any, ev: Any) -> bool:
         if ev.keyval == Gdk.KEY_Escape:
@@ -191,9 +315,12 @@ def run_command_bar(
 
     entry.connect("activate", _on_activate)
     stop_btn.connect("clicked", _do_abort)
+    approve_btn.connect("clicked", _on_approve)
+    deny_btn.connect("clicked", _on_deny)
     win.connect("key-press-event", _on_key)
     win.connect("destroy", _on_destroy)
     win.show_all()
+    review_strip.hide()
     entry.grab_focus()
     Gtk.main()
 

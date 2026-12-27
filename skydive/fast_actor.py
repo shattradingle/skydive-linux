@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,76 @@ from .takeover import PhysicalTakeoverGuard, TakeoverEvent
 from .timing import monotonic_ms
 
 _LAYOUT_SENSITIVE_CHARS = frozenset("/\\@#[]{}|~^`'\"<>?")
+_NON_VISUAL_HOTKEY_CHORDS = frozenset({
+    frozenset({"ctrl", "c"}),
+    frozenset({"control", "c"}),
+    frozenset({"super", "c"}),
+    frozenset({"meta", "c"}),
+    frozenset({"ctrl", "shift", "c"}),
+    frozenset({"control", "shift", "c"}),
+    frozenset({"ctrl", "insert"}),
+    frozenset({"control", "insert"}),
+})
+
+
+def is_non_visual_hotkey(keys: str | list[str]) -> bool:
+    """Return True for clipboard-copy hotkeys that intentionally do not change pixels (localdive #424)."""
+    if isinstance(keys, str):
+        parts = [p.strip().lower() for p in keys.replace("-", "+").split("+") if p.strip()]
+    else:
+        parts = [str(p).strip().lower() for p in keys if str(p).strip()]
+    if not parts:
+        return False
+    norm = frozenset(parts)
+    return norm in _NON_VISUAL_HOTKEY_CHORDS
+
+
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_DATE_LABEL_RE = re.compile(r"\b(?:date|dob|birthday|birth\s*day)\b", re.IGNORECASE)
+_XY_TARGET_RE = re.compile(r"^@xy:\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
+
+
+def normalize_date_input_value(
+    label: str,
+    value: str,
+    *,
+    locale_name: str | None = None,
+) -> tuple[str, bool]:
+    """Convert ISO YYYY-MM-DD for HTML <input type='date'> into locale-ordered digits (DDMMYYYY/MMDDYYYY/YYYYMMDD)."""
+    raw = str(value or "").strip()
+    if not _DATE_LABEL_RE.search(str(label or "")):
+        return value, False
+    m = _ISO_DATE_RE.match(raw)
+    if not m:
+        return value, False
+    yyyy, mm, dd = m.group(1), m.group(2), m.group(3)
+    loc = (
+        locale_name
+        if locale_name is not None
+        else (os.environ.get("LC_TIME") or os.environ.get("LC_ALL") or os.environ.get("LANG") or "")
+    ).strip().lower()
+    if not loc or loc.startswith(("c", "posix", "en_us", "en-us")):
+        return f"{mm}{dd}{yyyy}", True
+    if loc.startswith(("ja", "zh", "ko", "hu", "lt", "sv")):
+        return f"{yyyy}{mm}{dd}", True
+    return f"{dd}{mm}{yyyy}", True
+
+
+def _resolve_xy_target(label: str) -> PointingResult | None:
+    """Resolve explicit '@xy:<nx>,<ny>' normalized 0..1000 coordinates for unlabeled canvases/cells."""
+    m = _XY_TARGET_RE.match(str(label or "").strip())
+    if not m:
+        return None
+    nx = max(0.0, min(1000.0, float(m.group(1))))
+    ny = max(0.0, min(1000.0, float(m.group(2))))
+    return PointingResult(
+        status="found",
+        point=(nx, ny),
+        bbox=(max(0.0, nx - 12.0), max(0.0, ny - 12.0), min(1000.0, nx + 12.0), min(1000.0, ny + 12.0)),
+        source="direct_xy",
+        match_count=1,
+        corroborated=True,
+    )
 
 
 def _is_non_us_xkb_layout() -> bool:
@@ -334,10 +405,13 @@ class FastActor:
         kv_hits = 0
         results: list[PointingResult | None] = [None] * len(labels)
 
-        # Tier-0: Deictic cursor pointing ("@cursor")
+        # Tier-0: Deictic cursor pointing ("@cursor") and explicit canvas coordinates ("@xy:x,y")
         for i, lbl in enumerate(labels):
-            if lbl.strip().lower() == "@cursor":
+            low = lbl.strip().lower()
+            if low == "@cursor":
                 results[i] = self._resolve_deictic_cursor(region)
+            elif low.startswith("@xy:"):
+                results[i] = _resolve_xy_target(lbl)
 
         need_ocr_idx = [i for i, r in enumerate(results) if r is None]
         if need_ocr_idx and self._use_fast_ocr:
@@ -711,10 +785,16 @@ class FastActor:
                             )
                         clicks += 1
                         await asyncio.sleep(0.015)
-                        if step.clear_first:
-                            await self._press_chord(["ctrl", "a"], hold_ms=4.0)
-                            await self._press_chord("backspace", hold_ms=4.0)
-                        await self._type_text(val, instant_paste=step.instant_paste)
+                        typed_val, is_date_field = normalize_date_input_value(lbl, val)
+                        if is_date_field:
+                            await self._press_chord("left", hold_ms=4.0)
+                            await self._press_chord("left", hold_ms=4.0)
+                            await self._type_text(typed_val, instant_paste=False)
+                        else:
+                            if step.clear_first:
+                                await self._press_chord(["ctrl", "a"], hold_ms=4.0)
+                                await self._press_chord("backspace", hold_ms=4.0)
+                            await self._type_text(typed_val, instant_paste=step.instant_paste)
                         if step.click_delay_ms > 0:
                             await asyncio.sleep(step.click_delay_ms / 1000.0)
 
@@ -757,11 +837,20 @@ class FastActor:
                             review_prompt=rp,
                             privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
+                    non_vis = is_non_visual_hotkey(step.keys)
+                    if want_verify and not non_vis and not self._last_hash:
+                        await self._capture_masked(region=eff_region)
                     await self._press_chord(step.keys)
+                    if non_vis:
+                        verify_info: dict[str, Any] = {"effect_verified": True, "verify_skipped": "non_visual_hotkey"}
+                    else:
+                        verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                        if verify_info.get("post_action_warning"):
+                            effect_warnings.append({"step": idx, "kind": step.kind, "keys": step.keys, **verify_info})
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
-                        detail={"keys": step.keys},
+                        detail={"keys": step.keys, **verify_info},
                     ))
 
                 elif step.kind == "drag":

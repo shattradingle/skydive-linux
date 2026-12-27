@@ -416,6 +416,8 @@ async def cmd_do(args: argparse.Namespace) -> None:
             pointing_model=args.pointing_model or None,
             takeover_policy=args.takeover_policy,
             verify_effects=not args.no_verify,
+            conversation_mode=args.conversation_mode,
+            max_in_prefix_images=args.max_prefix_images,
         )
         res = await planner.execute(
             args.instruction,
@@ -432,6 +434,12 @@ async def cmd_do(args: argparse.Namespace) -> None:
             "reply": res.reply,
             "total_ms": res.total_ms,
             "planner_calls": res.planner_calls,
+            "rounds_executed": res.rounds_executed,
+            "conversation_mode": res.conversation_mode,
+            "prompt_tokens": res.prompt_tokens,
+            "cached_prompt_tokens": res.cached_prompt_tokens,
+            "kv_cache_hit_rate": res.kv_cache_hit_rate,
+            "reflection_triggers": res.reflection_triggers,
             "clicks_executed": res.clicks_executed,
             "fast_ocr_hits": res.fast_ocr_hits,
             "vlm_calls": res.vlm_calls,
@@ -441,6 +449,7 @@ async def cmd_do(args: argparse.Namespace) -> None:
             "takeover": res.takeover,
             "effect_warnings": res.effect_warnings,
             "guide_boxes": res.guide_boxes,
+            "guide_arrows": res.guide_arrows,
             "error": res.error,
         }, indent=2))
         if not res.ok:
@@ -566,14 +575,21 @@ def main(argv: list[str] | None = None) -> None:
     do_p.add_argument("--approval-token", default="", help="One-time approval token from a prior Review Pause")
     do_p.add_argument("--takeover-policy", choices=["mouse_and_keyboard", "keyboard_only", "off"], default="mouse_and_keyboard")
     do_p.add_argument("--no-verify", action="store_true", help="Disable post-action CAP_DIFF effect verification")
-    do_p.add_argument("--planner-cli", choices=["auto", "claude", "codex", "opencode", "off"], default=None)
+    do_p.add_argument("--planner-cli", choices=["auto", "claude", "codex", "opencode", "agy", "off"], default=None)
     do_p.add_argument("--hover-clear", type=float, default=0.0, help="Seconds to wait for guide hover-to-clear")
     do_p.add_argument("--api-base", default="")
     do_p.add_argument("--api-key", default="")
     do_p.add_argument("--model", default="")
     do_p.add_argument("--pointing-url", default="")
     do_p.add_argument("--pointing-model", default="")
-    do_p.add_argument("--max-rounds", type=int, default=4)
+    do_p.add_argument("--conversation-mode", choices=["prefix_cache", "single_turn"], default="prefix_cache")
+    do_p.add_argument("--max-prefix-images", type=int, default=2)
+    do_p.add_argument("--max-rounds", type=int, default=16)
+
+    conn_p = sub.add_parser("connect", help="Register skydive stdio MCP server in a coding agent host config")
+    conn_p.add_argument("host", choices=["claude-code", "codex", "opencode", "cursor", "antigravity", "all"])
+    conn_p.add_argument("--dry-run", action="store_true", help="Preview config changes without writing files")
+    conn_p.add_argument("--config-path", default="", help="Optional explicit config file path override")
 
     bar_p = sub.add_parser("bar", help="Launch sleek floating dark-glass command & live-steering bar (Hyprland/Wayland)")
     bar_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
@@ -630,6 +646,14 @@ def main(argv: list[str] | None = None) -> None:
         cmd_abort()
     elif args.cmd == "do":
         asyncio.run(cmd_do(args))
+    elif args.cmd == "connect":
+        from pathlib import Path
+        from .connect import SUPPORTED_HOSTS, connect_host
+
+        hosts = SUPPORTED_HOSTS if args.host == "all" else (args.host,)
+        override = Path(args.config_path) if args.config_path else None
+        results = [connect_host(h, config_path=override, dry_run=args.dry_run) for h in hosts]
+        print(json.dumps(results[0] if len(results) == 1 else {"hosts": results}, indent=2))
     elif args.cmd == "bar":
         from .command_bar import run_command_bar
 

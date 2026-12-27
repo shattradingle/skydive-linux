@@ -6,7 +6,10 @@ import io
 import math
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 try:
     import cv2  # type: ignore[import-not-found]
@@ -21,6 +24,8 @@ except ImportError:
 
 def tracking_backend() -> str:
     """Return active visual template tracking backend: 'cv2' | 'numpy' | 'unavailable'."""
+    if np is None:
+        return "unavailable"
     if cv2 is not None:
         return "cv2"
     if Image is not None:

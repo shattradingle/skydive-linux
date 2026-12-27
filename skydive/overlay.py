@@ -103,6 +103,25 @@ class OverlayClient:
     async def clear_cards(self) -> None:
         await self._send("CLEAR_CARDS")
 
+    async def arrow(
+        self,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        *,
+        color: str = "white",
+        label: str = "",
+    ) -> None:
+        col = color if color in ("cyan", "red", "green", "amber", "white") else "white"
+        lbl = _clean_text(label, 64)
+        await self._send(
+            f"ARROW {int(round(x1))} {int(round(y1))} {int(round(x2))} {int(round(y2))} {col} {lbl}"
+        )
+
+    async def clear_arrows(self) -> None:
+        await self._send("CLEAR_ARROWS")
+
     async def status(self, state: str, text: str) -> None:
         st = state if state in ("working", "review", "paused", "done") else "working"
         await self._send(f"STATUS {st} {_clean_text(text, 96)}")

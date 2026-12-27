@@ -118,7 +118,7 @@ async def run_scorecard(
                         _run_policy_episode(env, catalog[tid], policy),
                         timeout=episode_timeout_s,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     ep = {
                         "task_id": tid,
                         "category": catalog[tid].category,

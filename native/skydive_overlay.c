@@ -45,6 +45,7 @@
 #define MAX_TRAIL 28
 #define MAX_BOXES 16
 #define MAX_CARDS 6
+#define MAX_ARROWS 12
 
 typedef struct {
     double x, y;
@@ -60,6 +61,12 @@ typedef struct {
     double x, y, w, h;
     char text[160];
 } OverlayCard;
+
+typedef struct {
+    double x1, y1, x2, y2;
+    char color[16];
+    char label[96];
+} OverlayArrow;
 
 typedef struct {
     struct wl_buffer *buf;
@@ -94,6 +101,9 @@ typedef struct {
 
     OverlayCard cards[MAX_CARDS];
     int n_cards;
+
+    OverlayArrow arrows[MAX_ARROWS];
+    int n_arrows;
 
     char status_state[16];
     char status_text[128];
@@ -185,6 +195,8 @@ static void pick_color(const char *name, double *r, double *g, double *b) {
         *r = 0.22; *g = 0.94; *b = 0.58;
     } else if (strcmp(name, "amber") == 0) {
         *r = 1.0; *g = 0.74; *b = 0.18;
+    } else if (strcmp(name, "white") == 0) {
+        *r = 0.96; *g = 0.98; *b = 1.0;
     } else {
         *r = 0.18; *g = 0.88; *b = 1.0;
     }
@@ -286,6 +298,62 @@ static void render_frame(App *app) {
         cairo_set_source_rgba(cr, 0.94, 0.96, 1.0, 0.96);
         cairo_move_to(cr, c->x + 14.0, c->y + 26.0);
         cairo_show_text(cr, c->text);
+    }
+
+    /* 2b. Directional callout arrows (OpenAI-Skydive Guide style) */
+    for (int i = 0; i < app->n_arrows; i++) {
+        OverlayArrow *ar = &app->arrows[i];
+        double r, g, bl;
+        pick_color(ar->color, &r, &g, &bl);
+        double dx = ar->x2 - ar->x1;
+        double dy = ar->y2 - ar->y1;
+        double dist = hypot(dx, dy);
+        if (dist < 4.0) continue;
+        double ang = atan2(dy, dx);
+        double head = dist < 24.0 ? dist * 0.45 : 14.0;
+        double sx = ar->x2 - head * 0.75 * cos(ang);
+        double sy = ar->y2 - head * 0.75 * sin(ang);
+
+        /* Soft outer glow */
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_source_rgba(cr, r, g, bl, 0.28);
+        cairo_set_line_width(cr, 7.0);
+        cairo_move_to(cr, ar->x1, ar->y1);
+        cairo_line_to(cr, sx, sy);
+        cairo_stroke(cr);
+
+        /* Crisp shaft */
+        cairo_set_source_rgba(cr, r, g, bl, 0.96);
+        cairo_set_line_width(cr, 3.0);
+        cairo_move_to(cr, ar->x1, ar->y1);
+        cairo_line_to(cr, sx, sy);
+        cairo_stroke(cr);
+
+        /* Filled arrowhead */
+        double a1 = ang + 2.65;
+        double a2 = ang - 2.65;
+        cairo_new_path(cr);
+        cairo_move_to(cr, ar->x2, ar->y2);
+        cairo_line_to(cr, ar->x2 + head * cos(a1), ar->y2 + head * sin(a1));
+        cairo_line_to(cr, ar->x2 + head * cos(a2), ar->y2 + head * sin(a2));
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, r, g, bl, 0.98);
+        cairo_fill(cr);
+
+        if (ar->label[0] != '\0') {
+            cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 12.0);
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, ar->label, &ext);
+            double mx = 0.5 * (ar->x1 + ar->x2) - ext.width * 0.5;
+            double my = 0.5 * (ar->y1 + ar->y2) - 10.0;
+            rounded_rect(cr, mx - 6.0, my - 14.0, ext.width + 12.0, 20.0, 5.0);
+            cairo_set_source_rgba(cr, 0.05, 0.07, 0.11, 0.90);
+            cairo_fill(cr);
+            cairo_set_source_rgba(cr, r, g, bl, 1.0);
+            cairo_move_to(cr, mx, my);
+            cairo_show_text(cr, ar->label);
+        }
     }
 
     /* 3. Top-center floating Skydive capsule */
@@ -454,6 +522,7 @@ static void handle_command(App *app, char *line) {
     if (strcmp(line, "CLEAR") == 0) {
         app->n_boxes = 0;
         app->n_cards = 0;
+        app->n_arrows = 0;
         app->trail_len = 0;
         app->has_cursor = false;
         app->status_text[0] = '\0';
@@ -469,6 +538,12 @@ static void handle_command(App *app, char *line) {
     }
     if (strcmp(line, "CLEAR_CARDS") == 0) {
         app->n_cards = 0;
+        render_frame(app);
+        wl_display_flush(app->display);
+        return;
+    }
+    if (strcmp(line, "CLEAR_ARROWS") == 0) {
+        app->n_arrows = 0;
         render_frame(app);
         wl_display_flush(app->display);
         return;
@@ -523,6 +598,26 @@ static void handle_command(App *app, char *line) {
             const char *txt = line + 5 + consumed;
             while (*txt == ' ') txt++;
             snprintf(c->text, sizeof(c->text), "%s", txt);
+            render_frame(app);
+            wl_display_flush(app->display);
+        }
+        return;
+    }
+    if (strncmp(line, "ARROW ", 6) == 0) {
+        double x1, y1, x2, y2;
+        char col[16] = "white";
+        int consumed = 0;
+        if (sscanf(line + 6, "%lf %lf %lf %lf %15s%n", &x1, &y1, &x2, &y2, col, &consumed) >= 5) {
+            if (app->n_arrows == MAX_ARROWS) {
+                memmove(&app->arrows[0], &app->arrows[1], sizeof(OverlayArrow) * (MAX_ARROWS - 1));
+                app->n_arrows--;
+            }
+            OverlayArrow *ar = &app->arrows[app->n_arrows++];
+            ar->x1 = x1; ar->y1 = y1; ar->x2 = x2; ar->y2 = y2;
+            snprintf(ar->color, sizeof(ar->color), "%s", col);
+            const char *lbl = line + 6 + consumed;
+            while (*lbl == ' ') lbl++;
+            snprintf(ar->label, sizeof(ar->label), "%s", lbl);
             render_frame(app);
             wl_display_flush(app->display);
         }

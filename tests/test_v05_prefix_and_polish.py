@@ -1,0 +1,511 @@
+"""Unit tests for v0.5 prefix-cache multi-turn ChunkPlanner and competitor-mined polish upgrades."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from PIL import Image
+
+from skydive import tracking as skydive_tracking
+from skydive.chunk_planner import (
+    ChunkPlanner,
+    extract_prompt_cache_usage,
+    prune_prefix_messages,
+)
+from skydive.command_bar import ArmedReviewState
+from skydive.connect import connect_host
+from skydive.fast_actor import (
+    ActorStep,
+    FastActor,
+    _resolve_xy_target,
+    is_non_visual_hotkey,
+    normalize_date_input_value,
+)
+from skydive.overlay import OverlayClient
+
+
+@dataclass
+class _FakeFrame:
+    frame_id: int
+    generation: int
+    cap_ms: float
+    enc_ms: float
+    width: int
+    height: int
+    frame_hash: str
+    jpeg_bytes: bytes
+
+
+def _fake_jpeg(color: tuple[int, int, int] = (20, 28, 44)) -> bytes:
+    im = Image.new("RGB", (320, 200), color)
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+class _FakeClient:
+    def __init__(self, *, same_hash: bool = True) -> None:
+        self.display_size = (1920, 1080)
+        self.hypr = type("FakeHypr", (), {"available": False})()
+        self.same_hash = same_hash
+        self.calls: list[tuple[Any, ...]] = []
+        self._jpeg = _fake_jpeg()
+        self._n = 0
+
+    async def capture(self, frame_id: int, generation: int, **kwargs: Any) -> _FakeFrame:
+        self._n += 1
+        h = "static-hash" if self.same_hash else f"h-{self._n}"
+        return _FakeFrame(
+            frame_id=frame_id,
+            generation=generation,
+            cap_ms=2.0,
+            enc_ms=1.0,
+            width=320,
+            height=200,
+            frame_hash=h,
+            jpeg_bytes=self._jpeg,
+        )
+
+    async def capture_diff(self, frame_id: int, generation: int, prev_hash: str = "", **kwargs: Any) -> _FakeFrame:
+        self._n += 1
+        if self.same_hash:
+            return _FakeFrame(
+                frame_id=frame_id,
+                generation=generation,
+                cap_ms=2.0,
+                enc_ms=0.0,
+                width=320,
+                height=200,
+                frame_hash=prev_hash or "static-hash",
+                jpeg_bytes=b"",
+            )
+        return _FakeFrame(
+            frame_id=frame_id,
+            generation=generation,
+            cap_ms=2.0,
+            enc_ms=1.0,
+            width=320,
+            height=200,
+            frame_hash=f"changed-{self._n}",
+            jpeg_bytes=self._jpeg,
+        )
+
+    async def capture_region(self, frame_id: int, generation: int, x: int, y: int, w: int, h: int, **kwargs: Any) -> _FakeFrame:
+        return await self.capture(frame_id, generation)
+
+    async def move_abs(self, x: int, y: int) -> None:
+        self.calls.append(("move_abs", x, y))
+
+    async def button(self, btn: str, down: bool) -> None:
+        self.calls.append(("button", btn, down))
+
+    async def key(self, code: int, down: bool) -> None:
+        self.calls.append(("key", code, down))
+
+    async def modifiers(self, mask: int) -> None:
+        self.calls.append(("modifiers", mask))
+
+    async def scroll(self, dx: float, dy: float) -> None:
+        self.calls.append(("scroll", dx, dy))
+
+
+class _FakeOverlay:
+    def __init__(self) -> None:
+        self.events: list[tuple[Any, ...]] = []
+
+    def self_masked(self) -> Any:
+        import contextlib
+        return contextlib.nullcontext()
+
+    async def status(self, state: str, text: str) -> None:
+        self.events.append(("status", state, text))
+
+    async def box(self, x1: float, y1: float, x2: float, y2: float, *, color: str = "cyan", label: str = "") -> None:
+        self.events.append(("box", x1, y1, x2, y2, color, label))
+
+    async def card(self, x: float, y: float, w: float, h: float, text: str) -> None:
+        self.events.append(("card", x, y, w, h, text))
+
+    async def arrow(self, x1: float, y1: float, x2: float, y2: float, *, color: str = "white", label: str = "") -> None:
+        self.events.append(("arrow", x1, y1, x2, y2, color, label))
+
+    async def cursor(self, x: float, y: float) -> None:
+        self.events.append(("cursor", x, y))
+
+    async def clear(self) -> None:
+        self.events.append(("clear",))
+
+    async def clear_boxes(self) -> None:
+        self.events.append(("clear_boxes",))
+
+
+def test_prune_prefix_messages_preserves_text_and_caps_images() -> None:
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
+    for i in range(1, 5):
+        msgs.append({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{i}"}},
+                {"type": "text", "text": f"round {i}"},
+            ],
+        })
+        msgs.append({"role": "assistant", "content": f"reply {i}"})
+
+    pruned = prune_prefix_messages(msgs, max_in_prefix_images=2)
+    img_urls = [
+        p["image_url"]["url"]
+        for m in pruned
+        if isinstance(m.get("content"), list)
+        for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
+    assert img_urls == ["data:image/jpeg;base64,IMG3", "data:image/jpeg;base64,IMG4"]
+    # Text turns remain intact in original order
+    user_texts = [
+        p["text"]
+        for m in pruned
+        if isinstance(m.get("content"), list)
+        for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "text"
+    ]
+    assert "round 1" in user_texts and "round 4" in user_texts
+    assert any("omitted to preserve KV prefix cache" in t for t in user_texts)
+
+
+def test_extract_prompt_cache_usage_variants() -> None:
+    assert extract_prompt_cache_usage({"usage": {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 750}}}) == (1000, 750)
+    assert extract_prompt_cache_usage({"usage": {"prompt_tokens": 800, "prompt_cache_hit_tokens": 500}}) == (800, 500)
+    assert extract_prompt_cache_usage({"timings": {"prompt_n": 200, "cache_n": 600}}) == (800, 600)
+
+
+@pytest.mark.asyncio
+async def test_chunk_planner_prefix_cache_multiturn_retry_and_smart_reflect() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+    responses = [
+        # Round 1: malformed JSON -> should retry once cleanly (MiniSkydive #95)
+        {"choices": [{"message": {"content": "NOT JSON AT ALL"}}], "usage": {"prompt_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
+        # Round 1 retry: scroll (nav-only -> should not count as stall)
+        {"choices": [{"message": {"content": json.dumps({"done": False, "reply": "Scrolling", "steps": [{"kind": "scroll", "scroll_dy": 120}]})}}], "usage": {"prompt_tokens": 450, "prompt_tokens_details": {"cached_tokens": 350}}},
+        # Round 2: click missing target -> escalate_planner (stall #1)
+        {"choices": [{"message": {"content": json.dumps({"done": False, "reply": "Try A", "steps": [{"kind": "hotkey", "keys": "ctrl+f"}]})}}], "usage": {"prompt_tokens": 600, "prompt_tokens_details": {"cached_tokens": 450}}},
+        # Round 3: identical step with warning -> stall #2 -> injects [Reflect] into Round 4
+        {"choices": [{"message": {"content": json.dumps({"done": False, "reply": "Try A again", "steps": [{"kind": "hotkey", "keys": "ctrl+f"}]})}}], "usage": {"prompt_tokens": 750, "prompt_tokens_details": {"cached_tokens": 550}}},
+        # Round 4: done
+        {"choices": [{"message": {"content": json.dumps({"done": True, "reply": "Finished cleanly", "steps": []})}}], "usage": {"prompt_tokens": 900, "prompt_tokens_details": {"cached_tokens": 700}}},
+    ]
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_payloads.append(body)
+        idx = min(len(seen_payloads) - 1, len(responses) - 1)
+        return httpx.Response(200, json=responses[idx])
+
+    client = _FakeClient(same_hash=True)
+    overlay = _FakeOverlay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            overlay=overlay,
+            planner_url="http://127.0.0.1:9999/v1",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            verify_effects=True,
+            conversation_mode="prefix_cache",
+            max_in_prefix_images=2,
+            smart_reflect=True,
+            context_digest_fn=lambda _reg: "TAB: Job Application | FIELDS: Name, Email",
+        )
+        res = await planner.execute("Fill out the job application form carefully", max_rounds=6)
+
+    assert res.ok is True
+    assert res.status == "completed"
+    assert res.reply == "Finished cleanly"
+    assert res.conversation_mode == "prefix_cache"
+    assert res.rounds_executed == 4
+    assert res.prompt_tokens == 3100
+    assert res.cached_prompt_tokens == 2050
+    assert res.kv_cache_hit_rate > 0.65
+    assert res.reflection_triggers == 1
+
+    # Round 4 outbound payload must cap images to <= 2 and include both digest and [Reflect]
+    last_msgs = seen_payloads[-1]["messages"]
+    last_imgs = [
+        p for m in last_msgs if isinstance(m.get("content"), list) for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
+    assert len(last_imgs) == 2
+    last_user_txt = " ".join(
+        p["text"] for p in last_msgs[-1]["content"] if isinstance(p, dict) and p.get("type") == "text"
+    )
+    assert "Structured UI digest:" in last_user_txt
+    assert "[Reflect]" in last_user_txt
+
+
+@pytest.mark.asyncio
+async def test_non_visual_hotkey_exempt_from_no_change_warning() -> None:
+    assert is_non_visual_hotkey("ctrl+c") is True
+    assert is_non_visual_hotkey(["ctrl", "shift", "c"]) is True
+    assert is_non_visual_hotkey("ctrl+v") is False
+    assert is_non_visual_hotkey("ctrl+l") is False
+
+    client = _FakeClient(same_hash=True)
+    actor = FastActor(client, use_fast_ocr=False, verify_effects=True)
+    res_copy = await actor.run_chunk([ActorStep(kind="hotkey", keys="ctrl+c")])
+    assert res_copy.ok is True
+    assert res_copy.effect_warnings == []
+    assert res_copy.steps[0].detail.get("verify_skipped") == "non_visual_hotkey"
+
+    res_find = await actor.run_chunk([ActorStep(kind="hotkey", keys="ctrl+f")])
+    assert res_find.ok is True
+    assert len(res_find.effect_warnings) == 1
+    assert res_find.effect_warnings[0]["post_action_warning"] == "no_visual_change_detected"
+
+
+def test_connect_host_json_and_codex_toml_preserve_existing(tmp_path: Path) -> None:
+    # 1. Claude Code JSON preserves existing servers and keys
+    claude_cfg = tmp_path / ".claude.json"
+    claude_cfg.write_text(json.dumps({"apiKey": "keep-me", "mcpServers": {"other": {"command": "foo"}}}), encoding="utf-8")
+    r1 = connect_host("claude-code", config_path=claude_cfg, command="/usr/bin/skydive", args=["mcp"])
+    assert r1["ok"] is True
+    loaded = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert loaded["apiKey"] == "keep-me"
+    assert loaded["mcpServers"]["other"] == {"command": "foo"}
+    assert loaded["mcpServers"]["skydive"] == {"command": "/usr/bin/skydive", "args": ["mcp"]}
+
+    # 2. Codex TOML appends cleanly and updates idempotently
+    codex_cfg = tmp_path / "config.toml"
+    codex_cfg.write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "bar"\n', encoding="utf-8")
+    connect_host("codex", config_path=codex_cfg, command="/usr/bin/skydive", args=["mcp"])
+    connect_host("codex", config_path=codex_cfg, command="/opt/skydive", args=["mcp"])
+    txt = codex_cfg.read_text(encoding="utf-8")
+    assert txt.count("[mcp_servers.skydive]") == 1
+    assert 'command = "/opt/skydive"' in txt
+    assert "[mcp_servers.other]" in txt
+
+
+def test_armed_review_state_300ms_delay_and_single_use() -> None:
+    st = ArmedReviewState(arm_delay_ms=300.0)
+    st.open(
+        instruction="click Send Report",
+        mode="live",
+        review_prompt={"approval_token": "tok-123", "target": "Send Report", "matched_term": "send"},
+        now=10.0,
+    )
+    assert st.active is True
+    assert st.is_armed(now=10.15) is False
+    assert st.consume_approval(now=10.29) is None
+    assert st.is_armed(now=10.31) is True
+    consumed = st.consume_approval(now=10.35)
+    assert consumed == ("click Send Report", "live", "tok-123")
+    # One-time use: second consume returns None
+    assert st.consume_approval(now=10.40) is None
+
+
+@pytest.mark.asyncio
+async def test_overlay_client_arrow_command_and_guide_arrow() -> None:
+    sent: list[str] = []
+    oc = OverlayClient(binary="/nonexistent")
+
+    async def _fake_send(cmd: str, *, wait_ack: bool = False) -> None:
+        sent.append(cmd)
+
+    oc._send = _fake_send  # type: ignore[method-assign]
+    await oc.arrow(100.4, 200.2, 310.6, 250.8, color="white", label="Click here")
+    await oc.clear_arrows()
+    assert sent[0] == "ARROW 100 200 311 251 white Click here"
+    assert sent[1] == "CLEAR_ARROWS"
+
+
+def test_tracking_optional_numpy_graceful_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(skydive_tracking, "np", None)
+    assert skydive_tracking.tracking_backend() == "unavailable"
+    with pytest.raises(RuntimeError, match="No tracking backend available"):
+        skydive_tracking.TargetTemplate(_fake_jpeg(), 500.0, 500.0)
+
+
+def test_normalize_date_input_value_locales_and_non_dates() -> None:
+    assert normalize_date_input_value("Start Date", "2027-03-18", locale_name="en_GB.UTF-8") == ("18032027", True)
+    assert normalize_date_input_value("Start Date", "2027-03-18", locale_name="en_US.UTF-8") == ("03182027", True)
+    assert normalize_date_input_value("Start Date", "2027-03-18", locale_name="") == ("03182027", True)
+    assert normalize_date_input_value("Date of Birth", "1999-12-05", locale_name="ja_JP.UTF-8") == ("19991205", True)
+    assert normalize_date_input_value("DOB", "2000-01-09", locale_name="fr_FR.UTF-8") == ("09012000", True)
+    # Non-date labels or non-ISO values must pass through untouched
+    assert normalize_date_input_value("Full Name", "2027-03-18", locale_name="en_GB.UTF-8") == ("2027-03-18", False)
+    assert normalize_date_input_value("Start Date", "March 18, 2027", locale_name="en_GB.UTF-8") == ("March 18, 2027", False)
+
+
+@pytest.mark.asyncio
+async def test_fast_actor_direct_xy_target_and_fill_many_date_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    hit = _resolve_xy_target("@xy:500,250")
+    assert hit is not None
+    assert hit.status == "found"
+    assert hit.source == "direct_xy"
+    assert hit.point == (500.0, 250.0)
+
+    clamped = _resolve_xy_target("@xy:1500,0")
+    assert clamped is not None
+    assert clamped.point == (1000.0, 0.0)
+    assert _resolve_xy_target("@xy:bad") is None
+
+    client = _FakeClient(same_hash=False)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"choices": [{"message": {"content": "not found"}}]}))
+    ) as mock_http:
+        actor = FastActor(
+            client,
+            http_client=mock_http,
+            use_fast_ocr=False,
+            verify_effects=False,
+            privacy_masking=False,
+        )
+        res = await actor.run_chunk([ActorStep(kind="click", target="@xy:500,250")])
+        assert res.ok is True
+        assert res.clicks_executed == 1
+        assert res.vlm_calls == 0
+        assert res.fast_ocr_hits == 0
+        assert ("move_abs", 960, 270) in client.calls
+
+        # Verify fill_many date field resets cursor with left,left and types locale digits
+        monkeypatch.setenv("LANG", "en_GB.UTF-8")
+        monkeypatch.delenv("LC_TIME", raising=False)
+        monkeypatch.delenv("LC_ALL", raising=False)
+        chords: list[Any] = []
+        typed: list[tuple[str, bool | None]] = []
+
+        async def _rec_chord(spec: Any, *, hold_ms: float = 4.0) -> None:
+            chords.append(spec)
+
+        async def _rec_type(text: str, *, instant_paste: bool | None = None) -> None:
+            typed.append((text, instant_paste))
+
+        monkeypatch.setattr(actor, "_press_chord", _rec_chord)
+        monkeypatch.setattr(actor, "_type_text", _rec_type)
+
+        from skydive.pointing import PointingResult
+
+        async def _fake_locate_batch(
+            jpeg: bytes, labels: list[str], http: Any, **kwargs: Any
+        ) -> tuple[list[PointingResult | None], int, int, int]:
+            return [PointingResult(status="found", point=(300.0, 400.0), source="ocr") for _ in labels], len(labels), 0, 0
+
+        monkeypatch.setattr(actor, "_locate_batch", _fake_locate_batch)
+        res_date = await actor.run_chunk([
+            ActorStep(kind="fill_many", fields=[("Start Date", "2027-03-18")])
+        ])
+        assert res_date.ok is True
+        assert chords == ["left", "left"]
+        assert typed == [("18032027", False)]
+
+
+@pytest.mark.asyncio
+async def test_chunk_planner_http_transient_retry_and_live_last_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skydive.chunk_planner as cp_mod
+
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(cp_mod.asyncio, "sleep", _fast_sleep)
+
+    attempts = 0
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, text="rate limited")
+        if attempts == 2:
+            return httpx.Response(503, text="upstream busy")
+        if attempts == 3:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps({"done": False, "reply": "Clicked canvas", "steps": [{"kind": "click", "target": "@xy:250,500"}]})}}],
+                    "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 250}},
+                },
+            )
+        return httpx.Response(500, text="fatal error on round 2")
+
+    client = _FakeClient(same_hash=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            planner_url="http://127.0.0.1:9999/v1",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            verify_effects=False,
+            privacy_masking=False,
+        )
+        res = await planner.execute("Complete the canvas workflow and finish", max_rounds=3)
+
+    assert attempts == 4  # 2 transient retries + round 1 success + round 2 fatal 500
+    assert res.ok is False
+    assert res.status == "error"
+    # last_telemetry stayed synced from round 1 + round 2 attempt
+    assert planner.last_telemetry["rounds_executed"] == 2
+    assert planner.last_telemetry["planner_calls"] == 2
+    assert planner.last_telemetry["clicks_executed"] == 1
+    assert planner.last_telemetry["prompt_tokens"] == 500
+    assert planner.last_telemetry["cached_prompt_tokens"] == 250
+    assert planner.last_telemetry["kv_cache_hit_rate"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_chunk_planner_codex_cli_args_and_reply_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skydive.chunk_planner as cp_mod
+
+    seen_cmds: list[list[str]] = []
+    round_replies = [
+        json.dumps({"done": False, "reply": "Remembered applicant email alice@example.com", "steps": [{"kind": "click", "target": "@xy:500,500"}]}),
+        json.dumps({"done": True, "reply": "All done", "steps": []}),
+    ]
+
+    class _FakeProc:
+        def __init__(self, out_txt: str) -> None:
+            self.returncode = 0
+            self._out = out_txt.encode("utf-8")
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._out, b""
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        seen_cmds.append(list(cmd))
+        # Image path passed to -i must exist during execution
+        img_idx = cmd.index("-i") + 1
+        assert Path(cmd[img_idx]).is_file()
+        return _FakeProc(round_replies[min(len(seen_cmds) - 1, len(round_replies) - 1)])
+
+    monkeypatch.setattr(cp_mod, "detect_cli_planner", lambda _pref: ("codex", "/usr/bin/codex"))
+    monkeypatch.setattr(cp_mod.asyncio, "create_subprocess_exec", _fake_exec)
+
+    client = _FakeClient(same_hash=False)
+    planner = ChunkPlanner(
+        client,
+        planner_url="",
+        planner_cli="codex",
+        use_fast_ocr=False,
+        verify_effects=False,
+        privacy_masking=False,
+    )
+    res = await planner.execute("Read tab 1 and fill tab 2", max_rounds=4)
+
+    assert res.ok is True
+    assert res.route == "cli_planner"
+    assert len(seen_cmds) == 2
+
+    # Verify exact codex exec flags and '--' separator before prompt
+    cmd1 = seen_cmds[0]
+    assert cmd1[:7] == ["/usr/bin/codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-i"]
+    assert cmd1[8] == "--"
+    img_path_1 = Path(cmd1[7])
+    assert not img_path_1.exists()  # temp screenshot cleaned up
+
+    # Round 2 prompt must include Round 1's reply snippet in history
+    prompt2 = seen_cmds[1][9]
+    assert "Remembered applicant email alice@example.com" in prompt2
