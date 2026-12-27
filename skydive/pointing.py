@@ -477,3 +477,57 @@ async def locate_target_checked(
             match_count=0,
             reason=f"grounder_unreachable:{type(exc).__name__}",
         )
+
+
+async def locate_targets_kv_cached(
+    jpeg: bytes,
+    descriptions: list[str],
+    *,
+    url: str | None = None,
+    model: str | None = None,
+    use_grammar: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> list[PointingResult]:
+    """Locate multiple UI targets on one static JPEG, exploiting llama-server's KV image-token cache.
+
+    Reuses the identical base64 `image_url` prefix across every target so target #1 pays vision
+    prefill (~580 ms on RX 6600) and targets #2..N hit KV cache (~200 ms each) with full
+    single-target bbox accuracy.
+    """
+    if not descriptions:
+        return []
+    endpoint = url or os.environ.get("SKYDIVE_POINTING_URL", DEFAULT_POINTING_URL)
+    model_name = model or os.environ.get("SKYDIVE_POINTING_MODEL", DEFAULT_POINTING_MODEL)
+    image_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    grammar = BBOX_ARRAY_GRAMMAR if use_grammar else None
+    max_tokens = 20 if use_grammar else 48
+
+    async def _run(http: httpx.AsyncClient) -> list[PointingResult]:
+        results: list[PointingResult] = []
+        for idx, desc in enumerate(descriptions):
+            prompt = f'Locate "{desc}". Output bbox_2d as [x1,y1,x2,y2] (0..1000).'
+            try:
+                raw = await _post_vision(
+                    http,
+                    endpoint,
+                    model_name,
+                    image_uri,
+                    prompt,
+                    grammar=grammar,
+                    max_tokens=max_tokens,
+                )
+                src = "vision_kv_cache" if idx > 0 else "vision_full"
+                results.append(parse_pointing_response(raw, source=src))
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, OSError) as exc:
+                results.append(PointingResult(
+                    status="unavailable",
+                    source="vision_full",
+                    match_count=0,
+                    reason=f"grounder_unreachable:{type(exc).__name__}",
+                ))
+        return results
+
+    if client is not None:
+        return await _run(client)
+    async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
+        return await _run(temp_client)

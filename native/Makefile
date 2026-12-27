@@ -3,6 +3,7 @@ WAYLAND_SCANNER ?= wayland-scanner
 CFLAGS = -O3 -Wall -Wextra -Werror -I.
 ASAN_CFLAGS = -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.
 LIBS = -lwayland-client -lturbojpeg -lxkbcommon -lm
+OVERLAY_LIBS = -lwayland-client -lcairo -lm
 
 PROTOS = \
 	wlr-screencopy-unstable-v1 \
@@ -10,12 +11,19 @@ PROTOS = \
 	virtual-keyboard-unstable-v1 \
 	xdg-output-unstable-v1
 
+OVERLAY_PROTOS = \
+	xdg-shell \
+	wlr-layer-shell-unstable-v1
+
 PROTO_HDRS = $(patsubst %,gen/%-client-protocol.h,$(PROTOS))
 PROTO_SRCS = $(patsubst %,gen/%-protocol.c,$(PROTOS))
 
+OVERLAY_HDRS = $(patsubst %,gen/%-client-protocol.h,$(OVERLAY_PROTOS))
+OVERLAY_SRCS = $(patsubst %,gen/%-protocol.c,$(OVERLAY_PROTOS))
+
 .PHONY: all asan clean
 
-all: skydive_wl
+all: skydive_wl skydive_overlay
 
 asan: skydive_wl_asan
 
@@ -34,5 +42,8 @@ skydive_wl: skydive_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
 skydive_wl_asan: skydive_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
 	$(CC) $(ASAN_CFLAGS) skydive_wl.c $(PROTO_SRCS) -o $@.tmp $(LIBS) && mv -f $@.tmp $@
 
+skydive_overlay: skydive_overlay.c $(OVERLAY_HDRS) $(OVERLAY_SRCS)
+	$(CC) $(CFLAGS) skydive_overlay.c $(OVERLAY_SRCS) -o $@.tmp $(OVERLAY_LIBS) && mv -f $@.tmp $@
+
 clean:
-	rm -rf skydive_wl skydive_wl.tmp skydive_wl_asan skydive_wl_asan.tmp gen
+	rm -rf skydive_wl skydive_wl.tmp skydive_wl_asan skydive_wl_asan.tmp skydive_overlay skydive_overlay.tmp gen
