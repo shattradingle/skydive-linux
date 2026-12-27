@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -60,22 +61,64 @@ class PointingResult:
     corroborated: bool = False
 
 
+def _strip_reasoning_tags(text: str) -> str:
+    """Strip <think>...</think> (including unclosed mid-thought) reasoning traces before JSON parse (DeskDive #341)."""
+    s = str(text or "").strip()
+    if "<think>" in s:
+        s = re.sub(r"<think>.*?</think>", "", s, flags=re.DOTALL | re.IGNORECASE).strip()
+        if "<think>" in s:
+            s = s.split("<think>", 1)[0].strip()
+    if "</think>" in s:
+        s = s.split("</think>", 1)[1].strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", s, re.S)
+    return fenced[1].strip() if fenced else s
+
+
+def _normalize_box_coords(
+    box: list[Any],
+    *,
+    image_size: tuple[int, int] | None = None,
+) -> list[float]:
+    """Normalize [0..1] unit fractions, [0..1000] norm1000, or raw pixel boxes cleanly to [0..1000] (DeskDive #341)."""
+    if not (isinstance(box, list) and len(box) == 4 and all(type(n) in (int, float) and math.isfinite(float(n)) for n in box)):
+        raise ValueError("Expected 4 numeric box coordinates")
+    vals = [float(v) for v in box]
+    if any(v < 0 for v in vals):
+        raise ValueError("Negative coordinate in box")
+    # Unit-fraction coordinates [0.0 .. 1.0]
+    if max(vals) <= 1.0 and any(0.0 < v < 1.0 for v in vals):
+        return [v * 1000.0 for v in vals]
+    # Raw pixel coordinates exceeding 1000 -> normalize using image_size
+    if max(vals) > 1000.0:
+        if image_size is not None and image_size[0] > 0 and image_size[1] > 0:
+            iw, ih = float(image_size[0]), float(image_size[1])
+            return [
+                max(0.0, min(1000.0, vals[0] / iw * 1000.0)),
+                max(0.0, min(1000.0, vals[1] / ih * 1000.0)),
+                max(0.0, min(1000.0, vals[2] / iw * 1000.0)),
+                max(0.0, min(1000.0, vals[3] / ih * 1000.0)),
+            ]
+        raise ValueError("Expected one normalized box")
+    return vals
+
+
 def _is_norm_coord(n: object) -> bool:
     return type(n) in (int, float) and 0 <= n <= 1000
 
 
-def _box_center(box: object) -> tuple[float, float]:
-    if not (isinstance(box, list) and len(box) == 4 and all(_is_norm_coord(n) for n in box)):
+def _box_center(box: object, *, image_size: tuple[int, int] | None = None) -> tuple[float, float]:
+    norm = _normalize_box_coords(box, image_size=image_size) if isinstance(box, list) else None
+    if norm is None:
         raise ValueError("Expected one normalized box")
-    left, top, right, bottom = box
+    left, top, right, bottom = norm
     if left >= right or top >= bottom:
         raise ValueError("Empty or inverted box")
     return (left + right) / 2, (top + bottom) / 2
 
 
-def parse_point(text: str) -> tuple[float, float]:
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.S)
-    value = json.loads(fenced[1] if fenced else text)
+def parse_point(text: str, *, image_size: tuple[int, int] | None = None) -> tuple[float, float]:
+    cleaned = _strip_reasoning_tags(text)
+    value = json.loads(cleaned)
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
     from_dict = isinstance(value, dict)
@@ -86,12 +129,24 @@ def parse_point(text: str) -> tuple[float, float]:
         key = keys.pop()
         value = value[key]
         if key == "bbox_2d":
-            return _box_center(value)
+            return _box_center(value, image_size=image_size)
     if not from_dict and isinstance(value, list) and len(value) == 4:
-        return _box_center(value)
-    if not (isinstance(value, list) and len(value) == 2 and all(_is_norm_coord(n) for n in value)):
+        return _box_center(value, image_size=image_size)
+    if not (isinstance(value, list) and len(value) == 2 and all(type(n) in (int, float) and math.isfinite(float(n)) for n in value)):
         raise ValueError("Expected one normalized point")
-    return tuple(value)
+    px, py = float(value[0]), float(value[1])
+    if px < 0 or py < 0:
+        raise ValueError("Expected one normalized point")
+    if max(px, py) <= 1.0 and (0.0 < px < 1.0 or 0.0 < py < 1.0):
+        return (px * 1000.0, py * 1000.0)
+    if max(px, py) > 1000.0:
+        if image_size is not None and image_size[0] > 0 and image_size[1] > 0:
+            return (
+                max(0.0, min(1000.0, px / image_size[0] * 1000.0)),
+                max(0.0, min(1000.0, py / image_size[1] * 1000.0)),
+            )
+        raise ValueError("Expected one normalized point")
+    return (px, py)
 
 
 def _parse_status_dict(obj: dict[str, Any], raw: str, source: str) -> PointingResult:
@@ -122,11 +177,15 @@ def _parse_status_dict(obj: dict[str, Any], raw: str, source: str) -> PointingRe
     return PointingResult(status="found", point=None, source=source, match_count=1)
 
 
-def parse_pointing_response(text: str, *, source: str = "vision_full") -> PointingResult:
+def parse_pointing_response(
+    text: str,
+    *,
+    source: str = "vision_full",
+    image_size: tuple[int, int] | None = None,
+) -> PointingResult:
     """Parse structured presence/bbox output, keeping parse errors distinct from 'absent'."""
     try:
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.S)
-        raw = fenced[1] if fenced else text.strip()
+        raw = _strip_reasoning_tags(text)
         obj = json.loads(raw)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         return PointingResult(status="error", source=source, reason=f"parse_error:{exc}")
@@ -135,10 +194,11 @@ def parse_pointing_response(text: str, *, source: str = "vision_full") -> Pointi
         return _parse_status_dict(obj, raw, source)
 
     try:
-        pt = parse_point(text)
+        pt = parse_point(raw, image_size=image_size)
         bbox = None
-        if isinstance(obj, list) and len(obj) == 4 and all(_is_norm_coord(v) for v in obj):
-            bbox = (float(obj[0]), float(obj[1]), float(obj[2]), float(obj[3]))
+        if isinstance(obj, list) and len(obj) == 4:
+            norm = _normalize_box_coords(obj, image_size=image_size)
+            bbox = (norm[0], norm[1], norm[2], norm[3])
         return PointingResult(status="found", point=pt, bbox=bbox, source=source, match_count=1)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         return PointingResult(status="error", source=source, reason=f"parse_error:{exc}")
@@ -546,3 +606,69 @@ async def locate_targets_kv_cached(
         return await _run(client)
     async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
         return await _run(temp_client)
+
+
+async def locate_target_zoom_refine(
+    jpeg: bytes,
+    description: str,
+    *,
+    coarse: PointingResult | None = None,
+    crop_px: int = 448,
+    url: str | None = None,
+    model: str | None = None,
+    use_grammar: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> PointingResult:
+    """Opt-in 2-pass HiDPI zoom-crop grounding (DeskDive #342): coarse locate -> 1:1 native crop refine."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(jpeg)) as im:
+        iw, ih = max(1, im.width), max(1, im.height)
+        rgb = im.convert("RGB")
+
+    base = coarse
+    if base is None:
+        res_list = await locate_targets_kv_cached(
+            jpeg, [description], url=url, model=model, use_grammar=use_grammar, client=client,
+        )
+        base = res_list[0] if res_list else PointingResult(status="absent", source="vision_full")
+    if base.status != "found" or base.point is None:
+        return base
+
+    cx = int(round((base.point[0] / 1000.0) * iw))
+    cy = int(round((base.point[1] / 1000.0) * ih))
+    half = max(64, int(crop_px) // 2)
+    x1 = max(0, min(iw - 1, cx - half))
+    y1 = max(0, min(ih - 1, cy - half))
+    x2 = min(iw, x1 + min(iw, half * 2))
+    y2 = min(ih, y1 + min(ih, half * 2))
+    x1 = max(0, x2 - min(iw, half * 2))
+    y1 = max(0, y2 - min(ih, half * 2))
+    cw, ch = max(1, x2 - x1), max(1, y2 - y1)
+
+    crop_img = rgb.crop((x1, y1, x2, y2))
+    buf = io.BytesIO()
+    crop_img.save(buf, format="JPEG", quality=92, subsampling=0)
+    crop_jpeg = buf.getvalue()
+
+    refined_list = await locate_targets_kv_cached(
+        crop_jpeg, [description], url=url, model=model, use_grammar=use_grammar, client=client,
+    )
+    refined = refined_list[0] if refined_list else None
+    if refined is None or refined.status != "found" or refined.point is None:
+        return base
+
+    mapped_pt = remap_crop_point(refined.point, (x1, y1, cw, ch), (iw, ih))
+    mapped_bbox = None
+    if refined.bbox is not None:
+        p1 = remap_crop_point((refined.bbox[0], refined.bbox[1]), (x1, y1, cw, ch), (iw, ih))
+        p2 = remap_crop_point((refined.bbox[2], refined.bbox[3]), (x1, y1, cw, ch), (iw, ih))
+        mapped_bbox = (p1[0], p1[1], p2[0], p2[1])
+    return PointingResult(
+        status="found",
+        point=mapped_pt,
+        bbox=mapped_bbox or base.bbox,
+        source="vision_zoom_crop",
+        match_count=1,
+        corroborated=True,
+    )

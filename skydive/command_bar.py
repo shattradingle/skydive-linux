@@ -24,6 +24,11 @@ def run_command_bar(
     use_overlay: bool = True,
 ) -> None:
     """Launch a dark-glass floating Wayland text-command & mid-flight steering bar (no mic required)."""
+    # Prevent GDK_SCALE=2 on HiDPI/Omarchy Hyprland setups from double-scaling the bar (OpenSky #984)
+    os.environ.setdefault("GDK_SCALE", "1")
+    os.environ.setdefault("GDK_DPI_SCALE", "1")
+    if os.environ.get("SKYDIVE_BAR_KEEP_GDK_SCALE", "").strip() not in ("1", "true", "yes"):
+        os.environ["GDK_SCALE"] = "1"
     import gi
 
     gi.require_version("Gdk", "3.0")

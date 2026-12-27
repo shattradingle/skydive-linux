@@ -313,6 +313,13 @@ TOOLS = [
                 },
                 "overlay": {"type": "boolean", "default": True},
                 "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
+                "approval_token": {"type": "string", "description": "One-time approval token returned by a prior Review Pause."},
+                "takeover_policy": {
+                    "type": "string",
+                    "enum": ["mouse_and_keyboard", "keyboard_only", "off"],
+                    "default": "mouse_and_keyboard",
+                },
+                "verify_effects": {"type": "boolean", "default": True},
                 "use_fast_ocr": {"type": "boolean", "default": True},
                 "pointing_url": {"type": "string"},
                 "pointing_model": {"type": "string"},
@@ -370,6 +377,14 @@ TOOLS = [
                 },
                 "overlay": {"type": "boolean", "default": True},
                 "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
+                "approval_token": {"type": "string", "description": "One-time approval token returned by a prior Review Pause."},
+                "takeover_policy": {
+                    "type": "string",
+                    "enum": ["mouse_and_keyboard", "keyboard_only", "off"],
+                    "default": "mouse_and_keyboard",
+                },
+                "verify_effects": {"type": "boolean", "default": True},
+                "planner_cli": {"type": "string", "enum": ["auto", "claude", "codex", "opencode", "off"]},
                 "planner_url": {"type": "string"},
                 "planner_model": {"type": "string"},
                 "planner_api_key": {"type": "string"},
@@ -497,6 +512,10 @@ class SkydiveMCPServer:
                     card_rect=card_rect,  # type: ignore[arg-type]
                     click_delay_ms=float(item.get("click_delay_ms", 18.0)),
                     wait_after=bool(item.get("wait_after", False)),
+                    button=str(item.get("button") or "left"),
+                    click_count=int(item.get("click_count", 1)),
+                    zoom_refine=bool(item.get("zoom_refine", False)),
+                    verify_effect=item.get("verify_effect"),
                 )
             )
         return parsed
@@ -970,7 +989,10 @@ class SkydiveMCPServer:
                         default_reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
             use_overlay = bool(args.get("overlay", seat_key == "host"))
             ov = await self._get_overlay(seat_key, rt) if use_overlay else None
-            safety = ActionSafetyGuard(review_mode=str(args.get("safety_mode") or "block"))
+            safety = ActionSafetyGuard(
+                review_mode=str(args.get("safety_mode") or "block"),
+                approval_token=str(args.get("approval_token") or ""),
+            )
             actor = FastActor(
                 rt.client,
                 overlay=ov,
@@ -978,6 +1000,8 @@ class SkydiveMCPServer:
                 pointing_url=args.get("pointing_url"),
                 pointing_model=args.get("pointing_model"),
                 use_fast_ocr=bool(args.get("use_fast_ocr", True)),
+                takeover_policy=str(args.get("takeover_policy") or "mouse_and_keyboard"),
+                verify_effects=bool(args.get("verify_effects", True)),
             )
             steps = self._parse_actor_steps(list(args.get("steps") or []), default_reg)
             run_res = await actor.run_chunk(steps)
@@ -991,6 +1015,10 @@ class SkydiveMCPServer:
                 "vlm_calls": run_res.vlm_calls,
                 "kv_cache_hits": run_res.kv_cache_hits,
                 "steering_message": run_res.steering_message,
+                "review_prompt": run_res.review_prompt,
+                "takeover": run_res.takeover,
+                "privacy_masked_rects": run_res.privacy_masked_rects,
+                "effect_warnings": run_res.effect_warnings,
                 "steps": [
                     {
                         "index": s.index,
@@ -1078,12 +1106,18 @@ class SkydiveMCPServer:
             planner = ChunkPlanner(
                 rt.client,
                 overlay=ov,
-                safety=ActionSafetyGuard(review_mode=str(args.get("safety_mode") or "block")),
+                safety=ActionSafetyGuard(
+                    review_mode=str(args.get("safety_mode") or "block"),
+                    approval_token=str(args.get("approval_token") or ""),
+                ),
                 planner_url=args.get("planner_url"),
                 planner_api_key=args.get("planner_api_key"),
                 planner_model=args.get("planner_model"),
+                planner_cli=args.get("planner_cli"),
                 pointing_url=args.get("pointing_url"),
                 pointing_model=args.get("pointing_model"),
+                takeover_policy=str(args.get("takeover_policy") or "mouse_and_keyboard"),
+                verify_effects=bool(args.get("verify_effects", True)),
             )
             do_res = await planner.execute(
                 str(args["instruction"]),
@@ -1105,6 +1139,10 @@ class SkydiveMCPServer:
                 "vlm_calls": do_res.vlm_calls,
                 "kv_cache_hits": do_res.kv_cache_hits,
                 "planned_steps": do_res.planned_steps,
+                "review_prompt": do_res.review_prompt,
+                "takeover": do_res.takeover,
+                "effect_warnings": do_res.effect_warnings,
+                "guide_boxes": do_res.guide_boxes,
                 "error": do_res.error,
             })}]}
 

@@ -72,6 +72,27 @@ class HyprIPC:
     def monitors(self) -> list[dict[str, Any]]:
         return self.query_json("monitors") or []
 
+    def active_monitor(self) -> dict[str, Any] | None:
+        """Query live focused monitor (never cached across hotplug/rearrange — Freefall #748)."""
+        mons = self.monitors()
+        if not mons:
+            return None
+        return next((m for m in mons if m.get("focused")), None) or mons[0]
+
+    def active_monitor_region(self) -> tuple[int, int, int, int] | None:
+        """Return logical (x, y, w, h) of the active monitor for multi-monitor scoping (DeskDive #372)."""
+        mon = self.active_monitor()
+        if not mon:
+            return None
+        scale = float(mon.get("scale", 1.0) or 1.0)
+        if scale <= 0:
+            scale = 1.0
+        w = int(round(int(mon.get("width", 0)) / scale))
+        h = int(round(int(mon.get("height", 0)) / scale))
+        if w <= 0 or h <= 0:
+            return None
+        return (int(mon.get("x", 0)), int(mon.get("y", 0)), w, h)
+
     def dispatch(self, dispatcher: str, arg: str = "") -> str:
         return self.query(f"dispatch {dispatcher} {arg}".strip())
 

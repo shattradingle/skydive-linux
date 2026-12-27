@@ -2,19 +2,35 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
+import secrets
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-# Irreversible / external-effect UI verbs that trigger a Review Pause before click/Enter.
+# Irreversible / external-effect UI verbs across English + major non-English UI locales (OpenSky #957).
 DESTRUCTIVE_VERBS_RE = re.compile(
+    r"(?:"
     r"\b("
     r"send|post|publish|tweet|reply|submit|deploy|merge|push|"
     r"delete|remove|erase|wipe|format|destroy|drop\s+(?:table|database|schema|index)|purge|reset|"
     r"pay|buy|purchase|checkout|place\s+order|confirm\s+order|transfer|wire|withdraw|"
-    r"sign\s+out|log\s+out|close\s+account|cancel\s+subscription"
-    r")\b",
+    r"sign\s+out|log\s+out|close\s+account|cancel\s+subscription|"
+    # German, French, Spanish, Portuguese, Italian
+    r"senden|abschicken|l[öo]schen|entfernen|bezahlen|kaufen|bestellen|[üu]berweisen|"
+    r"envoyer|publier|supprimer|effacer|payer|acheter|commander|virer|"
+    r"enviar|publicar|eliminar|borrar|pagar|comprar|transferir|"
+    r"inviare|eliminare|pagare|acquistare|bonifico|"
+    # Russian
+    r"отправить|опубликовать|удалить|стереть|оплатить|купить|перевести|"
+    # Hebrew & Arabic
+    r"שלח|מחק|שלם|קנה|העבר|إرسال|حذف|دفع|شراء|تحويل"
+    r")\b"
+    # CJK (no ASCII word boundaries)
+    r"|(送信|削除|購入|支払|決済|振込|公開|投稿|发送|刪除|删除|支付|付款|购买|購買|转账|轉帳|发布|發布|전송|삭제|결제|구매|송금)"
+    r")",
     re.IGNORECASE,
 )
 
@@ -28,6 +44,76 @@ class SafetyVerdict:
     matched_term: str = ""
     source: str = ""
     reason: str = ""
+    action_type: str = "click"
+    target_label: str = ""
+    approval_token: str = ""
+
+    def to_review_prompt(self) -> dict[str, Any]:
+        """Structured non-blocking Review Pause payload for MCP/CLI clients (DeskDive #374)."""
+        return {
+            "status": "review_required",
+            "action_type": self.action_type,
+            "target": self.target_label,
+            "matched_term": self.matched_term,
+            "source": self.source,
+            "reason": self.reason,
+            "approval_token": self.approval_token,
+            "resume_hint": (
+                f"Ask the human to confirm '{self.action_type}' on '{self.target_label}', "
+                "then re-call with approval_token=<approval_token>."
+            ),
+        }
+
+
+class ApprovalTokenStore:
+    """One-time SHA-256 argument-bound approval tokens for MCP Review Pause resume (DeskDive #374)."""
+
+    def __init__(self, ttl_seconds: float = 180.0) -> None:
+        self.ttl_seconds = max(5.0, float(ttl_seconds))
+        self._tokens: dict[str, tuple[str, float]] = {}
+
+    @staticmethod
+    def _fingerprint(action_type: str, target_label: str) -> str:
+        payload = f"{action_type.strip().lower()}::{target_label.strip().lower()}".encode()
+        return hashlib.sha256(payload).hexdigest()
+
+    def issue(self, action_type: str, target_label: str) -> str:
+        now = time.monotonic()
+        self._prune(now)
+        fp = self._fingerprint(action_type, target_label)
+        tok = f"skv_apv_{secrets.token_hex(8)}_{fp[:12]}"
+        self._tokens[tok] = (fp, now + self.ttl_seconds)
+        return tok
+
+    def consume(self, token: str, action_type: str, target_label: str) -> bool:
+        tok = str(token or "").strip()
+        if not tok:
+            return False
+        now = time.monotonic()
+        self._prune(now)
+        entry = self._tokens.get(tok)
+        if entry is None:
+            return False
+        expected_fp, exp = entry
+        if now > exp:
+            self._tokens.pop(tok, None)
+            return False
+        if expected_fp != self._fingerprint(action_type, target_label):
+            return False
+        self._tokens.pop(tok, None)
+        return True
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (_, exp) in self._tokens.items() if now > exp]
+        for k in expired:
+            self._tokens.pop(k, None)
+
+
+_GLOBAL_APPROVAL_TOKENS = ApprovalTokenStore()
+
+
+def get_approval_token_store() -> ApprovalTokenStore:
+    return _GLOBAL_APPROVAL_TOKENS
 
 
 class ActionSafetyGuard:
@@ -44,11 +130,15 @@ class ActionSafetyGuard:
         review_mode: str = "block",  # "block" | "countdown_cancel" | "callback"
         review_seconds: float = 3.0,
         approval_callback: Callable[[SafetyVerdict], Awaitable[bool]] | None = None,
+        approval_token: str = "",
+        token_store: ApprovalTokenStore | None = None,
     ) -> None:
         self.pattern = pattern
         self.review_mode = review_mode
         self.review_seconds = max(0.0, float(review_seconds))
         self.approval_callback = approval_callback
+        self.approval_token = str(approval_token or "").strip()
+        self.token_store = token_store or _GLOBAL_APPROVAL_TOKENS
 
     def inspect(
         self,
@@ -60,20 +150,36 @@ class ActionSafetyGuard:
     ) -> SafetyVerdict:
         """Inspect all available labels for a pending action in microseconds."""
         if action_type in ("move", "scroll", "sleep", "wait", "capture"):
-            return SafetyVerdict(safe=True, risk_level="safe")
+            return SafetyVerdict(safe=True, risk_level="safe", action_type=action_type, target_label=target_label)
         for src, text in (("target", target_label), ("ax", ax_label), ("ocr", ocr_text)):
             if not text:
                 continue
             m = self.pattern.search(text)
             if m:
+                term = (m.group(1) or m.group(2) or m.group(0)).lower()
+                if self.approval_token and self.token_store.consume(self.approval_token, action_type, target_label or text):
+                    self.approval_token = ""
+                    return SafetyVerdict(
+                        safe=True,
+                        risk_level="safe",
+                        matched_term=term,
+                        source=src,
+                        reason="approved_by_token",
+                        action_type=action_type,
+                        target_label=target_label or text,
+                    )
+                tok = self.token_store.issue(action_type, target_label or text)
                 return SafetyVerdict(
                     safe=False,
                     risk_level="review",
-                    matched_term=m.group(1).lower(),
+                    matched_term=term,
                     source=src,
-                    reason=f"destructive_action_detected:{m.group(1).lower()}",
+                    reason=f"destructive_action_detected:{term}",
+                    action_type=action_type,
+                    target_label=target_label or text,
+                    approval_token=tok,
                 )
-        return SafetyVerdict(safe=True, risk_level="safe")
+        return SafetyVerdict(safe=True, risk_level="safe", action_type=action_type, target_label=target_label)
 
     async def gate(
         self,
@@ -124,4 +230,7 @@ class ActionSafetyGuard:
             matched_term=verdict.matched_term,
             source=verdict.source,
             reason=f"review_pause_blocked:{verdict.matched_term}",
+            action_type=verdict.action_type,
+            target_label=verdict.target_label,
+            approval_token=verdict.approval_token,
         )

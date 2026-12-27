@@ -59,7 +59,14 @@ _SCROLL_RE = re.compile(
 _PRESS_RE = re.compile(r"^(?:please\s+)?(?:press|hit|hotkey|key)\s+(.+)$", re.IGNORECASE)
 _TYPE_RE = re.compile(r"^(?:please\s+)?type\s+(.+)$", re.IGNORECASE)
 _CLICK_RE = re.compile(r"^(?:please\s+)?click(?:\s+on)?(?:\s+the)?\s+(.+)$", re.IGNORECASE)
+_DBLCLICK_HERE_RE = re.compile(r"^(?:please\s+)?double[\s-]?click(?:\s+on)?\s+(?:here|this|that)$", re.IGNORECASE)
+_RCLICK_HERE_RE = re.compile(r"^(?:please\s+)?right[\s-]?click(?:\s+on)?\s+(?:here|this|that)$", re.IGNORECASE)
 _DRAG_RE = re.compile(r"^(?:please\s+)?drag\s+(.+?)\s+(?:to|onto|into)\s+(.+)$", re.IGNORECASE)
+_DEICTIC_TARGETS = frozenset({"here", "this", "that", "under cursor", "under mouse", "at cursor", "@cursor"})
+
+
+def _normalize_deictic(target: str) -> str:
+    return "@cursor" if target.strip().lower() in _DEICTIC_TARGETS else target
 _FILL_RE = re.compile(r"^(?:please\s+)?(?:fill|set|enter)\s+(.+?)\s+(?:with|to|as)\s+(.+)$", re.IGNORECASE)
 _FOCUS_RE = re.compile(r"^(?:please\s+)?(?:focus|switch\s+to|go\s+to)\s+(.+)$", re.IGNORECASE)
 _REPEAT_PHRASES = frozenset({"again", "one more", "a little more", "more", "repeat", "do that again"})
@@ -204,11 +211,11 @@ class InstantCommandRouter:
                 self._last_plan = plan
                 return plan
 
-        # 6. Drag ("drag Fix GPU cache to Drop Progress")
+        # 6. Drag ("drag Fix GPU cache to Drop Progress" or deictic "drag this to Done")
         m_drag = _DRAG_RE.match(raw)
         if m_drag:
-            src = _strip_quotes(m_drag.group(1))
-            dst = _strip_quotes(m_drag.group(2))
+            src = _normalize_deictic(_strip_quotes(m_drag.group(1)))
+            dst = _normalize_deictic(_strip_quotes(m_drag.group(2)))
             if src and dst:
                 plan = InstantPlan(
                     matched=True,
@@ -219,6 +226,28 @@ class InstantCommandRouter:
                 )
                 self._last_plan = plan
                 return plan
+
+        # 6b. Deictic double-click / right-click here (DeskDive #160)
+        if _DBLCLICK_HERE_RE.match(low_clean):
+            plan = InstantPlan(
+                matched=True,
+                kind="click",
+                steps=[ActorStep(kind="click", target="@cursor", button="left", click_count=2, region=region)],
+                summary="Double-click at cursor",
+                raw_command=raw,
+            )
+            self._last_plan = plan
+            return plan
+        if _RCLICK_HERE_RE.match(low_clean):
+            plan = InstantPlan(
+                matched=True,
+                kind="click",
+                steps=[ActorStep(kind="click", target="@cursor", button="right", click_count=1, region=region)],
+                summary="Right-click at cursor",
+                raw_command=raw,
+            )
+            self._last_plan = plan
+            return plan
 
         # 7. Fill single field ("fill Subject with Q4 Summary")
         m_fill = _FILL_RE.match(raw)
@@ -253,13 +282,13 @@ class InstantCommandRouter:
                     )
                     self._last_plan = plan
                     return plan
-            target = _strip_quotes(body)
+            target = _normalize_deictic(_strip_quotes(body))
             if target:
                 plan = InstantPlan(
                     matched=True,
                     kind="click",
                     steps=[ActorStep(kind="click", target=target, region=region)],
-                    summary=f"Click '{target}'",
+                    summary="Click at cursor" if target == "@cursor" else f"Click '{target}'",
                     raw_command=raw,
                 )
                 self._last_plan = plan

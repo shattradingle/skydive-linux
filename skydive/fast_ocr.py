@@ -8,11 +8,9 @@ import glob
 import io
 import re
 import threading
+import weakref
 from dataclasses import dataclass
 from typing import Any
-
-import numpy as np
-from PIL import Image, ImageFilter
 
 from .pointing import PointingResult
 
@@ -20,6 +18,23 @@ _UI_ROLE_SUFFIXES = frozenset({
     "checkbox", "check", "box", "button", "btn", "link", "tab",
     "field", "input", "toggle", "switch", "option", "item", "menu", "row",
 })
+
+# Targets describing pure icons/graphics (no visible text label) skip OCR -> go straight to VLM
+_VISUAL_ONLY_HINTS_RE = re.compile(
+    r"\b(?:icon|glyph|svg|avatar|logo|thumbnail|magnifying\s+glass|gear|cog|wrench|trash\s+can|"
+    r"star\s+icon|bookmark\s+icon|hamburger|three\s+dots|kebab|chevron|caret|arrow\s+icon)\b",
+    re.IGNORECASE,
+)
+
+
+def is_visual_only_target(label: str) -> bool:
+    """Return True if a target description clearly refers to a text-free icon/glyph (skip OCR)."""
+    s = str(label or "").strip()
+    if not s:
+        return True
+    if '"' in s or "'" in s:
+        return False
+    return bool(_VISUAL_ONLY_HINTS_RE.search(s))
 
 
 @dataclass
@@ -199,6 +214,7 @@ class FastOCR:
                 self._lib = lib
                 self._api = api
                 self._available = True
+                self._finalizer = weakref.finalize(self, _tess_cleanup, lib, api)
         except Exception:
             self._available = False
 
@@ -206,13 +222,13 @@ class FastOCR:
     def available(self) -> bool:
         return self._available
 
-    def _scan_gray(self, gray: np.ndarray) -> list[OCRWord]:
-        if not self._available:
+    def _scan_gray_bytes(self, data: bytes, w: int, h: int) -> list[OCRWord]:
+        if not self._available or w <= 0 or h <= 0:
             return []
-        contig = np.ascontiguousarray(gray, dtype=np.uint8)
-        h, w = contig.shape
         with self._lock:
-            self._lib.TessBaseAPISetImage(self._api, contig.ctypes.data, w, h, 1, w)
+            if not self._available or self._api is None:
+                return []
+            self._lib.TessBaseAPISetImage(self._api, ctypes.c_char_p(data), w, h, 1, w)
             self._lib.TessBaseAPISetSourceResolution(self._api, 96)
             ptr = self._lib.TessBaseAPIGetTsvText(self._api, 0)
             if not ptr:
@@ -224,50 +240,65 @@ class FastOCR:
         return _parse_tsv_words(tsv)
 
     def locate_targets(self, jpeg_bytes: bytes, targets: list[str]) -> list[PointingResult | None]:
-        """Locate all labeled UI targets in 1-2 warm in-process C++ OCR passes (~18-38 ms total)."""
+        """Locate labeled UI targets in 1-2 warm in-process C++ OCR passes (zero numpy required)."""
         if not self._available or not targets:
             return [None for _ in targets]
+        # Short-circuit pure visual/icon targets immediately so we never waste 250ms OCR before VLM
+        text_indices = [i for i, t in enumerate(targets) if not is_visual_only_target(t)]
+        if not text_indices:
+            return [None for _ in targets]
+        try:
+            from PIL import Image, ImageFilter, ImageOps, ImageStat
+        except ImportError:
+            return [None for _ in targets]
+
         img = Image.open(io.BytesIO(jpeg_bytes)).convert("L")
         iw, ih = max(1, img.width), max(1, img.height)
-        raw_gray = np.asarray(img, dtype=np.uint8)
-        inv_gray = (255 - raw_gray).astype(np.uint8)
-
-        # Pick dominant theme polarity first so homogeneous UIs finish in 1 single ~18 ms pass.
-        # For the secondary dark-text-on-light-button pass inside a dark UI, mask out dark
-        # surroundings to white so Tesseract's Otsu threshold isolates bright buttons cleanly.
-        is_dark = float(raw_gray.mean()) < 128.0
-        if is_dark:
-            first_gray = inv_gray
-            blur = np.asarray(img.filter(ImageFilter.BoxBlur(radius=9)), dtype=np.uint8)
-            second_gray = np.where(blur > 140, raw_gray, 255).astype(np.uint8)
-        else:
-            first_gray = raw_gray
-            blur = np.asarray(img.filter(ImageFilter.BoxBlur(radius=9)), dtype=np.uint8)
-            second_gray = np.where(blur < 115, inv_gray, 255).astype(np.uint8)
+        is_dark = float(ImageStat.Stat(img).mean[0]) < 128.0
+        inv_img = ImageOps.invert(img)
+        first_img = inv_img if is_dark else img
 
         out: list[PointingResult | None] = [None] * len(targets)
         token_sets = [_normalize_tokens(t, strip_role_suffix=True) for t in targets]
 
-        words1 = self._scan_gray(first_gray)
-        for i, toks in enumerate(token_sets):
-            out[i] = _match_phrase(words1, toks, iw, ih)
+        words1 = self._scan_gray_bytes(first_img.tobytes(), iw, ih)
+        for i in text_indices:
+            out[i] = _match_phrase(words1, token_sets[i], iw, ih)
 
-        # Only run opposite-polarity pass if any target was missed (e.g. white button on dark modal)
-        if any(r is None for r in out):
-            words2 = self._scan_gray(second_gray)
-            for i, toks in enumerate(token_sets):
-                if out[i] is None:
-                    out[i] = _match_phrase(words2, toks, iw, ih)
+        # Only run opposite-polarity pass if a text-labeled target was missed (e.g. bright button on dark UI)
+        if any(out[i] is None for i in text_indices):
+            blur = img.filter(ImageFilter.BoxBlur(radius=9))
+            if is_dark:
+                mask = blur.point(lambda p: 255 if p > 140 else 0)
+                second_img = Image.new("L", (iw, ih), 255)
+                second_img.paste(img, mask=mask)
+            else:
+                mask = blur.point(lambda p: 255 if p < 115 else 0)
+                second_img = Image.new("L", (iw, ih), 255)
+                second_img.paste(inv_img, mask=mask)
+            if ImageStat.Stat(mask).mean[0] >= 0.5:
+                words2 = self._scan_gray_bytes(second_img.tobytes(), iw, ih)
+                for i in text_indices:
+                    if out[i] is None:
+                        out[i] = _match_phrase(words2, token_sets[i], iw, ih)
 
         return out
 
     def close(self) -> None:
         with self._lock:
-            if self._api is not None and self._lib is not None:
-                self._lib.TessBaseAPIEnd(self._api)
-                self._lib.TessBaseAPIDelete(self._api)
-                self._api = None
-                self._available = False
+            self._available = False
+            self._api = None
+            fin = getattr(self, "_finalizer", None)
+            if fin is not None and fin.alive:
+                fin()
+
+
+def _tess_cleanup(lib: Any, api: Any) -> None:
+    try:
+        lib.TessBaseAPIEnd(api)
+        lib.TessBaseAPIDelete(api)
+    except Exception:
+        pass
 
 
 _GLOBAL_OCR: FastOCR | None = None

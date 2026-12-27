@@ -20,6 +20,82 @@ except ImportError:
 
 _SENSITIVE_NAME_TOKENS: tuple[str, ...] = ("password", "passwd", "passcode", "2fa", "otp", "totp", "verification code")
 
+# Default sensitive desktop window classes automatically redacted before OCR/VLM/MCP (DeskDive #380)
+DEFAULT_PRIVACY_BLOCKLIST: frozenset[str] = frozenset({
+    "keepassxc",
+    "1password",
+    "bitwarden",
+    "enpass",
+    "gopass",
+    "seahorse",
+    "gnome-keyring",
+    "pinentry",
+    "pinentry-gtk",
+    "pinentry-qt",
+    "gcr-prompter",
+    "polkit-gnome-authentication-agent-1",
+    "hyprpolkitagent",
+})
+
+
+def extract_window_privacy_rects(
+    clients: Iterable[dict[str, Any]],
+    *,
+    blocklist: Iterable[str] | None = None,
+    allowlist: Iterable[str] | None = None,
+    active_workspace_ids: set[int] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    """Collect (x, y, w, h) rects of Hyprland windows that must be masked before OCR/VLM/MCP.
+
+    - If `allowlist` is non-empty, every visible window whose class/title does NOT match
+      any allowlist token is redacted (strict allowlist mode, DeskDive #380).
+    - Otherwise, any visible window whose class/title matches `blocklist` (defaulting to
+      password managers / polkit / pinentry prompts) is redacted.
+    """
+    import os
+
+    if allowlist is None:
+        env_allow = os.environ.get("SKYDIVE_PRIVACY_ALLOWLIST", "").strip()
+        allow_tokens = [t.strip().lower() for t in env_allow.split(",") if t.strip()]
+    else:
+        allow_tokens = [str(t).strip().lower() for t in allowlist if str(t).strip()]
+
+    if blocklist is None:
+        env_block = os.environ.get("SKYDIVE_PRIVACY_BLOCKLIST", "").strip()
+        extra_block = [t.strip().lower() for t in env_block.split(",") if t.strip()]
+        block_tokens = set(DEFAULT_PRIVACY_BLOCKLIST) | set(extra_block)
+    else:
+        block_tokens = {str(t).strip().lower() for t in blocklist if str(t).strip()}
+
+    rects: list[tuple[int, int, int, int]] = []
+    for win in clients:
+        if not isinstance(win, dict):
+            continue
+        if win.get("hidden") or not win.get("mapped", True):
+            continue
+        if active_workspace_ids is not None:
+            ws_id = (win.get("workspace") or {}).get("id")
+            if ws_id is not None and ws_id not in active_workspace_ids:
+                continue
+        cls_l = str(win.get("class") or "").strip().lower()
+        title_l = str(win.get("title") or "").strip().lower()
+        if not cls_l and not title_l:
+            continue
+        if allow_tokens:
+            allowed = any((tok in cls_l or tok in title_l) for tok in allow_tokens)
+            redact = not allowed
+        else:
+            redact = any((tok in cls_l or tok in title_l) for tok in block_tokens)
+        if not redact:
+            continue
+        at = win.get("at") or [0, 0]
+        sz = win.get("size") or [0, 0]
+        if len(at) == 2 and len(sz) == 2:
+            x, y, w, h = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+            if w > 0 and h > 0:
+                rects.append((x, y, w, h))
+    return rects
+
 
 def extract_protected_rects(
     *,

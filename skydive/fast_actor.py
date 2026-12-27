@@ -12,10 +12,20 @@ import httpx
 
 from .fast_ocr import FastOCR, get_fast_ocr
 from .keymap import CHAR_TO_KEY, MOD_SHIFT, parse_key_spec
-from .pointing import PointingResult, locate_targets_kv_cached
+from .pointing import PointingResult, locate_target_zoom_refine, locate_targets_kv_cached
+from .privacy_mask import extract_window_privacy_rects, mask_jpeg_regions
 from .safety_guard import ActionSafetyGuard, SafetyVerdict
 from .settle import SettleResult, wait_for_settle
+from .takeover import PhysicalTakeoverGuard, TakeoverEvent
 from .timing import monotonic_ms
+
+_LAYOUT_SENSITIVE_CHARS = frozenset("/\\@#[]{}|~^`'\"<>?")
+
+
+def _is_non_us_xkb_layout() -> bool:
+    layout = (os.environ.get("SKYDIVE_KB_LAYOUT") or os.environ.get("XKB_DEFAULT_LAYOUT") or "us").strip().lower()
+    primary = layout.split(",", 1)[0].strip()
+    return bool(primary and primary != "us")
 
 
 def default_abort_file() -> Path:
@@ -45,13 +55,17 @@ class ActorStep:
     card_rect: tuple[int, int, int, int] | None = None
     click_delay_ms: float = 18.0
     wait_after: bool = False
+    button: str = "left"  # "left" | "right" | "middle"
+    click_count: int = 1
+    zoom_refine: bool = False  # 2-pass HiDPI zoom-crop grounding (DeskDive #342)
+    verify_effect: bool | None = None  # None -> inherit FastActor.verify_effects
 
 
 @dataclass
 class StepOutcome:
     index: int
     kind: str
-    status: str  # "ok" | "blocked_safety" | "aborted" | "steered" | "not_found" | "error"
+    status: str  # "ok" | "blocked_safety" | "aborted" | "steered" | "user_takeover" | "not_found" | "error"
     elapsed_ms: float
     detail: dict[str, Any] = field(default_factory=dict)
 
@@ -59,7 +73,7 @@ class StepOutcome:
 @dataclass
 class ActorRunResult:
     ok: bool
-    status: str  # "completed" | "blocked_safety" | "aborted" | "steered" | "escalate_planner"
+    status: str  # "completed" | "blocked_safety" | "aborted" | "steered" | "user_takeover" | "escalate_planner"
     steps: list[StepOutcome] = field(default_factory=list)
     total_ms: float = 0.0
     steering_message: str = ""
@@ -67,6 +81,10 @@ class ActorRunResult:
     fast_ocr_hits: int = 0
     vlm_calls: int = 0
     kv_cache_hits: int = 0
+    review_prompt: dict[str, Any] | None = None
+    takeover: dict[str, Any] | None = None
+    privacy_masked_rects: int = 0
+    effect_warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
 class FastActor:
@@ -93,6 +111,10 @@ class FastActor:
         use_fast_ocr: bool = True,
         abort_file: Path | None = None,
         display_size: tuple[int, int] | None = None,
+        takeover_policy: str = "mouse_and_keyboard",
+        verify_effects: bool = False,
+        privacy_masking: bool = True,
+        scope_active_monitor: bool = True,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -107,10 +129,15 @@ class FastActor:
             int(getattr(client, "width", 1920) or 1920),
             int(getattr(client, "height", 1080) or 1080),
         )
+        self.takeover = PhysicalTakeoverGuard(getattr(client, "hypr", None), policy=takeover_policy)
+        self.verify_effects = bool(verify_effects)
+        self.privacy_masking = bool(privacy_masking)
+        self.scope_active_monitor = bool(scope_active_monitor)
         self._abort_event = asyncio.Event()
         self._steering_queue: asyncio.Queue[str] = asyncio.Queue()
         self._frame_seq = 1
         self._last_hash = ""
+        self._privacy_masked_total = 0
 
     def _next_frame_id(self) -> int:
         fid = self._frame_seq
@@ -143,17 +170,71 @@ class FastActor:
         except asyncio.QueueEmpty:
             return ""
 
+    def _resolve_effective_region(
+        self,
+        region: tuple[int, int, int, int] | None,
+    ) -> tuple[int, int, int, int] | None:
+        """Auto-scope to active monitor on multi-monitor Hyprland setups (DeskDive #372, Freefall #748)."""
+        if region is not None or not self.scope_active_monitor:
+            return region
+        hypr = getattr(self.client, "hypr", None)
+        if hypr is None or not getattr(hypr, "available", False):
+            return None
+        try:
+            mons = hypr.monitors()
+            if len(mons) > 1:
+                return hypr.active_monitor_region()
+        except Exception:
+            return None
+        return None
+
+    def _apply_privacy_mask(
+        self,
+        jpeg_bytes: bytes,
+        region: tuple[int, int, int, int] | None,
+    ) -> bytes:
+        """Auto-redact password managers & non-allowlisted windows before OCR/VLM/MCP (DeskDive #380)."""
+        if not self.privacy_masking or not jpeg_bytes:
+            return jpeg_bytes
+        hypr = getattr(self.client, "hypr", None)
+        if hypr is None or not getattr(hypr, "available", False):
+            return jpeg_bytes
+        try:
+            mons = hypr.monitors()
+            active_ws = {
+                int((m.get("activeWorkspace") or {}).get("id"))
+                for m in mons
+                if (m.get("activeWorkspace") or {}).get("id") is not None
+            }
+            rects = extract_window_privacy_rects(
+                hypr.clients(),
+                active_workspace_ids=active_ws or None,
+            )
+            if not rects:
+                return jpeg_bytes
+            masked, count = mask_jpeg_regions(
+                jpeg_bytes,
+                rects,
+                src_size=self.display_size,
+                crop_bbox=region,
+            )
+            self._privacy_masked_total += count
+            return masked
+        except Exception:
+            return jpeg_bytes
+
     async def _capture_masked(
         self,
         *,
         region: tuple[int, int, int, int] | None = None,
         quality: int = 80,
     ) -> bytes:
-        """Capture frame while guaranteeing overlay is self-masked (`HIDE` -> `CAP` -> `SHOW`)."""
+        """Capture frame while guaranteeing overlay is self-masked (`HIDE` -> `CAP` -> `SHOW`) and private windows redacted."""
+        eff_region = self._resolve_effective_region(region)
         ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
         async with ctx:
-            if region is not None:
-                rx, ry, rw, rh = region
+            if eff_region is not None:
+                rx, ry, rw, rh = eff_region
                 frame = await self.client.capture_region(
                     self._next_frame_id(), 1, rx, ry, rw, rh, quality=quality
                 )
@@ -162,7 +243,55 @@ class FastActor:
                     self._next_frame_id(), 1, scale=0.6667, quality=quality, overlay_cursor=False
                 )
             self._last_hash = getattr(frame, "frame_hash", "") or self._last_hash
-            return frame.jpeg_bytes
+            return self._apply_privacy_mask(frame.jpeg_bytes, eff_region)
+
+    async def _verify_post_action_effect(self, *, should_verify: bool) -> dict[str, Any]:
+        """Use 6ms CAP_DIFF to verify click/type/drag actually changed pixels (Freefall #214/#1297, DeskDive #371)."""
+        if not should_verify or not hasattr(self.client, "capture_diff"):
+            return {}
+        await asyncio.sleep(0.025)
+        ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
+        try:
+            async with ctx:
+                f = await self.client.capture_diff(self._next_frame_id(), 1, scale=0.5, quality=60)
+            diff_bytes = len(getattr(f, "jpeg_bytes", b"") or b"")
+            fhash = getattr(f, "frame_hash", "") or ""
+            changed = (diff_bytes > 0) or (bool(self._last_hash) and bool(fhash) and fhash != self._last_hash)
+            if fhash:
+                self._last_hash = fhash
+            info: dict[str, Any] = {"effect_verified": changed, "diff_bytes": diff_bytes}
+            if not changed:
+                info["post_action_warning"] = "no_visual_change_detected"
+            return info
+        except Exception:
+            return {}
+
+    def _resolve_deictic_cursor(
+        self,
+        region: tuple[int, int, int, int] | None,
+    ) -> PointingResult | None:
+        """Resolve '@cursor' / 'here' / 'this' to the user's live Hyprland pointer position (DeskDive #160)."""
+        hypr = getattr(self.client, "hypr", None)
+        pos = hypr.cursor_pos() if (hypr is not None and getattr(hypr, "available", False)) else None
+        if pos is None:
+            return None
+        cx, cy = int(pos[0]), int(pos[1])
+        if region is not None:
+            rx, ry, rw, rh = region
+            nx = max(0.0, min(1000.0, (cx - rx) / max(1, rw) * 1000.0))
+            ny = max(0.0, min(1000.0, (cy - ry) / max(1, rh) * 1000.0))
+        else:
+            dw, dh = self.display_size
+            nx = max(0.0, min(1000.0, cx / max(1, dw) * 1000.0))
+            ny = max(0.0, min(1000.0, cy / max(1, dh) * 1000.0))
+        return PointingResult(
+            status="found",
+            point=(nx, ny),
+            bbox=(max(0.0, nx - 14.0), max(0.0, ny - 14.0), min(1000.0, nx + 14.0), min(1000.0, ny + 14.0)),
+            source="deictic_cursor",
+            match_count=1,
+            corroborated=True,
+        )
 
     def _norm_to_screen(
         self,
@@ -195,17 +324,31 @@ class FastActor:
         jpeg: bytes,
         labels: list[str],
         http: httpx.AsyncClient,
+        *,
+        region: tuple[int, int, int, int] | None = None,
+        zoom_refine: bool = False,
     ) -> tuple[list[PointingResult | None], int, int, int]:
-        """Resolve a batch of labels via Tier-1 FastOCR (~18 ms), falling back to Tier-2 KV-cached VLM."""
+        """Resolve a batch of labels via Deictic Cursor -> Tier-1 FastOCR -> Tier-2 KV-cached VLM (+ optional zoom-crop)."""
         ocr_hits = 0
         vlm_calls = 0
         kv_hits = 0
         results: list[PointingResult | None] = [None] * len(labels)
-        if self._use_fast_ocr:
+
+        # Tier-0: Deictic cursor pointing ("@cursor")
+        for i, lbl in enumerate(labels):
+            if lbl.strip().lower() == "@cursor":
+                results[i] = self._resolve_deictic_cursor(region)
+
+        need_ocr_idx = [i for i, r in enumerate(results) if r is None]
+        if need_ocr_idx and self._use_fast_ocr:
             ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
             if ocr_inst.available:
-                results = ocr_inst.locate_targets(jpeg, labels)
-                ocr_hits += sum(1 for r in results if r is not None)
+                sub_labels = [labels[i] for i in need_ocr_idx]
+                sub_res = ocr_inst.locate_targets(jpeg, sub_labels)
+                for idx_orig, r in zip(need_ocr_idx, sub_res, strict=True):
+                    if r is not None:
+                        results[idx_orig] = r
+                        ocr_hits += 1
 
         missing_indices = [i for i, r in enumerate(results) if r is None]
         if missing_indices:
@@ -216,12 +359,26 @@ class FastActor:
                 url=self.pointing_url,
                 model=self.pointing_model,
                 client=http,
-                should_stop=lambda: self._check_external_abort() or (not self._steering_queue.empty()),
+                should_stop=lambda: (
+                    self._check_external_abort()
+                    or (not self._steering_queue.empty())
+                    or self.takeover.check().detected
+                ),
             )
             vlm_calls += len(missing_labels)
             if len(missing_labels) > 1:
                 kv_hits += len(missing_labels) - 1
             for i_orig, r_vlm in zip(missing_indices, vlm_res, strict=True):
+                if zoom_refine and r_vlm is not None and r_vlm.status == "found":
+                    r_vlm = await locate_target_zoom_refine(
+                        jpeg,
+                        labels[i_orig],
+                        coarse=r_vlm,
+                        url=self.pointing_url,
+                        model=self.pointing_model,
+                        client=http,
+                    )
+                    vlm_calls += 1
                 results[i_orig] = r_vlm
         return results, ocr_hits, vlm_calls, kv_hits
 
@@ -254,7 +411,13 @@ class FastActor:
         if not text:
             return
         all_mappable = all(ch in CHAR_TO_KEY for ch in text)
-        use_paste = instant_paste if instant_paste is not None else ((not all_mappable) or len(text) >= 40)
+        # Non-US XKB layouts remap punctuation like '/' -> '#' (OpenSky #993); route via clipboard paste cleanly
+        has_layout_risk = _is_non_us_xkb_layout() and any(ch in _LAYOUT_SENSITIVE_CHARS for ch in text)
+        use_paste = (
+            instant_paste
+            if instant_paste is not None
+            else ((not all_mappable) or has_layout_risk or len(text) >= 40)
+        )
         if use_paste and hasattr(self.client, "clipboard_set"):
             prev_clip = self.client.clipboard_get() if hasattr(self.client, "clipboard_get") else None
             if self.client.clipboard_set(text):
@@ -291,6 +454,8 @@ class FastActor:
         tag: str = "",
         color: str = "cyan",
         offset: tuple[int, int] = (0, 0),
+        button: str = "left",
+        click_count: int = 1,
     ) -> tuple[bool, SafetyVerdict | None]:
         screen_box = self._bbox_to_screen(res.bbox, region)
         verdict = self.safety.inspect(target_label=label, action_type="click")
@@ -312,22 +477,51 @@ class FastActor:
             if screen_box is not None:
                 await self.overlay.box(*screen_box, color=color, label=tag or label)
             await self.overlay.cursor(sx, sy)
+        self.takeover.note_agent_move(sx, sy)
         await self.client.move_abs(sx, sy)
         await asyncio.sleep(0.002)
-        await self.client.button("left", True)
-        await asyncio.sleep(0.002)
-        await self.client.button("left", False)
+        btn = button if button in ("left", "right", "middle") else "left"
+        for c_i in range(max(1, int(click_count))):
+            await self.client.button(btn, True)
+            await asyncio.sleep(0.002)
+            await self.client.button(btn, False)
+            if c_i + 1 < click_count:
+                await asyncio.sleep(0.04)
         return True, None
 
     async def run_chunk(self, steps: list[ActorStep]) -> ActorRunResult:
-        """Execute a multi-step chunk locally; returns early on abort, steer, safety block, or miss."""
+        """Execute a multi-step chunk locally; returns early on abort, steer, user takeover, safety block, or miss."""
         self._abort_event.clear()
+        self._privacy_masked_total = 0
+        self.takeover.reset()
         t_start = monotonic_ms()
         outcomes: list[StepOutcome] = []
+        effect_warnings: list[dict[str, Any]] = []
         clicks = 0
         ocr_hits = 0
         vlm_calls = 0
         kv_hits = 0
+
+        def _make_takeover_result(ev: TakeoverEvent) -> ActorRunResult:
+            tk = {
+                "reason": ev.reason,
+                "delta_px": ev.delta_px,
+                "cursor_pos": list(ev.cursor_pos) if ev.cursor_pos else None,
+                "expected_pos": list(ev.expected_pos) if ev.expected_pos else None,
+            }
+            return ActorRunResult(
+                ok=False,
+                status="user_takeover",
+                steps=outcomes,
+                total_ms=round(monotonic_ms() - t_start, 2),
+                clicks_executed=clicks,
+                fast_ocr_hits=ocr_hits,
+                vlm_calls=vlm_calls,
+                kv_cache_hits=kv_hits,
+                takeover=tk,
+                privacy_masked_rects=self._privacy_masked_total,
+                effect_warnings=effect_warnings,
+            )
 
         own_http = self._http_client is None
         http = self._http_client or httpx.AsyncClient(trust_env=False, timeout=30.0)
@@ -340,7 +534,14 @@ class FastActor:
                         ok=False, status="aborted", steps=outcomes,
                         total_ms=round(monotonic_ms() - t_start, 2),
                         clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                        privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                     )
+
+                tk_ev = self.takeover.check()
+                if tk_ev.detected:
+                    if self.overlay is not None:
+                        await self.overlay.status("paused", "User took over — paused")
+                    return _make_takeover_result(tk_ev)
 
                 steer_msg = self._pop_steering()
                 if steer_msg:
@@ -351,20 +552,31 @@ class FastActor:
                         total_ms=round(monotonic_ms() - t_start, 2),
                         steering_message=steer_msg,
                         clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                        privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                     )
 
                 t_step = monotonic_ms()
+                eff_region = self._resolve_effective_region(step.region)
+                want_verify = self.verify_effects if step.verify_effect is None else bool(step.verify_effect)
+
                 if step.kind in ("click", "click_many"):
                     labels = step.targets if step.kind == "click_many" else [step.target]
                     if self.overlay is not None:
                         desc = f"Burst {len(labels)} clicks" if len(labels) > 1 else f"Click: {labels[0]}"
                         await self.overlay.status("working", desc)
 
-                    jpeg = await self._capture_masked(region=step.region)
-                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(jpeg, labels, http)
-                    ocr_hits += dh_ocr
-                    vlm_calls += dh_vlm
-                    kv_hits += dh_kv
+                    # Pure deictic single click ("click here") skips screen capture completely (<1 ms!)
+                    if len(labels) == 1 and labels[0].strip().lower() == "@cursor":
+                        deictic_hit = self._resolve_deictic_cursor(eff_region)
+                        results = [deictic_hit]
+                    else:
+                        jpeg = await self._capture_masked(region=eff_region)
+                        results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                            jpeg, labels, http, region=eff_region, zoom_refine=step.zoom_refine,
+                        )
+                        ocr_hits += dh_ocr
+                        vlm_calls += dh_vlm
+                        kv_hits += dh_kv
 
                     for lbl, res in zip(labels, results, strict=True):
                         if self._check_external_abort():
@@ -372,7 +584,13 @@ class FastActor:
                                 ok=False, status="aborted", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
+                        tk_mid = self.takeover.check()
+                        if tk_mid.detected:
+                            if self.overlay is not None:
+                                await self.overlay.status("paused", "User took over — paused")
+                            return _make_takeover_result(tk_mid)
                         steer_mid = self._pop_steering()
                         if steer_mid:
                             if self.overlay is not None:
@@ -382,6 +600,7 @@ class FastActor:
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 steering_message=steer_mid,
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
                         if res is None or res.status != "found" or res.point is None:
                             outcomes.append(StepOutcome(
@@ -393,9 +612,14 @@ class FastActor:
                                 ok=False, status="escalate_planner", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
-                        ok_click, blocked_v = await self._execute_click(lbl, res, step.region, offset=step.click_offset)
+                        ok_click, blocked_v = await self._execute_click(
+                            lbl, res, eff_region,
+                            offset=step.click_offset, button=step.button, click_count=step.click_count,
+                        )
                         if not ok_click:
+                            rp = blocked_v.to_review_prompt() if blocked_v else None
                             outcomes.append(StepOutcome(
                                 index=idx, kind=step.kind, status="blocked_safety",
                                 elapsed_ms=round(monotonic_ms() - t_step, 2),
@@ -403,12 +627,15 @@ class FastActor:
                                     "target": lbl,
                                     "matched_term": blocked_v.matched_term if blocked_v else "",
                                     "reason": blocked_v.reason if blocked_v else "blocked",
+                                    "review_prompt": rp,
                                 },
                             ))
                             return ActorRunResult(
                                 ok=False, status="blocked_safety", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                review_prompt=rp,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
                         clicks += 1
                         if len(labels) > 1 and step.click_delay_ms > 0:
@@ -426,18 +653,23 @@ class FastActor:
                                 settle_timeout_ms=600.0,
                             )
 
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    if verify_info.get("post_action_warning"):
+                        effect_warnings.append({"step": idx, "kind": step.kind, "targets": labels, **verify_info})
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
-                        detail={"targets": labels, "clicks": len(labels)},
+                        detail={"targets": labels, "clicks": len(labels), **verify_info},
                     ))
 
                 elif step.kind == "fill_many":
                     field_labels = [lbl for lbl, _ in step.fields]
                     if self.overlay is not None:
                         await self.overlay.status("working", f"Fill {len(field_labels)} fields")
-                    jpeg = await self._capture_masked(region=step.region)
-                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(jpeg, field_labels, http)
+                    jpeg = await self._capture_masked(region=eff_region)
+                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                        jpeg, field_labels, http, region=eff_region, zoom_refine=step.zoom_refine,
+                    )
                     ocr_hits += dh_ocr
                     vlm_calls += dh_vlm
                     kv_hits += dh_kv
@@ -461,18 +693,21 @@ class FastActor:
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
                         ok_click, blocked_v = await self._execute_click(
-                            lbl, res, step.region, color="green", offset=step.click_offset,
+                            lbl, res, eff_region, color="green", offset=step.click_offset,
                         )
                         if not ok_click:
+                            rp = blocked_v.to_review_prompt() if blocked_v else None
                             outcomes.append(StepOutcome(
                                 index=idx, kind=step.kind, status="blocked_safety",
                                 elapsed_ms=round(monotonic_ms() - t_step, 2),
-                                detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked"},
+                                detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked", "review_prompt": rp},
                             ))
                             return ActorRunResult(
                                 ok=False, status="blocked_safety", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                review_prompt=rp,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
                         clicks += 1
                         await asyncio.sleep(0.015)
@@ -483,35 +718,44 @@ class FastActor:
                         if step.click_delay_ms > 0:
                             await asyncio.sleep(step.click_delay_ms / 1000.0)
 
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    if verify_info.get("post_action_warning"):
+                        effect_warnings.append({"step": idx, "kind": step.kind, "fields": field_labels, **verify_info})
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
-                        detail={"fields": field_labels},
+                        detail={"fields": field_labels, **verify_info},
                     ))
 
                 elif step.kind == "type_text":
                     if self.overlay is not None:
                         await self.overlay.status("working", f"Type: {step.text[:32]}")
                     await self._type_text(step.text, instant_paste=step.instant_paste)
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    if verify_info.get("post_action_warning"):
+                        effect_warnings.append({"step": idx, "kind": step.kind, "chars": len(step.text), **verify_info})
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
-                        detail={"chars": len(step.text)},
+                        detail={"chars": len(step.text), **verify_info},
                     ))
 
                 elif step.kind == "hotkey":
                     verdict = self.safety.inspect(target_label=step.target, action_type="key")
                     allowed, final_v = await self.safety.gate(verdict, overlay=self.overlay, abort_event=self._abort_event)
                     if not allowed:
+                        rp = final_v.to_review_prompt()
                         outcomes.append(StepOutcome(
                             index=idx, kind=step.kind, status="blocked_safety",
                             elapsed_ms=round(monotonic_ms() - t_step, 2),
-                            detail={"reason": final_v.reason},
+                            detail={"reason": final_v.reason, "review_prompt": rp},
                         ))
                         return ActorRunResult(
                             ok=False, status="blocked_safety", steps=outcomes,
                             total_ms=round(monotonic_ms() - t_start, 2),
                             clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            review_prompt=rp,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
                     await self._press_chord(step.keys)
                     outcomes.append(StepOutcome(
@@ -523,9 +767,11 @@ class FastActor:
                 elif step.kind == "drag":
                     if self.overlay is not None:
                         await self.overlay.status("working", f"Drag: {step.target} -> {step.drag_to}")
-                    jpeg = await self._capture_masked(region=step.region)
+                    jpeg = await self._capture_masked(region=eff_region)
                     pair = [step.target, step.drag_to]
-                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(jpeg, pair, http)
+                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                        jpeg, pair, http, region=eff_region, zoom_refine=step.zoom_refine,
+                    )
                     ocr_hits += dh_ocr
                     vlm_calls += dh_vlm
                     kv_hits += dh_kv
@@ -544,51 +790,65 @@ class FastActor:
                             ok=False, status="escalate_planner", steps=outcomes,
                             total_ms=round(monotonic_ms() - t_start, 2),
                             clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
                     verdict = self.safety.inspect(target_label=f"{step.target} {step.drag_to}", action_type="drag")
                     allowed, final_v = await self.safety.gate(verdict, overlay=self.overlay, abort_event=self._abort_event)
                     if not allowed:
+                        rp = final_v.to_review_prompt()
                         outcomes.append(StepOutcome(
                             index=idx, kind=step.kind, status="blocked_safety",
                             elapsed_ms=round(monotonic_ms() - t_step, 2),
-                            detail={"reason": final_v.reason},
+                            detail={"reason": final_v.reason, "review_prompt": rp},
                         ))
                         return ActorRunResult(
                             ok=False, status="blocked_safety", steps=outcomes,
                             total_ms=round(monotonic_ms() - t_start, 2),
                             clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            review_prompt=rp,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
-                    sx1, sy1 = self._norm_to_screen(src_res.point, step.region)
-                    sx2, sy2 = self._norm_to_screen(dst_res.point, step.region)
+                    sx1, sy1 = self._norm_to_screen(src_res.point, eff_region)
+                    sx2, sy2 = self._norm_to_screen(dst_res.point, eff_region)
                     if self.overlay is not None:
-                        sb1 = self._bbox_to_screen(src_res.bbox, step.region)
-                        sb2 = self._bbox_to_screen(dst_res.bbox, step.region)
+                        sb1 = self._bbox_to_screen(src_res.bbox, eff_region)
+                        sb2 = self._bbox_to_screen(dst_res.bbox, eff_region)
                         if sb1 is not None:
                             await self.overlay.box(*sb1, color="amber", label=step.target)
                         if sb2 is not None:
                             await self.overlay.box(*sb2, color="green", label=step.drag_to)
                         await self.overlay.cursor(sx1, sy1)
+                    self.takeover.note_agent_move(sx1, sy1)
                     await self.client.move_abs(sx1, sy1)
                     await asyncio.sleep(0.01)
                     await self.client.button("left", True)
                     await asyncio.sleep(0.015)
                     n_steps = max(2, int(step.drag_steps))
                     dt_s = max(0.002, (step.drag_duration_ms / 1000.0) / n_steps)
+                    drag_takeover: TakeoverEvent | None = None
                     try:
                         for s_i in range(1, n_steps + 1):
                             if self._check_external_abort():
                                 break
+                            tk_drag = self.takeover.check()
+                            if tk_drag.detected:
+                                drag_takeover = tk_drag
+                                break
                             t_frac = s_i / n_steps
                             ix = int(round(sx1 + (sx2 - sx1) * t_frac))
                             iy = int(round(sy1 + (sy2 - sy1) * t_frac))
+                            self.takeover.note_agent_move(ix, iy)
                             await self.client.move_abs(ix, iy)
                             if self.overlay is not None:
                                 await self.overlay.cursor(ix, iy)
                             await asyncio.sleep(dt_s)
                     finally:
                         await self.client.button("left", False)
+                    if drag_takeover is not None:
+                        if self.overlay is not None:
+                            await self.overlay.status("paused", "User took over during drag — released")
+                        return _make_takeover_result(drag_takeover)
                     clicks += 1
-                    # Allow compositor/DOM reflow to paint the dropped item before the next step captures
                     await asyncio.sleep(0.035)
                     if step.wait_after:
                         ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
@@ -601,22 +861,28 @@ class FastActor:
                                 stable_frames=2,
                                 settle_timeout_ms=400.0,
                             )
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    if verify_info.get("post_action_warning"):
+                        effect_warnings.append({"step": idx, "kind": step.kind, "from": step.target, "to": step.drag_to, **verify_info})
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
-                        detail={"from": [sx1, sy1], "to": [sx2, sy2]},
+                        detail={"from": [sx1, sy1], "to": [sx2, sy2], **verify_info},
                     ))
 
                 elif step.kind == "scroll":
                     if step.target:
-                        jpeg = await self._capture_masked(region=step.region)
-                        results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(jpeg, [step.target], http)
+                        jpeg = await self._capture_masked(region=eff_region)
+                        results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                            jpeg, [step.target], http, region=eff_region, zoom_refine=step.zoom_refine,
+                        )
                         ocr_hits += dh_ocr
                         vlm_calls += dh_vlm
                         kv_hits += dh_kv
                         res = results[0]
                         if res is not None and res.status == "found" and res.point is not None:
-                            sx, sy = self._norm_to_screen(res.point, step.region)
+                            sx, sy = self._norm_to_screen(res.point, eff_region)
+                            self.takeover.note_agent_move(sx, sy)
                             await self.client.move_abs(sx, sy)
                             if self.overlay is not None:
                                 await self.overlay.cursor(sx, sy)
@@ -658,15 +924,18 @@ class FastActor:
                     verdict = self.safety.inspect(target_label=step.target, action_type="key")
                     allowed, final_v = await self.safety.gate(verdict, overlay=self.overlay, abort_event=self._abort_event)
                     if not allowed:
+                        rp = final_v.to_review_prompt()
                         outcomes.append(StepOutcome(
                             index=idx, kind=step.kind, status="blocked_safety",
                             elapsed_ms=round(monotonic_ms() - t_step, 2),
-                            detail={"reason": final_v.reason},
+                            detail={"reason": final_v.reason, "review_prompt": rp},
                         ))
                         return ActorRunResult(
                             ok=False, status="blocked_safety", steps=outcomes,
                             total_ms=round(monotonic_ms() - t_start, 2),
                             clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            review_prompt=rp,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
                     await self.client.key(step.key_code, True)
                     await asyncio.sleep(0.002)
@@ -683,6 +952,7 @@ class FastActor:
                 ok=True, status="completed", steps=outcomes,
                 total_ms=round(monotonic_ms() - t_start, 2),
                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
             )
         finally:
             if own_http:

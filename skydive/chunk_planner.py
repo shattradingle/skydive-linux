@@ -1,10 +1,14 @@
 """Split-brain ChunkPlanner: Tier-0 1ms instant grammar -> Tier-1 FastActor multi-step chunks (live | dry_run | guide)."""
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +19,21 @@ from .instant_commands import InstantCommandRouter, describe_plan
 from .pointing import normalize_pointing_url
 from .safety_guard import ActionSafetyGuard
 from .timing import monotonic_ms
+
+_SUPPORTED_CLI_BRAINS: tuple[str, ...] = ("claude", "codex", "opencode")
+
+
+def detect_cli_planner(preferred: str = "auto") -> tuple[str, str] | None:
+    """Detect an installed authenticated local coding CLI for zero-API-key planning (DeskDive #307, OpenSky #1002)."""
+    pref = str(preferred or "").strip().lower()
+    if pref in ("off", "none", "false", "0"):
+        return None
+    order = (pref,) if pref in _SUPPORTED_CLI_BRAINS else _SUPPORTED_CLI_BRAINS
+    for name in order:
+        path = shutil.which(name)
+        if path:
+            return name, path
+    return None
 
 CHUNK_SYSTEM_PROMPT = """You are Skydive's high-speed Linux desktop planner.
 Given a user goal, the current screen image, and optional visible UI labels, emit a compact JSON object with a multi-step action chunk that executes locally at 30+ actions/sec without waiting per click.
@@ -49,9 +68,9 @@ class DoResult:
     """Unified receipt from ChunkPlanner.execute() across live, dry_run, and guide modes."""
 
     ok: bool
-    status: str  # "completed" | "dry_run" | "guided" | "blocked_safety" | "aborted" | "steered" | "unavailable" | "error"
+    status: str  # "completed" | "dry_run" | "guided" | "blocked_safety" | "aborted" | "steered" | "user_takeover" | "unavailable" | "error"
     mode: str  # "live" | "dry_run" | "guide"
-    route: str  # "instant_local" | "chunk_planner" | "none"
+    route: str  # "instant_local" | "chunk_planner" | "cli_planner" | "none"
     reply: str = ""
     total_ms: float = 0.0
     planner_calls: int = 0
@@ -60,6 +79,10 @@ class DoResult:
     vlm_calls: int = 0
     kv_cache_hits: int = 0
     planned_steps: list[dict[str, Any]] = field(default_factory=list)
+    review_prompt: dict[str, Any] | None = None
+    takeover: dict[str, Any] | None = None
+    effect_warnings: list[dict[str, Any]] = field(default_factory=list)
+    guide_boxes: list[list[float]] = field(default_factory=list)
     error: str = ""
 
 
@@ -118,6 +141,10 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 card_rect=card_rect,  # type: ignore[arg-type]
                 click_delay_ms=float(item.get("click_delay_ms", 18.0)),
                 wait_after=bool(item.get("wait_after", False)),
+                button=str(item.get("button") or "left"),
+                click_count=int(item.get("click_count", 1)),
+                zoom_refine=bool(item.get("zoom_refine", False)),
+                verify_effect=item.get("verify_effect"),
             )
         )
     return out
@@ -141,10 +168,14 @@ class ChunkPlanner:
         planner_url: str | None = None,
         planner_api_key: str | None = None,
         planner_model: str | None = None,
+        planner_cli: str | None = None,
         pointing_url: str | None = None,
         pointing_model: str | None = None,
         http_client: httpx.AsyncClient | None = None,
         use_fast_ocr: bool = True,
+        takeover_policy: str = "mouse_and_keyboard",
+        verify_effects: bool = False,
+        privacy_masking: bool = True,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -152,6 +183,7 @@ class ChunkPlanner:
         self.planner_url = planner_url or os.environ.get("SKYDIVE_API_BASE") or os.environ.get("OPENAI_API_BASE") or ""
         self.planner_api_key = planner_api_key or os.environ.get("SKYDIVE_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
         self.planner_model = planner_model or os.environ.get("SKYDIVE_MODEL") or ""
+        self.planner_cli = planner_cli if planner_cli is not None else os.environ.get("SKYDIVE_PLANNER_CLI", "off")
         self.pointing_url = pointing_url
         self.pointing_model = pointing_model
         self._http_client = http_client
@@ -165,6 +197,9 @@ class ChunkPlanner:
             pointing_model=pointing_model,
             http_client=http_client,
             use_fast_ocr=use_fast_ocr,
+            takeover_policy=takeover_policy,
+            verify_effects=verify_effects,
+            privacy_masking=privacy_masking,
         )
 
     def steer(self, message: str) -> None:
@@ -181,7 +216,8 @@ class ChunkPlanner:
         reply: str,
         region: tuple[int, int, int, int] | None,
         http: httpx.AsyncClient,
-    ) -> tuple[int, int, int]:
+        hover_clear_timeout_s: float = 0.0,
+    ) -> tuple[int, int, int, list[list[float]]]:
         """Locate targets and draw Glass HUD highlights/cards with ZERO mouse/keyboard mutations."""
         targets: list[str] = []
         for st in steps:
@@ -202,9 +238,12 @@ class ChunkPlanner:
         ocr_hits = 0
         vlm_calls = 0
         kv_hits = 0
+        drawn_boxes: list[list[float]] = []
         if targets:
             jpeg = await self.actor._capture_masked(region=region)
-            res_list, ocr_hits, vlm_calls, kv_hits = await self.actor._locate_batch(jpeg, targets, http)
+            res_list, ocr_hits, vlm_calls, kv_hits = await self.actor._locate_batch(
+                jpeg, targets, http, region=region,
+            )
             if self.overlay is not None:
                 color = "amber" if mode == "dry_run" else "cyan"
                 first_box: tuple[float, float, float, float] | None = None
@@ -212,6 +251,7 @@ class ChunkPlanner:
                     if r is not None and r.status == "found":
                         sbox = self.actor._bbox_to_screen(r.bbox, region)
                         if sbox is not None:
+                            drawn_boxes.append([sbox[0], sbox[1], sbox[2], sbox[3]])
                             if first_box is None:
                                 first_box = sbox
                             prefix = "DRY-RUN" if mode == "dry_run" else "GUIDE"
@@ -227,7 +267,86 @@ class ChunkPlanner:
         if self.overlay is not None:
             label = f"Dry-run ({len(steps)} steps, 0 clicks)" if mode == "dry_run" else f"Guide: {reply or 'highlighted'}"
             await self.overlay.status("done", label)
-        return ocr_hits, vlm_calls, kv_hits
+
+        # Guide-mode hover-to-clear ergonomics (DeskDive #211): clear boxes once user points inside a box
+        if mode == "guide" and hover_clear_timeout_s > 0 and drawn_boxes and self.overlay is not None:
+            await self.watch_guide_hover_clear(drawn_boxes, timeout_s=hover_clear_timeout_s)
+
+        return ocr_hits, vlm_calls, kv_hits, drawn_boxes
+
+    async def watch_guide_hover_clear(
+        self,
+        boxes: list[list[float]],
+        *,
+        timeout_s: float = 8.0,
+        poll_interval_s: float = 0.08,
+    ) -> bool:
+        """Auto-clear guide overlay once the user moves their pointer inside any highlighted box (DeskDive #211)."""
+        hypr = getattr(self.client, "hypr", None)
+        if not boxes or self.overlay is None or hypr is None or not getattr(hypr, "available", False):
+            return False
+        deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_s))
+        while asyncio.get_running_loop().time() < deadline:
+            if self.actor._check_external_abort():
+                await self.overlay.clear()
+                return True
+            pos = hypr.cursor_pos()
+            if pos is not None:
+                px, py = float(pos[0]), float(pos[1])
+                if any(b[0] <= px <= b[2] and b[1] <= py <= b[3] for b in boxes):
+                    await self.overlay.clear()
+                    return True
+            await asyncio.sleep(max(0.02, poll_interval_s))
+        return False
+
+    async def _plan_chunk_with_cli(
+        self,
+        cli_name: str,
+        cli_path: str,
+        goal: str,
+        *,
+        mode: str,
+        region: tuple[int, int, int, int] | None,
+        history: list[str],
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Zero-API-key planner delegating to local authenticated claude/codex/opencode CLI (DeskDive #307)."""
+        jpeg = await self.actor._capture_masked(region=region)
+        hist_txt = "\n".join(f"- {h}" for h in history[-4:]) if history else "(none)"
+        with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
+            tf.write(jpeg)
+            img_path = tf.name
+        prompt = (
+            f"{CHUNK_SYSTEM_PROMPT}\n\n"
+            f"Screen screenshot path: {img_path}\n"
+            f"Mode: {mode}\nGoal: {goal}\nPrevious rounds:\n{hist_txt}\n"
+            "Inspect the screenshot if supported and return ONLY the JSON object."
+        )
+        if cli_name == "claude":
+            cmd = [cli_path, "-p", prompt, "--output-format", "text"]
+        elif cli_name == "codex":
+            cmd = [cli_path, "exec", prompt]
+        else:
+            cmd = [cli_path, "run", prompt]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            raw = stdout.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0 and not raw:
+                err_s = stderr.decode("utf-8", errors="replace").strip()[:160]
+                return None, f"cli_planner_failed:{cli_name}:{err_s}"
+            parsed = _extract_json_object(raw)
+            if parsed is None:
+                return None, f"cli_planner_invalid_json:{cli_name}:{raw[:120]}"
+            return parsed, ""
+        except Exception as exc:
+            return None, f"cli_planner_error:{cli_name}:{type(exc).__name__}:{exc}"
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(img_path)
 
     async def _plan_chunk_with_llm(
         self,
@@ -237,10 +356,16 @@ class ChunkPlanner:
         region: tuple[int, int, int, int] | None,
         history: list[str],
         http: httpx.AsyncClient,
-    ) -> tuple[dict[str, Any] | None, str]:
+    ) -> tuple[dict[str, Any] | None, str, str]:
         endpoint = normalize_pointing_url(self.planner_url) if self.planner_url else ""
         if not endpoint:
-            return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL (or use instant commands / MCP)"
+            cli_hit = detect_cli_planner(self.planner_cli)
+            if cli_hit is not None:
+                obj, err = await self._plan_chunk_with_cli(
+                    cli_hit[0], cli_hit[1], goal, mode=mode, region=region, history=history,
+                )
+                return obj, err, "cli_planner"
+            return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL or SKYDIVE_PLANNER_CLI=auto", "chunk_planner"
         model = self.planner_model or "qwen3-vl:2b-instruct"
         jpeg = await self.actor._capture_masked(region=region)
         img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
@@ -271,10 +396,10 @@ class ChunkPlanner:
             raw = str(data["choices"][0]["message"]["content"])
             parsed = _extract_json_object(raw)
             if parsed is None:
-                return None, f"planner_invalid_json:{raw[:120]}"
-            return parsed, ""
+                return None, f"planner_invalid_json:{raw[:120]}", "chunk_planner"
+            return parsed, "", "chunk_planner"
         except Exception as exc:
-            return None, f"planner_error:{type(exc).__name__}:{exc}"
+            return None, f"planner_error:{type(exc).__name__}:{exc}", "chunk_planner"
 
     async def execute(
         self,
@@ -283,6 +408,7 @@ class ChunkPlanner:
         mode: str = "live",  # "live" | "dry_run" | "guide"
         region: tuple[int, int, int, int] | None = None,
         max_rounds: int = 4,
+        hover_clear_timeout_s: float = 0.0,
     ) -> DoResult:
         """Execute any natural-language instruction via Tier-0 1ms grammar -> Tier-1 Split-Brain ChunkPlanner."""
         t0 = monotonic_ms()
@@ -295,8 +421,9 @@ class ChunkPlanner:
             if plan.matched:
                 described = describe_plan(plan)
                 if eff_mode in ("dry_run", "guide"):
-                    ocr_h, vlm_c, kv_h = await self._preview_steps_without_acting(
+                    ocr_h, vlm_c, kv_h, g_boxes = await self._preview_steps_without_acting(
                         plan.steps, mode=eff_mode, reply=plan.summary, region=region, http=http,
+                        hover_clear_timeout_s=hover_clear_timeout_s,
                     )
                     return DoResult(
                         ok=True,
@@ -311,6 +438,7 @@ class ChunkPlanner:
                         vlm_calls=vlm_c,
                         kv_cache_hits=kv_h,
                         planned_steps=described,
+                        guide_boxes=g_boxes,
                     )
 
                 if plan.focus_target:
@@ -363,6 +491,9 @@ class ChunkPlanner:
                     vlm_calls=res.vlm_calls,
                     kv_cache_hits=res.kv_cache_hits,
                     planned_steps=described,
+                    review_prompt=res.review_prompt,
+                    takeover=res.takeover,
+                    effect_warnings=res.effect_warnings,
                 )
 
             # Tier 1: Split-brain multi-step chunk planner (bounded rounds)
@@ -373,12 +504,14 @@ class ChunkPlanner:
             total_kv = 0
             planner_calls = 0
             all_planned: list[dict[str, Any]] = []
+            all_warnings: list[dict[str, Any]] = []
             last_reply = ""
+            route_used = "chunk_planner"
 
             for rnd in range(1, max(1, max_rounds) + 1):
                 if self.overlay is not None:
                     await self.overlay.status("working", f"Planning chunk {rnd}: {instruction[:48]}")
-                plan_obj, err = await self._plan_chunk_with_llm(
+                plan_obj, err, route_used = await self._plan_chunk_with_llm(
                     instruction, mode=eff_mode, region=region, history=history, http=http,
                 )
                 planner_calls += 1
@@ -387,7 +520,7 @@ class ChunkPlanner:
                         ok=False,
                         status="unavailable" if err.startswith("no_planner_configured") else "error",
                         mode=eff_mode,
-                        route="chunk_planner",
+                        route=route_used,
                         total_ms=round(monotonic_ms() - t0, 2),
                         planner_calls=planner_calls,
                         clicks_executed=total_clicks,
@@ -395,6 +528,7 @@ class ChunkPlanner:
                         vlm_calls=total_vlm,
                         kv_cache_hits=total_kv,
                         planned_steps=all_planned,
+                        effect_warnings=all_warnings,
                         error=err,
                     )
 
@@ -410,7 +544,7 @@ class ChunkPlanner:
                         ok=True,
                         status="completed" if eff_mode == "live" else ("dry_run" if eff_mode == "dry_run" else "guided"),
                         mode=eff_mode,
-                        route="chunk_planner",
+                        route=route_used,
                         reply=last_reply,
                         total_ms=round(monotonic_ms() - t0, 2),
                         planner_calls=planner_calls,
@@ -419,11 +553,13 @@ class ChunkPlanner:
                         vlm_calls=total_vlm,
                         kv_cache_hits=total_kv,
                         planned_steps=all_planned,
+                        effect_warnings=all_warnings,
                     )
 
                 if eff_mode in ("dry_run", "guide"):
-                    ocr_h, vlm_c, kv_h = await self._preview_steps_without_acting(
+                    ocr_h, vlm_c, kv_h, g_boxes = await self._preview_steps_without_acting(
                         steps, mode=eff_mode, reply=last_reply, region=region, http=http,
+                        hover_clear_timeout_s=hover_clear_timeout_s,
                     )
                     total_ocr += ocr_h
                     total_vlm += vlm_c
@@ -432,7 +568,7 @@ class ChunkPlanner:
                         ok=True,
                         status="dry_run" if eff_mode == "dry_run" else "guided",
                         mode=eff_mode,
-                        route="chunk_planner",
+                        route=route_used,
                         reply=last_reply,
                         total_ms=round(monotonic_ms() - t0, 2),
                         planner_calls=planner_calls,
@@ -441,6 +577,7 @@ class ChunkPlanner:
                         vlm_calls=total_vlm,
                         kv_cache_hits=total_kv,
                         planned_steps=all_planned,
+                        guide_boxes=g_boxes,
                     )
 
                 run_res = await self.actor.run_chunk(steps)
@@ -448,13 +585,14 @@ class ChunkPlanner:
                 total_ocr += run_res.fast_ocr_hits
                 total_vlm += run_res.vlm_calls
                 total_kv += run_res.kv_cache_hits
+                all_warnings.extend(run_res.effect_warnings)
 
-                if run_res.status in ("blocked_safety", "aborted"):
+                if run_res.status in ("blocked_safety", "aborted", "user_takeover"):
                     return DoResult(
                         ok=False,
                         status=run_res.status,
                         mode=eff_mode,
-                        route="chunk_planner",
+                        route=route_used,
                         reply=last_reply,
                         total_ms=round(monotonic_ms() - t0, 2),
                         planner_calls=planner_calls,
@@ -463,6 +601,9 @@ class ChunkPlanner:
                         vlm_calls=total_vlm,
                         kv_cache_hits=total_kv,
                         planned_steps=all_planned,
+                        review_prompt=run_res.review_prompt,
+                        takeover=run_res.takeover,
+                        effect_warnings=all_warnings,
                     )
                 if run_res.status == "steered":
                     history.append(f"Round {rnd} steered by user: {run_res.steering_message}")
@@ -473,7 +614,7 @@ class ChunkPlanner:
                         ok=True,
                         status="completed",
                         mode=eff_mode,
-                        route="chunk_planner",
+                        route=route_used,
                         reply=last_reply,
                         total_ms=round(monotonic_ms() - t0, 2),
                         planner_calls=planner_calls,
@@ -482,6 +623,7 @@ class ChunkPlanner:
                         vlm_calls=total_vlm,
                         kv_cache_hits=total_kv,
                         planned_steps=all_planned,
+                        effect_warnings=all_warnings,
                     )
                 history.append(f"Round {rnd} status={run_res.status} clicks={run_res.clicks_executed}")
 
@@ -489,7 +631,7 @@ class ChunkPlanner:
                 ok=True,
                 status="completed",
                 mode=eff_mode,
-                route="chunk_planner",
+                route=route_used,
                 reply=last_reply,
                 total_ms=round(monotonic_ms() - t0, 2),
                 planner_calls=planner_calls,
@@ -498,6 +640,7 @@ class ChunkPlanner:
                 vlm_calls=total_vlm,
                 kv_cache_hits=total_kv,
                 planned_steps=all_planned,
+                effect_warnings=all_warnings,
             )
         finally:
             if own_http:

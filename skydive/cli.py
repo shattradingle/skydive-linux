@@ -6,38 +6,21 @@ import asyncio
 import json
 import sys
 import time
+from typing import Any
 
-from .adapters.atspi_adapter import AtspiSemanticAdapter
-from .adapters.browser_cdp import BrowserCdpAdapter
-from .agent import AgentConfig, SkydiveAgent
-from .ax_tree import AXTreeDiffer
-from .chunk_planner import ChunkPlanner
-from .command_bar import run_command_bar, run_seat_pip_viewer
-from .compiler import CompileError, TraceCompiler
-from .doctor import run_doctor
-from .fast_actor import FastActor, default_abort_file
-from .grounder_server import (
-    DEFAULT_HOST,
-    DEFAULT_PORT,
-    default_pid_file,
-    ensure_grounder_running,
-    grounder_health,
-    resolve_grounder_paths,
-    stop_grounder,
-)
-from .mcp_server import SkydiveMCPServer
-from .native_client import NativeWaylandClient
-from .overlay import OverlayClient
-from .safety_guard import ActionSafetyGuard
-from .policy import redact_for_log
-from .procedures import ProcedureRunner, ProcedureStore
-from .router import ActionContext, ActionRouter
-from .streaming_parser import StreamingCommandParser
-from .timing import FrameSubmissionFence
-from .window_control import WindowController
+DEFAULT_GROUNDER_HOST = "127.0.0.1"
+DEFAULT_GROUNDER_PORT = 11480
+
+# Lazy module-level slots (keep cold CLI import fast while remaining monkeypatch-compatible)
+SkydiveAgent: Any = None
+WindowController: Any = None
 
 
 async def cmd_bench(frames: int = 20, scale: float = 0.6667, quality: int = 75) -> None:
+    from .native_client import NativeWaylandClient
+    from .streaming_parser import StreamingCommandParser
+    from .timing import FrameSubmissionFence
+
     client = NativeWaylandClient()
     info = await client.start()
     fence = FrameSubmissionFence()
@@ -98,6 +81,9 @@ async def cmd_bench(frames: int = 20, scale: float = 0.6667, quality: int = 75) 
 
 
 async def cmd_cap(out_path: str, scale: float, quality: int) -> None:
+    from .native_client import NativeWaylandClient
+    from .timing import FrameSubmissionFence
+
     client = NativeWaylandClient()
     await client.start()
     fence = FrameSubmissionFence()
@@ -121,6 +107,8 @@ async def cmd_cap(out_path: str, scale: float, quality: int) -> None:
 
 
 def cmd_ax(app: str | None) -> None:
+    from .ax_tree import AXTreeDiffer
+
     ax = AXTreeDiffer()
     res = ax.snapshot_atspi(app_filter=app, disable_diff=True)
     print(res.get("text", ""))
@@ -128,6 +116,8 @@ def cmd_ax(app: str | None) -> None:
 
 
 async def cmd_doctor(as_json: bool = False) -> None:
+    from .doctor import run_doctor
+
     rep = await run_doctor()
     if as_json:
         print(json.dumps(rep, indent=2))
@@ -151,6 +141,11 @@ async def cmd_doctor(as_json: bool = False) -> None:
 
 
 async def cmd_run(args: argparse.Namespace) -> None:
+    from .agent import AgentConfig
+    from .agent import SkydiveAgent as _SkydiveAgent
+    from .policy import redact_for_log
+
+    agent_cls = SkydiveAgent if SkydiveAgent is not None else _SkydiveAgent
     cfg = AgentConfig(
         api_base=args.api_base or "",
         api_key=args.api_key or "",
@@ -161,7 +156,7 @@ async def cmd_run(args: argparse.Namespace) -> None:
         include_ax=args.ax,
         allow_ax_inspect=not args.no_ax,
     )
-    agent = SkydiveAgent(config=cfg)
+    agent = agent_cls(config=cfg)
     res = await agent.run(args.goal, on_event=lambda e: print(json.dumps(redact_for_log(e)), file=sys.stderr))
     print(json.dumps(res, indent=2))
     if not res.get("ok"):
@@ -169,7 +164,10 @@ async def cmd_run(args: argparse.Namespace) -> None:
 
 
 async def cmd_win(args: argparse.Namespace) -> None:
-    wc = WindowController()
+    from .window_control import WindowController as _WindowController
+
+    wc_cls = WindowController if WindowController is not None else _WindowController
+    wc = wc_cls()
     try:
         if args.win_cmd == "cap":
             crop = [float(v) for v in args.crop.split(",")] if args.crop else None
@@ -209,6 +207,13 @@ async def cmd_win(args: argparse.Namespace) -> None:
 
 
 async def cmd_proc(args: argparse.Namespace) -> None:
+    from .adapters.atspi_adapter import AtspiSemanticAdapter
+    from .adapters.browser_cdp import BrowserCdpAdapter
+    from .ax_tree import AXTreeDiffer
+    from .compiler import CompileError, TraceCompiler
+    from .procedures import ProcedureRunner, ProcedureStore
+    from .router import ActionContext, ActionRouter
+
     store = ProcedureStore(args.store or None)
     if args.proc_cmd == "list":
         print(json.dumps({"ok": True, "path": str(store.path), "procedures": store.list_summaries()}, indent=2))
@@ -266,6 +271,14 @@ async def cmd_proc(args: argparse.Namespace) -> None:
 
 
 def cmd_grounder(args: argparse.Namespace) -> None:
+    from .grounder_server import (
+        default_pid_file,
+        ensure_grounder_running,
+        grounder_health,
+        resolve_grounder_paths,
+        stop_grounder,
+    )
+
     if args.grounder_cmd == "status":
         url = f"http://{args.host}:{args.port}"
         res = grounder_health(url)
@@ -293,6 +306,12 @@ def cmd_grounder(args: argparse.Namespace) -> None:
 
 
 async def cmd_chunk(args: argparse.Namespace) -> None:
+    from .fast_actor import FastActor
+    from .mcp_server import SkydiveMCPServer
+    from .native_client import NativeWaylandClient
+    from .overlay import OverlayClient
+    from .safety_guard import ActionSafetyGuard
+
     raw_steps = json.loads(args.steps)
     if not isinstance(raw_steps, list):
         raise SystemExit("steps must be a JSON array of ActorStep objects")
@@ -350,6 +369,8 @@ async def cmd_chunk(args: argparse.Namespace) -> None:
 
 
 def cmd_abort() -> None:
+    from .fast_actor import default_abort_file
+
     p = default_abort_file()
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(f"{time.time():.6f}\n", encoding="utf-8")
@@ -357,6 +378,11 @@ def cmd_abort() -> None:
 
 
 async def cmd_do(args: argparse.Namespace) -> None:
+    from .chunk_planner import ChunkPlanner
+    from .native_client import NativeWaylandClient
+    from .overlay import OverlayClient
+    from .safety_guard import ActionSafetyGuard
+
     client = NativeWaylandClient()
     overlay = OverlayClient() if not args.no_overlay else None
     await client.start()
@@ -378,14 +404,26 @@ async def cmd_do(args: argparse.Namespace) -> None:
         planner = ChunkPlanner(
             client,
             overlay=overlay,
-            safety=ActionSafetyGuard(review_mode=args.safety_mode),
+            safety=ActionSafetyGuard(
+                review_mode=args.safety_mode,
+                approval_token=args.approval_token,
+            ),
             planner_url=args.api_base or None,
             planner_api_key=args.api_key or None,
             planner_model=args.model or None,
+            planner_cli=args.planner_cli,
             pointing_url=args.pointing_url or None,
             pointing_model=args.pointing_model or None,
+            takeover_policy=args.takeover_policy,
+            verify_effects=not args.no_verify,
         )
-        res = await planner.execute(args.instruction, mode=args.mode, region=reg, max_rounds=args.max_rounds)
+        res = await planner.execute(
+            args.instruction,
+            mode=args.mode,
+            region=reg,
+            max_rounds=args.max_rounds,
+            hover_clear_timeout_s=args.hover_clear,
+        )
         print(json.dumps({
             "ok": res.ok,
             "status": res.status,
@@ -399,6 +437,10 @@ async def cmd_do(args: argparse.Namespace) -> None:
             "vlm_calls": res.vlm_calls,
             "kv_cache_hits": res.kv_cache_hits,
             "planned_steps": res.planned_steps,
+            "review_prompt": res.review_prompt,
+            "takeover": res.takeover,
+            "effect_warnings": res.effect_warnings,
+            "guide_boxes": res.guide_boxes,
             "error": res.error,
         }, indent=2))
         if not res.ok:
@@ -493,8 +535,8 @@ def main(argv: list[str] | None = None) -> None:
     sv.add_argument("--auth-token", default="", help="Bearer auth token (or set SKYDIVE_AUTH_TOKEN)")
 
     gr = sub.add_parser("grounder", help="Manage local Vulkan llama-server GUI grounder (:11480)")
-    gr.add_argument("--host", default=DEFAULT_HOST)
-    gr.add_argument("--port", type=int, default=DEFAULT_PORT)
+    gr.add_argument("--host", default=DEFAULT_GROUNDER_HOST)
+    gr.add_argument("--port", type=int, default=DEFAULT_GROUNDER_PORT)
     gsub = gr.add_subparsers(dest="grounder_cmd", required=True)
     gsub.add_parser("status", help="Check local grounder health and model paths")
     gstart = gsub.add_parser("start", help="Start local Vulkan llama-server if not running")
@@ -521,6 +563,11 @@ def main(argv: list[str] | None = None) -> None:
     do_p.add_argument("--region", default="")
     do_p.add_argument("--no-overlay", action="store_true")
     do_p.add_argument("--safety-mode", choices=["block", "countdown_cancel"], default="block")
+    do_p.add_argument("--approval-token", default="", help="One-time approval token from a prior Review Pause")
+    do_p.add_argument("--takeover-policy", choices=["mouse_and_keyboard", "keyboard_only", "off"], default="mouse_and_keyboard")
+    do_p.add_argument("--no-verify", action="store_true", help="Disable post-action CAP_DIFF effect verification")
+    do_p.add_argument("--planner-cli", choices=["auto", "claude", "codex", "opencode", "off"], default=None)
+    do_p.add_argument("--hover-clear", type=float, default=0.0, help="Seconds to wait for guide hover-to-clear")
     do_p.add_argument("--api-base", default="")
     do_p.add_argument("--api-key", default="")
     do_p.add_argument("--model", default="")
@@ -554,6 +601,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "doctor":
         asyncio.run(cmd_doctor(as_json=args.json))
     elif args.cmd == "mcp":
+        from .mcp_server import SkydiveMCPServer
+
         asyncio.run(SkydiveMCPServer().serve_stdio())
     elif args.cmd == "win":
         asyncio.run(cmd_win(args))
@@ -582,6 +631,8 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "do":
         asyncio.run(cmd_do(args))
     elif args.cmd == "bar":
+        from .command_bar import run_command_bar
+
         run_command_bar(
             default_mode=args.mode,
             window_target=args.window,
@@ -591,6 +642,8 @@ def main(argv: list[str] | None = None) -> None:
             use_overlay=not args.no_overlay,
         )
     elif args.cmd == "pip":
+        from .command_bar import run_seat_pip_viewer
+
         run_seat_pip_viewer(args.wayland_display, width=args.width, height=args.height, fps=args.fps)
 
 
