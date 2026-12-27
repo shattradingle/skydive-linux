@@ -67,6 +67,12 @@ class FakeWaylandClient:
     async def key(self, code: int, down: bool) -> None:
         self.events.append(("key", (code, down)))
 
+    async def modifiers(self, depressed: int, latched: int = 0, locked: int = 0, group: int = 0) -> None:
+        self.events.append(("modifiers", depressed))
+
+    async def scroll(self, dx: float, dy: float) -> None:
+        self.events.append(("scroll", (dx, dy)))
+
 
 class FakeOverlay:
     def __init__(self, shared_log: list[tuple[str, Any]]) -> None:
@@ -86,6 +92,9 @@ class FakeOverlay:
 
     async def box(self, x1: float, y1: float, x2: float, y2: float, *, color: str = "cyan", label: str = "") -> None:
         self.log.append(("overlay_box", (color, label)))
+
+    async def clear_boxes(self) -> None:
+        self.log.append(("overlay_clear_boxes", True))
 
     async def card(self, x: float, y: float, w: float, h: float, text: str) -> None:
         self.log.append(("overlay_card", text))
@@ -246,3 +255,85 @@ def test_fast_ocr_inprocess_finds_dark_and_light_ui_labels() -> None:
     assert hits[0] is not None and hits[0].status == "found" and hits[0].source == "fast_ocr"
     assert hits[1] is not None and hits[1].status == "found" and hits[1].source == "fast_ocr"
     assert hits[2] is None
+
+
+def test_pointing_url_normalization_accepts_base_and_full_paths() -> None:
+    from skydive.pointing import normalize_pointing_url
+
+    assert normalize_pointing_url("http://127.0.0.1:11480") == "http://127.0.0.1:11480/v1/chat/completions"
+    assert normalize_pointing_url("http://127.0.0.1:11480/") == "http://127.0.0.1:11480/v1/chat/completions"
+    assert normalize_pointing_url("http://127.0.0.1:11480/v1") == "http://127.0.0.1:11480/v1/chat/completions"
+    assert normalize_pointing_url("http://127.0.0.1:11480/v1/chat/completions") == "http://127.0.0.1:11480/v1/chat/completions"
+
+
+def test_safety_guard_allows_ui_drop_zone_but_blocks_sql_drop_table() -> None:
+    guard = ActionSafetyGuard(review_mode="block")
+    assert guard.inspect(target_label="Drop Progress").safe is True
+    assert guard.inspect(target_label="Drop files here").safe is True
+    v = guard.inspect(target_label="DROP TABLE users")
+    assert v.safe is False
+    assert "drop table" in v.matched_term
+
+
+def test_fast_ocr_homoglyph_and_isolated_control_disambiguation() -> None:
+    from skydive.fast_ocr import OCRWord, _match_phrase
+
+    words = [
+        # Topbar isolated tab misread by Tesseract as "anaiytics"
+        OCRWord(line_key=(1, 1, 1), word="overview", x1=200, y1=20, x2=270, y2=34),
+        OCRWord(line_key=(1, 1, 1), word="anaiytics", x1=330, y1=20, x2=400, y2=34),
+        OCRWord(line_key=(1, 1, 1), word="compose", x1=460, y1=20, x2=530, y2=34),
+        # Body prose sentence mentioning "analytics" inline
+        OCRWord(line_key=(2, 1, 1), word="select", x1=50, y1=120, x2=100, y2=134),
+        OCRWord(line_key=(2, 1, 1), word="analytics", x1=108, y1=120, x2=178, y2=134),
+        OCRWord(line_key=(2, 1, 1), word="above", x1=186, y1=120, x2=230, y2=134),
+    ]
+    res = _match_phrase(words, ["analytics"], 800, 400)
+    assert res is not None and res.point is not None
+    # Must select the isolated topbar tab (y~27 -> norm y~67), NOT the prose sentence (y~127 -> norm y~317)
+    assert res.point[1] < 150.0
+
+
+def test_fast_actor_fill_many_drag_hotkey_and_scroll(tmp_path: Path) -> None:
+    client = FakeWaylandClient()
+    overlay = FakeOverlay(client.events)
+    http, _ = _make_mock_http([
+        [100, 100, 200, 140],  # Recipient
+        [100, 200, 200, 240],  # Subject
+        [50, 300, 150, 340],   # Drag source
+        [600, 300, 700, 340],  # Drag dest
+    ])
+    actor = FastActor(
+        client,
+        overlay=overlay,
+        http_client=http,
+        use_fast_ocr=False,
+        abort_file=tmp_path / "abort",
+    )
+    try:
+        res = asyncio.run(
+            actor.run_chunk([
+                ActorStep(
+                    kind="fill_many",
+                    fields=[("Recipient", "a@b.co"), ("Subject", "Hi")],
+                    clear_first=True,
+                    instant_paste=False,
+                    click_delay_ms=0.0,
+                ),
+                ActorStep(kind="hotkey", keys="ctrl+s"),
+                ActorStep(kind="drag", target="Card A", drag_to="Drop Progress", drag_steps=4, drag_duration_ms=8.0),
+                ActorStep(kind="scroll", scroll_dy=-120.0),
+            ])
+        )
+    finally:
+        asyncio.run(http.aclose())
+
+    assert res.ok is True
+    assert res.status == "completed"
+    assert res.clicks_executed == 3  # 2 filled fields + 1 drag
+    assert ("scroll", (0.0, -120.0)) in client.events
+    # Verify drag pressed left down, interpolated moves, and released left up
+    btn_events = [e[1] for e in client.events if e[0] == "button"]
+    assert ("left", True) in btn_events and ("left", False) in btn_events
+    assert ("overlay_box", ("amber", "Card A")) in client.events
+    assert ("overlay_box", ("green", "Drop Progress")) in client.events

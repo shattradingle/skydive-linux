@@ -11,7 +11,7 @@ from typing import Any
 DESTRUCTIVE_VERBS_RE = re.compile(
     r"\b("
     r"send|post|publish|tweet|reply|submit|deploy|merge|push|"
-    r"delete|remove|erase|wipe|format|destroy|drop|purge|reset|"
+    r"delete|remove|erase|wipe|format|destroy|drop\s+(?:table|database|schema|index)|purge|reset|"
     r"pay|buy|purchase|checkout|place\s+order|confirm\s+order|transfer|wire|withdraw|"
     r"sign\s+out|log\s+out|close\s+account|cancel\s+subscription"
     r")\b",

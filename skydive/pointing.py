@@ -16,6 +16,17 @@ import httpx
 DEFAULT_POINTING_URL = "http://127.0.0.1:11480/v1/chat/completions"
 DEFAULT_POINTING_MODEL = "qwen3-vl:2b-instruct"
 
+
+def normalize_pointing_url(url: str | None) -> str:
+    raw = (url or os.environ.get("SKYDIVE_POINTING_URL", DEFAULT_POINTING_URL)).strip().rstrip("/")
+    if raw.endswith("/chat/completions"):
+        return raw
+    if raw.endswith("/v1"):
+        return raw + "/chat/completions"
+    if "://" in raw and raw.count("/") == 2:
+        return raw + "/v1/chat/completions"
+    return raw
+
 # Legacy bare [x1,y1,x2,y2] grammar (kept for backwards compatibility with locate_target)
 BBOX_ARRAY_GRAMMAR = 'root ::= "[" num "," num "," num "," num "]"\nnum ::= [0-9]{1,4}\n'
 
@@ -222,7 +233,7 @@ async def locate_target(
     use_grammar: bool = True,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[float, float]:
-    endpoint = url or os.environ.get("SKYDIVE_POINTING_URL", DEFAULT_POINTING_URL)
+    endpoint = normalize_pointing_url(url)
     model_name = model or os.environ.get("SKYDIVE_POINTING_MODEL", DEFAULT_POINTING_MODEL)
     image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     prompt = f"Locate the {description}. Output its bounding box in JSON format."
@@ -386,7 +397,7 @@ async def locate_target_checked(
     if ax_hit is not None:
         return ax_hit
 
-    endpoint = url or os.environ.get("SKYDIVE_POINTING_URL", DEFAULT_POINTING_URL)
+    endpoint = normalize_pointing_url(url)
     model_name = model or os.environ.get("SKYDIVE_POINTING_MODEL", DEFAULT_POINTING_MODEL)
     image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     source = "vision_crop" if crop_rect is not None else "vision_full"
@@ -487,6 +498,7 @@ async def locate_targets_kv_cached(
     model: str | None = None,
     use_grammar: bool = True,
     client: httpx.AsyncClient | None = None,
+    should_stop: Any = None,
 ) -> list[PointingResult]:
     """Locate multiple UI targets on one static JPEG, exploiting llama-server's KV image-token cache.
 
@@ -496,7 +508,7 @@ async def locate_targets_kv_cached(
     """
     if not descriptions:
         return []
-    endpoint = url or os.environ.get("SKYDIVE_POINTING_URL", DEFAULT_POINTING_URL)
+    endpoint = normalize_pointing_url(url)
     model_name = model or os.environ.get("SKYDIVE_POINTING_MODEL", DEFAULT_POINTING_MODEL)
     image_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     grammar = BBOX_ARRAY_GRAMMAR if use_grammar else None
@@ -505,6 +517,9 @@ async def locate_targets_kv_cached(
     async def _run(http: httpx.AsyncClient) -> list[PointingResult]:
         results: list[PointingResult] = []
         for idx, desc in enumerate(descriptions):
+            if should_stop is not None and should_stop():
+                results.append(PointingResult(status="unavailable", source="vision_full", match_count=0, reason="aborted"))
+                continue
             prompt = f'Locate "{desc}". Output bbox_2d as [x1,y1,x2,y2] (0..1000).'
             try:
                 raw = await _post_vision(

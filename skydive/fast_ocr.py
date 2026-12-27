@@ -71,49 +71,99 @@ def _parse_tsv_words(tsv: str) -> list[OCRWord]:
         except ValueError:
             continue
         if bw > 0 and bh > 0:
-            words.append(OCRWord(line_key=line_key, word=" ".join(toks), x1=x, y1=y, x2=x + bw, y2=y + bh))
+            for tok in toks:
+                words.append(OCRWord(line_key=line_key, word=tok, x1=x, y1=y, x2=x + bw, y2=y + bh))
     return words
+
+
+def _is_isolated_span(words: list[OCRWord], start_idx: int, n_tok: int) -> bool:
+    span = words[start_idx : start_idx + n_tok]
+    line_key = span[0].line_key
+    x1 = min(w.x1 for w in span)
+    x2 = max(w.x2 for w in span)
+    y1 = min(w.y1 for w in span)
+    y2 = max(w.y2 for w in span)
+    gap_thresh = max(20, int((y2 - y1) * 1.15))
+    for j, w in enumerate(words):
+        if start_idx <= j < start_idx + n_tok:
+            continue
+        if w.line_key != line_key:
+            continue
+        # Neighboring word on the same line within normal word-spacing distance -> prose, not isolated control
+        if w.x2 <= x1 and (x1 - w.x2) < gap_thresh:
+            return False
+        if w.x1 >= x2 and (w.x1 - x2) < gap_thresh:
+            return False
+    return True
+
+
+def _ocr_fold(tok: str) -> str:
+    """Fold classic Tesseract 15px sans-serif homoglyphs (l/1 -> i, 0 -> o)."""
+    return tok.replace("l", "i").replace("1", "i").replace("0", "o")
+
+
+def _token_matches(ocr_tok: str, target_tok: str, *, allow_fuzzy: bool = False) -> bool:
+    if ocr_tok == target_tok:
+        return True
+    if len(target_tok) >= 4 and _ocr_fold(ocr_tok) == _ocr_fold(target_tok):
+        return True
+    if allow_fuzzy and len(target_tok) >= 5 and len(ocr_tok) == len(target_tok):
+        diffs = sum(1 for a, b in zip(ocr_tok, target_tok, strict=True) if a != b)
+        if diffs == 1:
+            return True
+    return False
 
 
 def _match_phrase(words: list[OCRWord], target_tokens: list[str], iw: int, ih: int) -> PointingResult | None:
     if not target_tokens or not words:
         return None
     n_tok = len(target_tokens)
-    hits: list[tuple[int, int, int, int]] = []
-    for i in range(len(words) - n_tok + 1):
-        span = words[i : i + n_tok]
-        if n_tok > 1 and any(w.line_key != span[0].line_key for w in span[1:]):
-            continue
-        if [w.word for w in span] == target_tokens:
-            x1 = min(w.x1 for w in span)
-            y1 = min(w.y1 for w in span)
-            x2 = max(w.x2 for w in span)
-            y2 = max(w.y2 for w in span)
-            hits.append((x1, y1, x2, y2))
+    for allow_fuzzy in (False, True):
+        hits: list[tuple[int, int, int, int, bool]] = []
+        for i in range(len(words) - n_tok + 1):
+            span = words[i : i + n_tok]
+            if n_tok > 1 and any(w.line_key != span[0].line_key for w in span[1:]):
+                continue
+            if all(
+                _token_matches(w.word, t, allow_fuzzy=allow_fuzzy)
+                for w, t in zip(span, target_tokens, strict=True)
+            ):
+                x1 = min(w.x1 for w in span)
+                y1 = min(w.y1 for w in span)
+                x2 = max(w.x2 for w in span)
+                y2 = max(w.y2 for w in span)
+                hits.append((x1, y1, x2, y2, _is_isolated_span(words, i, n_tok)))
 
-    # Deduplicate near-identical boxes
-    dedup: list[tuple[int, int, int, int]] = []
-    for b in hits:
-        cx, cy = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
-        if not any(abs(cx - (d[0] + d[2]) * 0.5) < 16 and abs(cy - (d[1] + d[3]) * 0.5) < 16 for d in dedup):
-            dedup.append(b)
+        # Deduplicate near-identical boxes
+        dedup: list[tuple[int, int, int, int, bool]] = []
+        for b in hits:
+            cx, cy = (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+            if not any(abs(cx - (d[0] + d[2]) * 0.5) < 16 and abs(cy - (d[1] + d[3]) * 0.5) < 16 for d in dedup):
+                dedup.append(b)
 
-    if len(dedup) != 1:
-        return None
-    x1, y1, x2, y2 = dedup[0]
-    pad_x = max(8, int((x2 - x1) * 0.08))
-    pad_y = max(6, int((y2 - y1) * 0.25))
-    bx1 = max(0.0, (x1 - pad_x) / iw * 1000.0)
-    by1 = max(0.0, (y1 - pad_y) / ih * 1000.0)
-    bx2 = min(1000.0, (x2 + pad_x) / iw * 1000.0)
-    by2 = min(1000.0, (y2 + pad_y) / ih * 1000.0)
-    return PointingResult(
-        status="found",
-        point=((bx1 + bx2) * 0.5, (by1 + by2) * 0.5),
-        bbox=(bx1, by1, bx2, by2),
-        source="fast_ocr",
-        match_count=1,
-    )
+        if len(dedup) > 1:
+            isolated = [b for b in dedup if b[4]]
+            if len(isolated) == 1:
+                dedup = isolated
+
+        if len(dedup) == 1:
+            x1, y1, x2, y2, _ = dedup[0]
+            pad_x = max(8, int((x2 - x1) * 0.08))
+            pad_y = max(6, int((y2 - y1) * 0.25))
+            bx1 = max(0.0, (x1 - pad_x) / iw * 1000.0)
+            by1 = max(0.0, (y1 - pad_y) / ih * 1000.0)
+            bx2 = min(1000.0, (x2 + pad_x) / iw * 1000.0)
+            by2 = min(1000.0, (y2 + pad_y) / ih * 1000.0)
+            return PointingResult(
+                status="found",
+                point=((bx1 + bx2) * 0.5, (by1 + by2) * 0.5),
+                bbox=(bx1, by1, bx2, by2),
+                source="fast_ocr",
+                match_count=1,
+            )
+        if len(dedup) > 1:
+            return None
+    return None
 
 
 class FastOCR:
