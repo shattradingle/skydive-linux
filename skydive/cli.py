@@ -13,8 +13,20 @@ from .agent import AgentConfig, SkydiveAgent
 from .ax_tree import AXTreeDiffer
 from .compiler import CompileError, TraceCompiler
 from .doctor import run_doctor
+from .fast_actor import FastActor, default_abort_file
+from .grounder_server import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    default_pid_file,
+    ensure_grounder_running,
+    grounder_health,
+    resolve_grounder_paths,
+    stop_grounder,
+)
 from .mcp_server import SkydiveMCPServer
 from .native_client import NativeWaylandClient
+from .overlay import OverlayClient
+from .safety_guard import ActionSafetyGuard
 from .policy import redact_for_log
 from .procedures import ProcedureRunner, ProcedureStore
 from .router import ActionContext, ActionRouter
@@ -251,6 +263,97 @@ async def cmd_proc(args: argparse.Namespace) -> None:
             await cdp.close()
 
 
+def cmd_grounder(args: argparse.Namespace) -> None:
+    if args.grounder_cmd == "status":
+        url = f"http://{args.host}:{args.port}"
+        res = grounder_health(url)
+        res["paths"] = resolve_grounder_paths()
+        pid_file = default_pid_file(args.port)
+        res["pid_file"] = str(pid_file)
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
+    elif args.grounder_cmd == "start":
+        res = ensure_grounder_running(
+            host=args.host,
+            port=args.port,
+            image_max_tokens=args.image_max_tokens,
+            ctx_size=args.ctx_size,
+        )
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
+    elif args.grounder_cmd == "stop":
+        res = stop_grounder(port=args.port)
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
+
+
+async def cmd_chunk(args: argparse.Namespace) -> None:
+    raw_steps = json.loads(args.steps)
+    if not isinstance(raw_steps, list):
+        raise SystemExit("steps must be a JSON array of ActorStep objects")
+    client = NativeWaylandClient()
+    overlay = OverlayClient() if not args.no_overlay else None
+    await client.start()
+    if overlay is not None:
+        if not await overlay.start():
+            overlay = None
+    try:
+        default_reg: tuple[int, int, int, int] | None = None
+        if args.region:
+            vals = [int(v.strip()) for v in args.region.split(",")]
+            if len(vals) != 4:
+                raise SystemExit("--region must be x,y,w,h")
+            default_reg = (vals[0], vals[1], vals[2], vals[3])
+        elif args.window and client.hypr.available:
+            win = client.hypr.find_window(window=args.window)
+            if win:
+                at = win.get("at") or [0, 0]
+                sz = win.get("size") or [0, 0]
+                if int(sz[0]) > 0 and int(sz[1]) > 0:
+                    default_reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+        steps = SkydiveMCPServer._parse_actor_steps(raw_steps, default_reg)
+        actor = FastActor(
+            client,
+            overlay=overlay,
+            safety=ActionSafetyGuard(review_mode=args.safety_mode),
+            pointing_url=args.pointing_url or None,
+            pointing_model=args.pointing_model or None,
+            use_fast_ocr=not args.no_ocr,
+        )
+        res = await actor.run_chunk(steps)
+        payload = {
+            "ok": res.ok,
+            "status": res.status,
+            "total_ms": res.total_ms,
+            "clicks_executed": res.clicks_executed,
+            "fast_ocr_hits": res.fast_ocr_hits,
+            "vlm_calls": res.vlm_calls,
+            "kv_cache_hits": res.kv_cache_hits,
+            "steering_message": res.steering_message,
+            "steps": [
+                {"index": s.index, "kind": s.kind, "status": s.status, "elapsed_ms": s.elapsed_ms, "detail": s.detail}
+                for s in res.steps
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        if not res.ok:
+            raise SystemExit(1)
+    finally:
+        if overlay is not None:
+            await overlay.close()
+        await client.close()
+
+
+def cmd_abort() -> None:
+    p = default_abort_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+    print(json.dumps({"ok": True, "abort_file": str(p)}))
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="skydive", description="Wayland/wlroots computer-use engine and MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -334,6 +437,28 @@ def main(argv: list[str] | None = None) -> None:
     sv.add_argument("--allow-remote", action="store_true", help="Explicitly allow binding non-loopback host (requires --auth-token)")
     sv.add_argument("--auth-token", default="", help="Bearer auth token (or set SKYDIVE_AUTH_TOKEN)")
 
+    gr = sub.add_parser("grounder", help="Manage local Vulkan llama-server GUI grounder (:11480)")
+    gr.add_argument("--host", default=DEFAULT_HOST)
+    gr.add_argument("--port", type=int, default=DEFAULT_PORT)
+    gsub = gr.add_subparsers(dest="grounder_cmd", required=True)
+    gsub.add_parser("status", help="Check local grounder health and model paths")
+    gstart = gsub.add_parser("start", help="Start local Vulkan llama-server if not running")
+    gstart.add_argument("--image-max-tokens", type=int, default=512)
+    gstart.add_argument("--ctx-size", type=int, default=4096)
+    gsub.add_parser("stop", help="Stop managed local grounder process")
+
+    ch = sub.add_parser("chunk", help="Execute a FastActor micro-plan JSON array locally")
+    ch.add_argument("steps", help="JSON array of ActorStep dicts")
+    ch.add_argument("--window", default="", help="Optional Hyprland window title/class substring")
+    ch.add_argument("--region", default="", help="Optional screen pixel crop x,y,w,h")
+    ch.add_argument("--no-overlay", action="store_true", help="Disable native Wayland Glass HUD overlay")
+    ch.add_argument("--no-ocr", action="store_true", help="Skip Tier-1 FastOCR and go straight to VLM")
+    ch.add_argument("--safety-mode", choices=["block", "countdown_cancel"], default="block")
+    ch.add_argument("--pointing-url", default="")
+    ch.add_argument("--pointing-model", default="")
+
+    sub.add_parser("abort", help="Signal instant FastActor abort via $XDG_RUNTIME_DIR/skydive-abort (for Hyprland hotkey)")
+
     args = p.parse_args(argv)
     if args.cmd == "bench":
         asyncio.run(cmd_bench(args.frames, args.scale, args.quality))
@@ -365,6 +490,12 @@ def main(argv: list[str] | None = None) -> None:
             port=args.port,
             log_level="warning",
         )
+    elif args.cmd == "grounder":
+        cmd_grounder(args)
+    elif args.cmd == "chunk":
+        asyncio.run(cmd_chunk(args))
+    elif args.cmd == "abort":
+        cmd_abort()
 
 
 if __name__ == "__main__":

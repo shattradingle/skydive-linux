@@ -39,7 +39,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 19 Tools)
+## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 21 Tools)
 
 | Tool | Required Args | Properties & Defaults |
 |---|---|---|
@@ -62,6 +62,8 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 | `skydive_procedure_save` | `procedure` | `procedure` (`object`), `store_path` |
 | `skydive_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `cdp_url`, `app`, `seat_id`, `store_path` |
 | `skydive_timing` | — | *(none)* |
+| `skydive_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `seat_id` |
+| `skydive_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
@@ -101,3 +103,6 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 - `skydive serve [--host 127.0.0.1] [--port 8799] [--ring] [--allow-remote --auth-token ...]` — HTTP/WS + `SwarmSeatHub` daemon.
 - `skydive win {cap,act,fit}` — Window-scoped capture, dry-run/guarded actions, and floating fit.
 - `skydive proc {list,run,compile}` — List, replay (`0` VLM calls), or compile parameterized procedures.
+- `skydive grounder {status,start,stop}` — Manage the local Vulkan `llama-server` GUI grounder (`:11480`).
+- `skydive chunk <steps_json>` — Run a `FastActor` micro-plan locally with optional `--window`, `--region`, and Glass HUD overlay.
+- `skydive abort` — Trigger an instant `$XDG_RUNTIME_DIR/skydive-abort` override (bindable to a Hyprland hotkey).

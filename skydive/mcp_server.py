@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import math
 import os
@@ -17,10 +18,13 @@ from .adapters.browser_cdp import BrowserCdpAdapter
 from .adapters.vision_pointing import VisionPointingAdapter
 from .agent import AgentConfig, SkydiveAgent, default_model_name
 from .contracts import make_batch_result
+from .fast_actor import ActorStep, FastActor
 from .input_guard import UserInputConflict
+from .overlay import OverlayClient
 from .procedures import ProcedureRunner, ProcedureStore, procedure_from_dict
 from .router import ActionContext, ActionRouter
 from .runtime import SkydiveRuntime, build_runtime
+from .safety_guard import ActionSafetyGuard
 from .seat import SeatConfig
 from .session_registry import SessionRegistry
 from .timing import monotonic_ms
@@ -283,6 +287,71 @@ TOOLS = [
         "description": "Return AVASTiming multi-stage latency telemetry (capture, TurboJPEG encode, execution, actions/min).",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "skydive_run_chunk",
+        "description": "Execute a multi-step local FastActor micro-plan (click, click_many, fill_many, type_text, hotkey, key, drag, scroll, wait_settle, annotate) using 18ms in-process FastOCR -> local Vulkan KV-cached VLM fallback, CAP_DIFF settle, self-masked Glass HUD overlay, and Review Pause safety guard.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "minItems": 1,
+                    "description": "Ordered list of ActorStep dicts (e.g. {kind:'click_many', targets:[...]}, {kind:'fill_many', fields:[[label, val], ...]}, {kind:'drag', target:'A', drag_to:'B'}, {kind:'wait_settle'}).",
+                },
+                "window": {
+                    "type": "string",
+                    "description": "Optional Hyprland window title/class substring to auto-scope region capture.",
+                },
+                "region": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "Optional default [x, y, w, h] screen pixel region for steps without a per-step region.",
+                },
+                "overlay": {"type": "boolean", "default": True},
+                "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
+                "use_fast_ocr": {"type": "boolean", "default": True},
+                "pointing_url": {"type": "string"},
+                "pointing_model": {"type": "string"},
+                "seat_id": {"type": "string"},
+            },
+            "required": ["steps"],
+        },
+    },
+    {
+        "name": "skydive_annotate",
+        "description": "Render or clear live native Wayland Glass HUD overlay elements (status pill, neon bounding box, Glass sticky-note card, agent cursor) that automatically self-mask during screen capture.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["card", "box", "status", "cursor", "clear", "clear_boxes", "clear_cards", "hide", "show"],
+                },
+                "text": {"type": "string", "default": ""},
+                "state": {"type": "string", "enum": ["working", "review", "paused", "done"], "default": "working"},
+                "color": {"type": "string", "enum": ["cyan", "red", "green", "amber"], "default": "cyan"},
+                "rect": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "[x, y, w, h] for card or [x1, y1, x2, y2] for box.",
+                },
+                "point": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "[x, y] screen pixel coordinates for cursor.",
+                },
+                "seat_id": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -351,8 +420,57 @@ class SkydiveMCPServer:
         self.sessions = SessionRegistry(self._rt)
         self.cdp = BrowserCdpAdapter()
         self.pointing = VisionPointingAdapter()
+        self._overlays: dict[str, OverlayClient] = {}
         self._started = False
         self._last_hash = ""
+
+    async def _get_overlay(self, seat_key: str, rt: SkydiveRuntime) -> OverlayClient | None:
+        ov = self._overlays.get(seat_key)
+        if ov is not None and ov.running:
+            return ov
+        env = dict(rt.client.env) if getattr(rt.client, "env", None) else None
+        ov = OverlayClient(env=env)
+        if await ov.start():
+            self._overlays[seat_key] = ov
+            return ov
+        return None
+
+    @staticmethod
+    def _parse_actor_steps(raw_steps: list[dict[str, Any]], default_region: tuple[int, int, int, int] | None) -> list[ActorStep]:
+        parsed: list[ActorStep] = []
+        for item in raw_steps:
+            reg = item.get("region")
+            step_reg = tuple(int(v) for v in reg) if isinstance(reg, list) and len(reg) == 4 else default_region
+            crect = item.get("card_rect")
+            card_rect = tuple(int(v) for v in crect) if isinstance(crect, list) and len(crect) == 4 else None
+            raw_fields = item.get("fields") or []
+            fields = [(str(pair[0]), str(pair[1])) for pair in raw_fields if isinstance(pair, (list, tuple)) and len(pair) == 2]
+            raw_off = item.get("click_offset")
+            click_offset = (int(raw_off[0]), int(raw_off[1])) if isinstance(raw_off, (list, tuple)) and len(raw_off) == 2 else (0, 0)
+            parsed.append(
+                ActorStep(
+                    kind=str(item.get("kind") or "click"),
+                    target=str(item.get("target") or ""),
+                    targets=[str(t) for t in (item.get("targets") or [])],
+                    fields=fields,
+                    drag_to=str(item.get("drag_to") or ""),
+                    drag_steps=int(item.get("drag_steps", 12)),
+                    drag_duration_ms=float(item.get("drag_duration_ms", 110.0)),
+                    scroll_dx=float(item.get("scroll_dx", 0.0)),
+                    scroll_dy=float(item.get("scroll_dy", 0.0)),
+                    text=str(item.get("text") or ""),
+                    keys=item.get("keys") if item.get("keys") is not None else "",
+                    key_code=int(item.get("key_code", 0)),
+                    clear_first=bool(item.get("clear_first", True)),
+                    instant_paste=item.get("instant_paste"),
+                    click_offset=click_offset,
+                    region=step_reg,  # type: ignore[arg-type]
+                    card_rect=card_rect,  # type: ignore[arg-type]
+                    click_delay_ms=float(item.get("click_delay_ms", 18.0)),
+                    wait_after=bool(item.get("wait_after", False)),
+                )
+            )
+        return parsed
 
     def _get_runtime(self, seat_id: str | None) -> tuple[SkydiveRuntime, str]:
         key = (seat_id or "").strip() or "host"
@@ -406,30 +524,33 @@ class SkydiveMCPServer:
     ):
         target_rt = rt if rt is not None else self._rt
         fid = target_rt.fence.next_frame_id()
-        if crop is not None:
-            rx, ry, rw, rh = self._resolve_crop(crop, coord_space, rt=target_rt)
-            frame = await target_rt.client.capture_region(
-                frame_id=fid,
-                generation=target_rt.fence.generation,
-                rx=rx, ry=ry, rw=rw, rh=rh,
-                quality=quality,
-                cursor_x=target_rt.executor.cursor_x,
-                cursor_y=target_rt.executor.cursor_y,
-                overlay_cursor=False,
-            )
-            self._set_last_hash(seat_key, "")
-        else:
-            frame = await target_rt.client.capture(
-                frame_id=fid,
-                generation=target_rt.fence.generation,
-                scale=scale,
-                quality=quality,
-                cursor_x=target_rt.executor.cursor_x,
-                cursor_y=target_rt.executor.cursor_y,
-                overlay_cursor=False,
-            )
-            # Only keep hash when capture matches default batch sampling parameters.
-            self._set_last_hash(seat_key, frame.frame_hash if (round(scale, 4), quality) == (0.6667, 82) else "")
+        ov = self._overlays.get(seat_key)
+        mask_ctx = ov.self_masked() if (ov is not None and ov.running) else contextlib.nullcontext()
+        async with mask_ctx:
+            if crop is not None:
+                rx, ry, rw, rh = self._resolve_crop(crop, coord_space, rt=target_rt)
+                frame = await target_rt.client.capture_region(
+                    frame_id=fid,
+                    generation=target_rt.fence.generation,
+                    rx=rx, ry=ry, rw=rw, rh=rh,
+                    quality=quality,
+                    cursor_x=target_rt.executor.cursor_x,
+                    cursor_y=target_rt.executor.cursor_y,
+                    overlay_cursor=False,
+                )
+                self._set_last_hash(seat_key, "")
+            else:
+                frame = await target_rt.client.capture(
+                    frame_id=fid,
+                    generation=target_rt.fence.generation,
+                    scale=scale,
+                    quality=quality,
+                    cursor_x=target_rt.executor.cursor_x,
+                    cursor_y=target_rt.executor.cursor_y,
+                    overlay_cursor=False,
+                )
+                # Only keep hash when capture matches default batch sampling parameters.
+                self._set_last_hash(seat_key, frame.frame_hash if (round(scale, 4), quality) == (0.6667, 82) else "")
         target_rt.timing.record("captureNative", frame.cap_ms)
         target_rt.timing.record("encodeTurboJPEG", frame.enc_ms)
         return frame
@@ -799,6 +920,109 @@ class SkydiveMCPServer:
         if name == "skydive_timing":
             return {"content": [{"type": "text", "text": json.dumps(self.timing.summary())}]}
 
+        if name == "skydive_run_chunk":
+            rt, seat_key = self._get_runtime(seat_id)
+            assert rt.baton is not None
+            b_ok, b_err = rt.baton.check_agent_allowed()
+            if not b_ok:
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False, "status": "blocked", "seat_id": seat_key, "error": b_err, "reason": "human_baton_hold",
+                })}]}
+            default_reg: tuple[int, int, int, int] | None = None
+            reg_arg = args.get("region")
+            if isinstance(reg_arg, list) and len(reg_arg) == 4:
+                default_reg = (int(reg_arg[0]), int(reg_arg[1]), int(reg_arg[2]), int(reg_arg[3]))
+            elif args.get("window") and rt.client.hypr.available:
+                win = rt.client.hypr.find_window(window=str(args["window"]))
+                if win:
+                    at = win.get("at") or [0, 0]
+                    sz = win.get("size") or [0, 0]
+                    if int(sz[0]) > 0 and int(sz[1]) > 0:
+                        default_reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+            use_overlay = bool(args.get("overlay", seat_key == "host"))
+            ov = await self._get_overlay(seat_key, rt) if use_overlay else None
+            safety = ActionSafetyGuard(review_mode=str(args.get("safety_mode") or "block"))
+            actor = FastActor(
+                rt.client,
+                overlay=ov,
+                safety=safety,
+                pointing_url=args.get("pointing_url"),
+                pointing_model=args.get("pointing_model"),
+                use_fast_ocr=bool(args.get("use_fast_ocr", True)),
+            )
+            steps = self._parse_actor_steps(list(args.get("steps") or []), default_reg)
+            run_res = await actor.run_chunk(steps)
+            payload = {
+                "ok": run_res.ok,
+                "status": run_res.status,
+                "seat_id": seat_key,
+                "total_ms": run_res.total_ms,
+                "clicks_executed": run_res.clicks_executed,
+                "fast_ocr_hits": run_res.fast_ocr_hits,
+                "vlm_calls": run_res.vlm_calls,
+                "kv_cache_hits": run_res.kv_cache_hits,
+                "steering_message": run_res.steering_message,
+                "steps": [
+                    {
+                        "index": s.index,
+                        "kind": s.kind,
+                        "status": s.status,
+                        "elapsed_ms": s.elapsed_ms,
+                        "detail": s.detail,
+                    }
+                    for s in run_res.steps
+                ],
+            }
+            return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+        if name == "skydive_annotate":
+            rt, seat_key = self._get_runtime(seat_id)
+            ov = await self._get_overlay(seat_key, rt)
+            if ov is None:
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False, "status": "unavailable", "seat_id": seat_key, "error": "overlay_unavailable",
+                })}]}
+            act = str(args["action"])
+            rect = args.get("rect")
+            pt = args.get("point")
+            text = str(args.get("text") or "")
+            if act == "card":
+                if not (isinstance(rect, list) and len(rect) == 4):
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "failed", "error": "card requires rect=[x,y,w,h]",
+                    })}]}
+                await ov.card(float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]), text)
+            elif act == "box":
+                if not (isinstance(rect, list) and len(rect) == 4):
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "failed", "error": "box requires rect=[x1,y1,x2,y2]",
+                    })}]}
+                await ov.box(
+                    float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]),
+                    color=str(args.get("color") or "cyan"), label=text,
+                )
+            elif act == "status":
+                await ov.status(str(args.get("state") or "working"), text)
+            elif act == "cursor":
+                if not (isinstance(pt, list) and len(pt) == 2):
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False, "status": "failed", "error": "cursor requires point=[x,y]",
+                    })}]}
+                await ov.cursor(float(pt[0]), float(pt[1]))
+            elif act == "clear":
+                await ov.clear()
+            elif act == "clear_boxes":
+                await ov.clear_boxes()
+            elif act == "clear_cards":
+                await ov.clear_cards()
+            elif act == "hide":
+                await ov.hide()
+            elif act == "show":
+                await ov.show()
+            return {"content": [{"type": "text", "text": json.dumps({
+                "ok": True, "status": "ready", "seat_id": seat_key, "action": act,
+            })}]}
+
         raise ValueError(f"Unknown tool: {name}")
 
     async def serve_stdio(self) -> None:
@@ -847,6 +1071,9 @@ class SkydiveMCPServer:
                 elif req_id is not None:
                     send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
         finally:
+            for ov in list(self._overlays.values()):
+                await ov.close()
+            self._overlays.clear()
             await self.cdp.close()
             await self.sessions.close_all_isolated()
             if self._started:

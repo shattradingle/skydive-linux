@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -16,6 +17,26 @@ DEFAULT_MMPROJ_PATH = "/data/models/skydive/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11480
 DEFAULT_ALIAS = "qwen3-vl:2b-instruct"
+
+
+def default_pid_file(port: int = DEFAULT_PORT) -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/skydive-run-{os.getuid()}")) / f"skydive-grounder-{port}.pid"
+
+
+def _read_pid(pid_file: Path) -> int | None:
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 
 def grounder_health(url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}", timeout_s: float = 1.5) -> dict[str, Any]:
@@ -59,7 +80,9 @@ def ensure_grounder_running(
         if not paths[key] or not Path(paths[key]).is_file():
             return {"ok": False, "error": f"missing_{key}:{paths[key]}"}
 
-    log_path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "skydive-grounder.log"
+    pid_file = default_pid_file(port)
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    log_path = pid_file.parent / f"skydive-grounder-{port}.log"
     cmd = [
         paths["llama_bin"],
         "--model", paths["model"],
@@ -81,12 +104,41 @@ def ensure_grounder_running(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+    pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
 
     deadline = time.monotonic() + wait_timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
+            pid_file.unlink(missing_ok=True)
             return {"ok": False, "error": f"llama_server_exited:{proc.returncode}", "log": str(log_path)}
         if grounder_health(base, timeout_s=0.8)["ok"]:
             return {"ok": True, "already_running": False, "pid": proc.pid, "url": base, "log": str(log_path)}
         time.sleep(0.35)
     return {"ok": False, "error": "grounder_start_timeout", "pid": proc.pid, "log": str(log_path)}
+
+
+def stop_grounder(*, port: int = DEFAULT_PORT, timeout_s: float = 5.0) -> dict[str, Any]:
+    """Stop the managed local llama-server grounder for `port`."""
+    pid_file = default_pid_file(port)
+    pid = _read_pid(pid_file)
+    if pid is None:
+        return {"ok": True, "stopped": False, "reason": "no_pid_file", "pid_file": str(pid_file)}
+    if not _pid_alive(pid):
+        pid_file.unlink(missing_ok=True)
+        return {"ok": True, "stopped": False, "reason": "stale_pid", "pid": pid}
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        return {"ok": False, "stopped": False, "pid": pid, "error": str(exc)}
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            pid_file.unlink(missing_ok=True)
+            return {"ok": True, "stopped": True, "pid": pid}
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    pid_file.unlink(missing_ok=True)
+    return {"ok": True, "stopped": True, "forced": True, "pid": pid}

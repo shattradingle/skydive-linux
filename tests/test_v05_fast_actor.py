@@ -337,3 +337,53 @@ def test_fast_actor_fill_many_drag_hotkey_and_scroll(tmp_path: Path) -> None:
     assert ("left", True) in btn_events and ("left", False) in btn_events
     assert ("overlay_box", ("amber", "Card A")) in client.events
     assert ("overlay_box", ("green", "Drop Progress")) in client.events
+
+
+def test_mcp_skydive_run_chunk_and_annotate_wired() -> None:
+    from skydive.mcp_server import SkydiveMCPServer
+
+    srv = SkydiveMCPServer()
+    srv._started = True
+    fake_client = FakeWaylandClient()
+    fake_ov = FakeOverlay(fake_client.events)
+    srv._rt.client = fake_client  # type: ignore[assignment]
+    srv.client = fake_client  # type: ignore[assignment]
+    srv._overlays["host"] = fake_ov  # type: ignore[assignment]
+
+    res_ann = asyncio.run(
+        srv._call_tool(
+            "skydive_annotate",
+            {"action": "card", "rect": [100, 120, 320, 90], "text": "Hello Glass HUD"},
+        )
+    )
+    ann_payload = json.loads(res_ann["content"][0]["text"])
+    assert ann_payload["ok"] is True
+    assert ("overlay_card", "Hello Glass HUD") in fake_client.events
+
+    res_chunk = asyncio.run(
+        srv._call_tool(
+            "skydive_run_chunk",
+            {
+                "steps": [
+                    {"kind": "hotkey", "keys": "ctrl+a"},
+                    {"kind": "scroll", "scroll_dy": -80.0},
+                ],
+                "overlay": True,
+                "use_fast_ocr": False,
+            },
+        )
+    )
+    chunk_payload = json.loads(res_chunk["content"][0]["text"])
+    assert chunk_payload["ok"] is True
+    assert chunk_payload["status"] == "completed"
+    assert ("scroll", (0.0, -80.0)) in fake_client.events
+
+
+def test_cli_abort_and_grounder_help(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    from skydive.cli import main
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    main(["abort"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert (tmp_path / "skydive-abort").is_file()

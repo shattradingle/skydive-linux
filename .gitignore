@@ -7,6 +7,7 @@ build/
 .pytest_cache/
 native/skydive_wl
 native/skydive_wl_asan
+native/skydive_overlay
 native/gen/
 *.orig
 *.swp

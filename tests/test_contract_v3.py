@@ -27,7 +27,7 @@ def test_contract_v3_doc_matches_live_mcp_openapi_and_cli_1_to_1():
     doc = CONTRACT_DOC.read_text(encoding="utf-8")
 
     # 1. Every MCP tool name and every declared inputSchema property appears in docs/CONTRACT_V3.md
-    assert len(TOOLS) == 19
+    assert len(TOOLS) == 21
     for tool in TOOLS:
         name = tool["name"]
         assert f"`{name}`" in doc, f"MCP tool {name} missing from docs/CONTRACT_V3.md"
@@ -54,7 +54,7 @@ def test_contract_v3_doc_matches_live_mcp_openapi_and_cli_1_to_1():
         timeout=10,
     )
     assert hres.returncode == 0
-    for cmd in ("doctor", "bench", "cap", "ax", "run", "mcp", "serve", "win", "proc"):
+    for cmd in ("doctor", "bench", "cap", "ax", "run", "mcp", "serve", "win", "proc", "grounder", "chunk", "abort"):
         assert cmd in hres.stdout, f"CLI subcommand {cmd} missing from --help"
         assert f"`skydive {cmd}" in doc, f"CLI subcommand {cmd} missing from docs/CONTRACT_V3.md"
 
@@ -122,7 +122,7 @@ def test_contract_v3_negative_malformed_mcp_stdio_and_http_batch(monkeypatch):
     assert proc.returncode == 0, f"stdio MCP crashed (rc={proc.returncode}): {proc.stderr}"
     responses = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
     by_id = {r["id"]: r for r in responses}
-    assert len(by_id[2]["result"]["tools"]) == 19
+    assert len(by_id[2]["result"]["tools"]) == 21
     # id=3: string where array expected -> structured invalid_arguments error
     r3 = json.loads(by_id[3]["result"]["content"][0]["text"])
     assert r3["ok"] is False and "invalid_arguments" in r3["error"]

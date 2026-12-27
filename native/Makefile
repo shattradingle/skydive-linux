@@ -21,9 +21,19 @@ PROTO_SRCS = $(patsubst %,gen/%-protocol.c,$(PROTOS))
 OVERLAY_HDRS = $(patsubst %,gen/%-client-protocol.h,$(OVERLAY_PROTOS))
 OVERLAY_SRCS = $(patsubst %,gen/%-protocol.c,$(OVERLAY_PROTOS))
 
-.PHONY: all asan clean
+HAS_CAIRO := $(shell pkg-config --exists cairo 2>/dev/null && echo 1 || echo 0)
+ALL_TARGETS = skydive_wl
+ifneq ($(wildcard skydive_overlay.c),)
+ifeq ($(HAS_CAIRO),1)
+ALL_TARGETS += skydive_overlay
+endif
+endif
 
-all: skydive_wl skydive_overlay
+.PHONY: all overlay asan clean
+
+all: $(ALL_TARGETS)
+
+overlay: skydive_overlay
 
 asan: skydive_wl_asan
 
