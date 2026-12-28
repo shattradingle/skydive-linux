@@ -8,18 +8,22 @@ auth/quota handling.
 """
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import contextlib
+import inspect
 import io
 import json
 import logging
 import re
+import sys
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from .chunk_planner import _parse_steps_list
 from .fast_actor import FastActor
@@ -80,7 +84,16 @@ _QUERY_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_SECRET_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
-_SENSITIVE_HEADER_KEYS = ("authorization", "api-key", "apikey", "x-goog-api-key", "x-api-key", "cookie", "token")
+_SENSITIVE_HEADER_KEYS = (
+    "authorization",
+    "api-key",
+    "apikey",
+    "x-goog-api-key",
+    "x-api-key",
+    "cookie",
+    "token",
+    "secret",
+)
 
 _AUTH_KEYWORDS = (
     "unauthorized",
@@ -166,6 +179,7 @@ class LiveOmniConfig:
     setup_timeout_s: float = 15.0
     max_reconnects: int = 2
     reconnect_backoff_s: float = 0.5
+    response_modalities: tuple[str, ...] | None = None
     extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
 
     def _secret_values(self) -> tuple[str, ...]:
@@ -186,7 +200,8 @@ class LiveOmniConfig:
             f"motion_threshold={self.motion_threshold!r}, jpeg_quality={self.jpeg_quality!r}, "
             f"max_width={self.max_width!r}, audio_sample_rate={self.audio_sample_rate!r}, "
             f"max_duration_s={self.max_duration_s!r}, setup_timeout_s={self.setup_timeout_s!r}, "
-            f"max_reconnects={self.max_reconnects!r}, reconnect_backoff_s={self.reconnect_backoff_s!r})"
+            f"max_reconnects={self.max_reconnects!r}, reconnect_backoff_s={self.reconnect_backoff_s!r}, "
+            f"response_modalities={self.response_modalities!r})"
         )
 
 
@@ -262,6 +277,11 @@ class _TransientErrorEvent:
     code: str = ""
 
 
+@dataclass(frozen=True)
+class _ResponseStateEvent:
+    in_flight: bool
+
+
 _InboundEvent = (
     _SetupCompleteEvent
     | _ToolCallEvent
@@ -270,6 +290,7 @@ _InboundEvent = (
     | _ServerTextEvent
     | _FatalErrorEvent
     | _TransientErrorEvent
+    | _ResponseStateEvent
 )
 
 
@@ -295,23 +316,80 @@ def live_tool_declarations() -> list[dict[str, Any]]:
                                 "kind": {"type": "string"},
                                 "target": {"type": "string"},
                                 "targets": {"type": "array", "items": {"type": "string"}},
+                                "fields": {
+                                    "type": "array",
+                                    "items": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "drags": {
+                                    "type": "array",
+                                    "items": {"type": "array", "items": {"type": "string"}},
+                                },
                                 "drag_to": {"type": "string"},
+                                "drag_steps": {"type": "integer"},
+                                "drag_duration_ms": {"type": "number"},
                                 "text": {"type": "string"},
                                 "keys": {"type": "string"},
+                                "key_code": {"type": "integer"},
+                                "clear_first": {"type": "boolean"},
+                                "commit_enter": {"type": "boolean"},
+                                "button": {"type": "string"},
+                                "click_count": {"type": "integer"},
+                                "click_delay_ms": {"type": "number"},
+                                "click_offset": {"type": "array", "items": {"type": "integer"}},
+                                "wait_after": {"type": "boolean"},
+                                "click_after": {"type": "boolean"},
+                                "follow_cursor": {"type": "boolean"},
+                                "zoom_refine": {"type": "boolean"},
                                 "scroll_dx": {"type": "number"},
                                 "scroll_dy": {"type": "number"},
                                 "track_timeout_ms": {"type": "number"},
+                                "idle_timeout_ms": {"type": "number"},
+                                "settle_ms": {"type": "number"},
                                 "hold_ms": {"type": "number"},
+                                "interval_ms": {"type": "number"},
+                                "cooldown_ms": {"type": "number"},
                                 "repeat": {"type": "integer"},
                                 "watch_box": {"type": "array", "items": {"type": "number"}},
                                 "points": {
                                     "type": "array",
                                     "items": {"type": "array", "items": {"type": "number"}},
                                 },
+                                "path": {
+                                    "type": "array",
+                                    "items": {"type": "array", "items": {"type": "number"}},
+                                },
+                                "start_xy": {"type": "array", "items": {"type": "number"}},
+                                "cues": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "watch_box": {"type": "array", "items": {"type": "number"}},
+                                            "keys": {"type": "string"},
+                                            "target": {"type": "string"},
+                                            "color": {"type": "array", "items": {"type": "integer"}},
+                                            "threshold": {"type": "number"},
+                                        },
+                                    },
+                                },
+                                "color": {"type": "array", "items": {"type": "integer"}},
+                                "trigger_color": {"type": "array", "items": {"type": "integer"}},
+                                "threshold": {"type": "number"},
+                                "tolerance": {"type": "integer"},
+                                "min_ratio": {"type": "number"},
+                                "baseline_mode": {"type": "string"},
                                 "release_on": {"type": "string"},
                                 "reacquire_label": {"type": "string"},
                                 "lead_ms": {"type": "number"},
                                 "trigger_keys": {"type": "string"},
+                                "addressee": {"type": "string"},
+                                "stop_keys": {"type": "string"},
+                                "sample_notes": {"type": "integer"},
+                                "transpose": {"type": "boolean"},
+                                "reset_on_pause_ms": {"type": "integer"},
+                                "on_beat": {"type": "boolean"},
+                                "region": {"type": "array", "items": {"type": "integer"}},
+                                "card_rect": {"type": "array", "items": {"type": "integer"}},
                             },
                             "required": ["kind"],
                         },
@@ -447,10 +525,66 @@ def _parse_json_args(raw: Any) -> dict[str, Any]:
             return {}
         try:
             parsed = json.loads(txt)
-            return parsed if isinstance(parsed, dict) else {"value": parsed}
+            return parsed if isinstance(parsed, dict) else {"_raw_arguments": txt}
         except json.JSONDecodeError:
             return {"_raw_arguments": txt}
     return {}
+
+
+def _resample_pcm16_mono(pcm16_bytes: bytes, src_rate: int, dst_rate: int = 24000) -> bytes:
+    """Resample mono little-endian int16 PCM from `src_rate` to `dst_rate` via linear interpolation."""
+    if not pcm16_bytes or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return pcm16_bytes
+    n_bytes = len(pcm16_bytes) - (len(pcm16_bytes) % 2)
+    if n_bytes <= 0:
+        return b""
+    pcm_view = pcm16_bytes[:n_bytes]
+    in_n = n_bytes // 2
+    out_n = max(1, int(round(in_n * (float(dst_rate) / float(src_rate)))))
+    if np is not None:
+        samples = np.frombuffer(pcm_view, dtype="<i2").astype(np.float32)
+        if in_n == 1:
+            out = np.full(out_n, samples[0], dtype=np.float32)
+        else:
+            x_old = np.arange(in_n, dtype=np.float32)
+            x_new = np.arange(out_n, dtype=np.float32) * (float(in_n) / float(out_n))
+            out = np.interp(x_new, x_old, samples)
+        return np.clip(np.rint(out), -32768.0, 32767.0).astype("<i2").tobytes()
+
+    samples_arr = array.array("h")
+    samples_arr.frombytes(pcm_view)
+    if sys.byteorder != "little":
+        samples_arr.byteswap()
+    if in_n == 1:
+        out_vals = [samples_arr[0]] * out_n
+    else:
+        ratio = float(in_n) / float(out_n)
+        out_vals = []
+        for i in range(out_n):
+            pos = i * ratio
+            lo = min(in_n - 1, int(pos))
+            hi = min(in_n - 1, lo + 1)
+            frac = pos - lo
+            val = samples_arr[lo] * (1.0 - frac) + samples_arr[hi] * frac
+            out_vals.append(max(-32768, min(32767, int(round(val)))))
+    out_arr = array.array("h", out_vals)
+    if sys.byteorder != "little":
+        out_arr.byteswap()
+    return out_arr.tobytes()
+
+
+def _ws_connect_params(connect_fn: Any) -> set[str]:
+    try:
+        return set(inspect.signature(connect_fn).parameters.keys())
+    except (ValueError, TypeError):
+        return set()
+
+
+async def _close_ws_bounded(ws: Any, *, timeout: float = 1.0) -> None:
+    if ws is None:
+        return
+    with contextlib.suppress(TimeoutError, Exception):
+        await asyncio.wait_for(ws.close(), timeout=timeout)
 
 
 class LiveProtocolAdapter(ABC):
@@ -475,6 +609,37 @@ class LiveProtocolAdapter(ABC):
     def build_post_setup_messages(self, goal: str) -> list[dict[str, Any]]:
         """Optional message(s) sent once setup completes (e.g. initial user goal turn)."""
         return []
+
+    def reset_connection_state(self) -> None:
+        """Reset per-connection protocol state before starting a fresh WebSocket lifecycle."""
+        return None
+
+    def on_inbound_event(self, ev: _InboundEvent) -> None:
+        """Observe parsed inbound events for stateful adapters (e.g. response lifecycle tracking)."""
+        _ = ev
+        return None
+
+    def build_video_messages(
+        self,
+        jpeg_bytes: bytes,
+        *,
+        is_first: bool = False,
+        significant_delta: bool = False,
+        now_s: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Build outbound message(s) for a video frame (including context pruning or response triggers)."""
+        return [self.encode_video_frame(jpeg_bytes)]
+
+    def build_recall_messages(
+        self,
+        jpeg_bytes: bytes,
+        description: str,
+        *,
+        trigger_response: bool = False,
+        now_s: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Build outbound message(s) for injecting a VisualMemoryBank contact sheet."""
+        return [self.encode_recall_sheet(jpeg_bytes, description)]
 
     @abstractmethod
     def encode_video_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
@@ -516,7 +681,8 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         headers = dict(config.extra_headers or {})
         if config.api_key:
             if is_default_host:
-                if "key=" not in url.lower():
+                existing_params = {k.lower() for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+                if "key" not in existing_params:
                     sep = "&" if "?" in url else "?"
                     url = f"{url}{sep}key={quote(config.api_key, safe='')}"
             elif not any(k.lower() == "x-goog-api-key" for k in headers):
@@ -532,24 +698,29 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     ) -> list[dict[str, Any]]:
         model = (config.model or DEFAULT_GEMINI_MODEL).strip()
         api_model = model if model.startswith("models/") else f"models/{model}"
-        return [
-            {
-                "setup": {
-                    "model": api_model,
-                    "generationConfig": {
-                        "responseModalities": ["TEXT"],
-                    },
-                    "systemInstruction": {
-                        "parts": [{"text": system_instruction}],
-                    },
-                    "tools": [
-                        {
-                            "functionDeclarations": live_tool_declarations(),
-                        }
-                    ],
+        if config.response_modalities:
+            modalities = list(config.response_modalities)
+        elif "native-audio" in model.lower():
+            modalities = ["AUDIO"]
+        else:
+            modalities = ["TEXT"]
+        setup_payload: dict[str, Any] = {
+            "model": api_model,
+            "generationConfig": {
+                "responseModalities": modalities,
+            },
+            "systemInstruction": {
+                "parts": [{"text": system_instruction}],
+            },
+            "tools": [
+                {
+                    "functionDeclarations": live_tool_declarations(),
                 }
-            }
-        ]
+            ],
+        }
+        if any(str(m).upper() == "AUDIO" for m in modalities):
+            setup_payload["outputAudioTranscription"] = {}
+        return [{"setup": setup_payload}]
 
     def build_post_setup_messages(self, goal: str) -> list[dict[str, Any]]:
         if not goal.strip():
@@ -566,24 +737,20 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     def encode_video_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
         return {
             "realtimeInput": {
-                "mediaChunks": [
-                    {
-                        "mimeType": "image/jpeg",
-                        "data": base64.b64encode(jpeg_bytes).decode("ascii"),
-                    }
-                ]
+                "video": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                }
             }
         }
 
     def encode_audio_chunk(self, pcm16_bytes: bytes, sample_rate: int) -> dict[str, Any]:
         return {
             "realtimeInput": {
-                "mediaChunks": [
-                    {
-                        "mimeType": f"audio/pcm;rate={int(sample_rate)}",
-                        "data": base64.b64encode(pcm16_bytes).decode("ascii"),
-                    }
-                ]
+                "audio": {
+                    "mimeType": f"audio/pcm;rate={int(sample_rate)}",
+                    "data": base64.b64encode(pcm16_bytes).decode("ascii"),
+                }
             }
         }
 
@@ -653,7 +820,8 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             ga = msg["goAway"] if isinstance(msg["goAway"], dict) else {}
             events.append(_GoAwayEvent(time_left=str(ga.get("timeLeft") or "")))
         if "serverContent" in msg and isinstance(msg["serverContent"], dict):
-            turn = msg["serverContent"].get("modelTurn")
+            sc = msg["serverContent"]
+            turn = sc.get("modelTurn")
             if isinstance(turn, dict):
                 texts = [
                     str(p.get("text") or "")
@@ -662,6 +830,9 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
                 ]
                 if texts:
                     events.append(_ServerTextEvent(text=" ".join(texts).strip()))
+            out_tx = sc.get("outputTranscription")
+            if isinstance(out_tx, dict) and out_tx.get("text"):
+                events.append(_ServerTextEvent(text=str(out_tx["text"]).strip()))
         if "error" in msg and isinstance(msg["error"], dict):
             err = msg["error"]
             code = str(err.get("status") or err.get("code") or "")
@@ -679,6 +850,43 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
 
     protocol_name = "openai_realtime"
     requires_setup_ack = False
+
+    def __init__(
+        self,
+        *,
+        max_retained_frames: int = 4,
+        max_retained_recall_sheets: int = 1,
+        response_create_min_interval_s: float = 0.5,
+    ) -> None:
+        self.max_retained_frames = max(1, int(max_retained_frames))
+        self.max_retained_recall_sheets = max(1, int(max_retained_recall_sheets))
+        self.response_create_min_interval_s = max(0.0, float(response_create_min_interval_s))
+        self.response_in_flight: bool = False
+        self._last_response_create_s: float = 0.0
+        self._item_seq: int = 0
+        self._frame_item_ids: deque[str] = deque()
+        self._recall_item_ids: deque[str] = deque()
+
+    def reset_connection_state(self) -> None:
+        self.response_in_flight = False
+        self._last_response_create_s = 0.0
+        self._frame_item_ids.clear()
+        self._recall_item_ids.clear()
+
+    def on_inbound_event(self, ev: _InboundEvent) -> None:
+        if isinstance(ev, _ResponseStateEvent):
+            self.response_in_flight = ev.in_flight
+
+    def _next_item_id(self, prefix: str) -> str:
+        self._item_seq += 1
+        return f"{prefix}_{self._item_seq}"
+
+    def _can_emit_response_create(self, *, force: bool, now_s: float) -> bool:
+        if self.response_in_flight:
+            return False
+        if force or self._last_response_create_s <= 0.0:
+            return True
+        return (now_s - self._last_response_create_s) >= self.response_create_min_interval_s
 
     def build_connect_spec(self, config: LiveOmniConfig) -> ConnectSpec:
         model = (config.model or DEFAULT_OPENAI_MODEL).strip()
@@ -737,9 +945,11 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
 
     def encode_video_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        item_id = self._next_item_id("img_f")
         return {
             "type": "conversation.item.create",
             "item": {
+                "id": item_id,
                 "type": "message",
                 "role": "user",
                 "content": [
@@ -751,20 +961,45 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
             },
         }
 
+    def build_video_messages(
+        self,
+        jpeg_bytes: bytes,
+        *,
+        is_first: bool = False,
+        significant_delta: bool = False,
+        now_s: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        msgs: list[dict[str, Any]] = []
+        while len(self._frame_item_ids) >= self.max_retained_frames:
+            old_id = self._frame_item_ids.popleft()
+            msgs.append({"type": "conversation.item.delete", "item_id": old_id})
+        create_msg = self.encode_video_frame(jpeg_bytes)
+        self._frame_item_ids.append(str(create_msg["item"]["id"]))
+        msgs.append(create_msg)
+        ts = now_s if now_s > 0.0 else monotonic_s()
+        if (is_first or significant_delta) and self._can_emit_response_create(force=is_first, now_s=ts):
+            msgs.append({"type": "response.create"})
+            self.response_in_flight = True
+            self._last_response_create_s = ts
+        return msgs
+
     def encode_audio_chunk(self, pcm16_bytes: bytes, sample_rate: int) -> dict[str, Any]:
+        resampled = _resample_pcm16_mono(pcm16_bytes, int(sample_rate), 24000)
         return {
             "type": "input_audio_buffer.append",
-            "audio": base64.b64encode(pcm16_bytes).decode("ascii"),
+            "audio": base64.b64encode(resampled).decode("ascii"),
         }
 
     def encode_recall_sheet(self, jpeg_bytes: bytes, description: str) -> dict[str, Any]:
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        item_id = self._next_item_id("img_r")
         label = "[Pinned Visual Memory Recall]"
         if description:
             label = f"{label}\n{description}"
         return {
             "type": "conversation.item.create",
             "item": {
+                "id": item_id,
                 "type": "message",
                 "role": "user",
                 "content": [
@@ -774,12 +1009,38 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
             },
         }
 
+    def build_recall_messages(
+        self,
+        jpeg_bytes: bytes,
+        description: str,
+        *,
+        trigger_response: bool = False,
+        now_s: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        msgs: list[dict[str, Any]] = []
+        while len(self._recall_item_ids) >= self.max_retained_recall_sheets:
+            old_id = self._recall_item_ids.popleft()
+            msgs.append({"type": "conversation.item.delete", "item_id": old_id})
+        create_msg = self.encode_recall_sheet(jpeg_bytes, description)
+        self._recall_item_ids.append(str(create_msg["item"]["id"]))
+        msgs.append(create_msg)
+        if trigger_response and self._can_emit_response_create(
+            force=False,
+            now_s=now_s if now_s > 0.0 else monotonic_s(),
+        ):
+            msgs.append({"type": "response.create"})
+            self.response_in_flight = True
+            self._last_response_create_s = now_s if now_s > 0.0 else monotonic_s()
+        return msgs
+
     def encode_tool_response(
         self,
         call_id: str,
         name: str,
         response: dict[str, Any],
     ) -> list[dict[str, Any]]:
+        self.response_in_flight = True
+        self._last_response_create_s = monotonic_s()
         return [
             {
                 "type": "conversation.item.create",
@@ -796,6 +1057,10 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
         mtype = str(msg.get("type") or "")
         if mtype in ("session.created", "session.updated"):
             return [_SetupCompleteEvent()]
+        if mtype == "response.created":
+            return [_ResponseStateEvent(in_flight=True)]
+        if mtype in ("response.done", "response.cancelled", "response.failed"):
+            return [_ResponseStateEvent(in_flight=False)]
         if mtype == "response.function_call_arguments.done":
             cid = str(msg.get("call_id") or "")
             name = str(msg.get("name") or "")
@@ -854,6 +1119,74 @@ def _resize_jpeg_if_needed(jpeg_bytes: bytes, *, max_width: int, quality: int) -
         return jpeg_bytes
 
 
+def _crop_jpeg_to_region(
+    jpeg_bytes: bytes,
+    region: tuple[int, int, int, int],
+    *,
+    src_size: tuple[int, int],
+    quality: int,
+) -> bytes | None:
+    """Crop a full-screen JPEG to `region` (in `src_size` coordinates) so privacy masks align."""
+    if not jpeg_bytes or Image is None:
+        return None
+    src_w, src_h = max(1, int(src_size[0])), max(1, int(src_size[1]))
+    rx, ry, rw, rh = region
+    if rw <= 0 or rh <= 0:
+        return None
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            iw, ih = im.size
+            if iw <= 0 or ih <= 0:
+                return None
+            sx = iw / float(src_w)
+            sy = ih / float(src_h)
+            x1 = max(0, min(iw - 1, int(round(rx * sx))))
+            y1 = max(0, min(ih - 1, int(round(ry * sy))))
+            x2 = max(x1 + 1, min(iw, int(round((rx + rw) * sx))))
+            y2 = max(y1 + 1, min(ih, int(round((ry + rh) * sy))))
+            cropped = im.convert("RGB").crop((x1, y1, x2, y2))
+        buf = io.BytesIO()
+        cropped.save(buf, format="JPEG", quality=max(10, min(95, int(quality))))
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _iter_safety_strings(step: Any) -> list[str]:
+    """Collect all user/model-supplied string parameters on an ActorStep for pre-submit safety checks."""
+    vals: list[str] = []
+
+    def _add(v: Any) -> None:
+        if isinstance(v, str):
+            if v.strip():
+                vals.append(v)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                _add(item)
+        elif isinstance(v, dict):
+            for dv in v.values():
+                _add(dv)
+
+    _add(getattr(step, "target", ""))
+    _add(getattr(step, "targets", ()))
+    for pair in getattr(step, "fields", ()) or ():
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            _add(pair[0])
+            _add(pair[1])
+    for pair in getattr(step, "drags", ()) or ():
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            _add(pair[0])
+            _add(pair[1])
+    _add(getattr(step, "drag_to", ""))
+    _add(getattr(step, "text", ""))
+    _add(getattr(step, "keys", ""))
+    _add(getattr(step, "trigger_keys", ""))
+    _add(getattr(step, "stop_keys", ""))
+    _add(getattr(step, "reacquire_label", ""))
+    _add(getattr(step, "cues", ()))
+    return vals
+
+
 def _downsample_for_motion(rgb: Any | None, jpeg_bytes: bytes) -> Any | None:
     if np is None:
         return None
@@ -901,13 +1234,13 @@ class LiveOmniSession:
         self.actor = actor
         self.config = config or LiveOmniConfig()
         self.audio_transcriber = audio_transcriber
+        self._owns_motor: bool = motor is None
         self.motor = motor if motor is not None else LiveMotorController(actor)
         self.visual_memory = visual_memory if visual_memory is not None else VisualMemoryBank()
         actor_safety = getattr(actor, "safety", None)
-        self._custom_safety_guard: ActionSafetyGuard | None = (
-            safety_guard if (safety_guard is not None and safety_guard is not actor_safety) else None
+        self.safety_guard: ActionSafetyGuard = (
+            safety_guard if safety_guard is not None else (actor_safety or ActionSafetyGuard())
         )
-        self.safety_guard = safety_guard if safety_guard is not None else (actor_safety or ActionSafetyGuard())
         self.region = region
         self.trace_fn = trace_fn
         self.adapter: LiveProtocolAdapter = _build_adapter(self.config.protocol)
@@ -933,6 +1266,12 @@ class LiveOmniSession:
     def abort(self) -> None:
         """Request immediate session termination and motor cleanup."""
         self._abort_event.set()
+
+    async def close(self) -> None:
+        """Close resources owned by this session (closes internally created motor controller)."""
+        if self._owns_motor:
+            with contextlib.suppress(Exception):
+                await self.motor.close("session_close")
 
     def _trace(self, event: str, **values: Any) -> None:
         if self.trace_fn is None:
@@ -964,6 +1303,7 @@ class LiveOmniSession:
         client = self.actor.client
         raw_rgb: Any | None = None
         raw_jpeg = b""
+        mask_region: tuple[int, int, int, int] | None = eff_region
 
         async with ctx:
             if eff_region is None and callable(getattr(client, "capture_raw", None)):
@@ -984,8 +1324,10 @@ class LiveOmniSession:
                     frame = await client.capture_region(
                         next_fid, 1, rx, ry, rw, rh, quality=self.config.jpeg_quality
                     )
+                    raw_jpeg = bytes(getattr(frame, "jpeg_bytes", b"") or b"")
                 else:
                     disp_w = int(getattr(client, "width", 0) or self.actor.display_size[0] or 1920)
+                    disp_h = int(getattr(client, "height", 0) or self.actor.display_size[1] or 1080)
                     scale = (
                         min(1.0, float(self.config.max_width) / float(disp_w))
                         if self.config.max_width > 0
@@ -994,33 +1336,37 @@ class LiveOmniSession:
                     frame = await client.capture(
                         next_fid, 1, scale=scale, quality=self.config.jpeg_quality, overlay_cursor=False
                     )
+                    raw_jpeg = bytes(getattr(frame, "jpeg_bytes", b"") or b"")
+                    if eff_region is not None:
+                        cropped = _crop_jpeg_to_region(
+                            raw_jpeg,
+                            eff_region,
+                            src_size=(disp_w, disp_h),
+                            quality=self.config.jpeg_quality,
+                        )
+                        if cropped is not None:
+                            raw_jpeg = cropped
+                        else:
+                            mask_region = None
                 raw_jpeg = _resize_jpeg_if_needed(
-                    bytes(getattr(frame, "jpeg_bytes", b"") or b""),
+                    raw_jpeg,
                     max_width=self.config.max_width,
                     quality=self.config.jpeg_quality,
                 )
 
-        masked_jpeg = self.actor._apply_privacy_mask(raw_jpeg, eff_region)
+        masked_jpeg = self.actor._apply_privacy_mask(raw_jpeg, mask_region)
         self._latest_masked_jpeg = masked_jpeg
         # If privacy masking altered the frame, derive motion thumbnail from the masked JPEG
         motion_src_rgb = raw_rgb if (raw_rgb is not None and masked_jpeg == raw_jpeg) else None
         small_rgb = _downsample_for_motion(motion_src_rgb, masked_jpeg)
         return masked_jpeg, small_rgb
 
-    async def _check_custom_safety(self, steps: list[Any]) -> dict[str, Any] | None:
-        guard = self._custom_safety_guard
+    async def _check_safety(self, steps: list[Any]) -> dict[str, Any] | None:
+        guard = self.safety_guard
         if guard is None:
             return None
         for step in steps:
-            labels: list[str] = []
-            if step.target:
-                labels.append(step.target)
-            labels.extend(step.targets)
-            labels.extend(k for k, _ in step.fields)
-            labels.extend(src for src, _ in step.drags)
-            if step.drag_to:
-                labels.append(step.drag_to)
-            for lbl in labels:
+            for lbl in _iter_safety_strings(step):
                 verdict = guard.inspect(target_label=lbl, action_type=step.kind)
                 if not verdict.safe:
                     allowed, final_v = await guard.gate(
@@ -1031,7 +1377,7 @@ class LiveOmniSession:
                     if not allowed:
                         return {
                             "ok": False,
-                            "status": "blocked_safety",
+                            "error": "blocked_safety",
                             "review_prompt": final_v.to_review_prompt(),
                         }
         return None
@@ -1052,7 +1398,9 @@ class LiveOmniSession:
         should_stop_done = False
 
         try:
-            if name == "act":
+            if "_raw_arguments" in args:
+                response = {"ok": False, "error": "invalid_json_arguments"}
+            elif name == "act":
                 raw_steps = args.get("steps")
                 if not isinstance(raw_steps, list) or not raw_steps:
                     response = {"ok": False, "error": "missing_or_empty_steps"}
@@ -1065,7 +1413,7 @@ class LiveOmniSession:
                         if not parsed_steps:
                             response = {"ok": False, "error": "no_valid_steps"}
                         else:
-                            blocked = await self._check_custom_safety(parsed_steps)
+                            blocked = await self._check_safety(parsed_steps)
                             if blocked is not None:
                                 response = blocked
                             else:
@@ -1207,7 +1555,13 @@ class LiveOmniSession:
                 recalled_keys = [it.key for it in self.visual_memory.select_items(req_keys)]
                 injected = False
                 if sheet_jpeg:
-                    await self._send_json(ws, self.adapter.encode_recall_sheet(sheet_jpeg, desc))
+                    for recall_msg in self.adapter.build_recall_messages(
+                        sheet_jpeg,
+                        desc,
+                        trigger_response=False,
+                        now_s=monotonic_s(),
+                    ):
+                        await self._send_json(ws, recall_msg)
                     self._recall_sheets_sent += 1
                     injected = True
                 response = {
@@ -1302,17 +1656,20 @@ class LiveOmniSession:
         audio_queue: asyncio.Queue[tuple[bytes, float]],
         session_stop: asyncio.Event,
         deadline_s: float,
+        duration_limit: float,
     ) -> tuple[str, str | None, int | None, bool]:
         """Run one connected WebSocket lifecycle.
 
         Returns `(outcome, error_msg, close_code, should_retry)` where outcome is one of:
         `"done"`, `"aborted"`, `"timeout"`, `"go_away"`, `"fatal_error"`, `"disconnected"`, `"setup_timeout"`.
         """
+        self.adapter.reset_connection_state()
         conn_stop = asyncio.Event()
         setup_ready = asyncio.Event()
         if not self.adapter.requires_setup_ack:
             setup_ready.set()
 
+        tool_queue: asyncio.Queue[_ToolCallEvent] = asyncio.Queue()
         inflight_tool_tasks: dict[str, asyncio.Task[Any]] = {}
         tracked_tasks: set[asyncio.Task[Any]] = set()
         fatal_outcome: list[tuple[str, str]] = []
@@ -1332,6 +1689,37 @@ class LiveOmniSession:
         except Exception as exc:
             return self._handle_close_exception(exc)
 
+        async def _tool_worker() -> None:
+            while not conn_stop.is_set() and not self._abort_event.is_set() and not session_stop.is_set():
+                try:
+                    ev = await asyncio.wait_for(tool_queue.get(), timeout=0.1)
+                except TimeoutError:
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                if ev.call_id and ev.call_id in self._cancelled_call_ids:
+                    continue
+                t = asyncio.create_task(
+                    self._execute_tool(ws, ev, session_stop, conn_stop),
+                    name=f"skydive-live-tool-{ev.name}",
+                )
+                if ev.call_id:
+                    inflight_tool_tasks[ev.call_id] = t
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    cur = asyncio.current_task()
+                    if cur is not None and cur.cancelling() > 0:
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(BaseException):
+                                await t
+                        raise
+                    continue
+                finally:
+                    if ev.call_id:
+                        inflight_tool_tasks.pop(ev.call_id, None)
+
         async def _reader_loop() -> None:
             nonlocal go_away_flag
             try:
@@ -1348,19 +1736,11 @@ class LiveOmniSession:
                         continue
 
                     for ev in self.adapter.parse_inbound(parsed):
+                        self.adapter.on_inbound_event(ev)
                         if isinstance(ev, _SetupCompleteEvent):
                             setup_ready.set()
                         elif isinstance(ev, _ToolCallEvent):
-                            t = asyncio.create_task(
-                                self._execute_tool(ws, ev, session_stop, conn_stop),
-                                name=f"skydive-live-tool-{ev.name}",
-                            )
-                            _track(t)
-                            if ev.call_id:
-                                inflight_tool_tasks[ev.call_id] = t
-                                t.add_done_callback(
-                                    lambda _t, _cid=ev.call_id: inflight_tool_tasks.pop(_cid, None)
-                                )
+                            tool_queue.put_nowait(ev)
                         elif isinstance(ev, _ToolCallCancelEvent):
                             ct = asyncio.create_task(
                                 self._handle_cancellation(ev.call_ids, inflight_tool_tasks),
@@ -1386,10 +1766,24 @@ class LiveOmniSession:
                 conn_stop.set()
 
         reader_task = asyncio.create_task(_reader_loop(), name="skydive-live-reader")
+        tool_worker_task = asyncio.create_task(_tool_worker(), name="skydive-live-tool-worker")
+
+        async def _stop_early_tasks() -> None:
+            conn_stop.set()
+            early_tasks = [reader_task, tool_worker_task, *list(tracked_tasks)]
+            for t in early_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*early_tasks, return_exceptions=True)
 
         # Wait for setupComplete when required (Gemini Live)
         if not setup_ready.is_set():
-            rem_setup = min(self.config.setup_timeout_s, max(0.05, deadline_s - monotonic_s()))
+            rem_deadline = deadline_s - monotonic_s()
+            if rem_deadline <= 0.0:
+                await _stop_early_tasks()
+                return ("timeout", f"Session exceeded max_duration_s={duration_limit}", None, False)
+            deadline_limited = rem_deadline <= self.config.setup_timeout_s
+            rem_setup = min(self.config.setup_timeout_s, rem_deadline)
             setup_waiter = asyncio.create_task(setup_ready.wait(), name="skydive-live-setup-wait")
             stop_waiter = asyncio.create_task(conn_stop.wait(), name="skydive-live-stop-wait")
             abort_waiter = asyncio.create_task(self._abort_event.wait(), name="skydive-live-abort-wait")
@@ -1406,8 +1800,7 @@ class LiveOmniSession:
                 await asyncio.gather(setup_waiter, stop_waiter, abort_waiter, return_exceptions=True)
 
             if not setup_ready.is_set():
-                reader_task.cancel()
-                await asyncio.gather(reader_task, return_exceptions=True)
+                await _stop_early_tasks()
                 if self._abort_event.is_set():
                     return ("aborted", None, None, False)
                 if fatal_outcome:
@@ -1416,6 +1809,8 @@ class LiveOmniSession:
                 if close_exc_holder:
                     return self._handle_close_exception(close_exc_holder[0])
                 if not done_set:
+                    if deadline_limited or monotonic_s() >= deadline_s:
+                        return ("timeout", f"Session exceeded max_duration_s={duration_limit}", None, False)
                     return (
                         "setup_timeout",
                         f"Timed out waiting for setupComplete after {self.config.setup_timeout_s}s",
@@ -1429,12 +1824,10 @@ class LiveOmniSession:
             for post_msg in self.adapter.build_post_setup_messages(goal):
                 await self._send_json(ws, post_msg)
         except asyncio.CancelledError:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
+            await _stop_early_tasks()
             raise
         except Exception as exc:
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
+            await _stop_early_tasks()
             return self._handle_close_exception(exc)
 
         async def _video_pump() -> None:
@@ -1457,13 +1850,21 @@ class LiveOmniSession:
 
                 now = monotonic_s()
                 delta = _compute_motion_delta(prev_small, cur_small)
+                significant_delta = (not first_frame) and (delta > self.config.motion_threshold)
                 should_send = first_frame or (
-                    delta > self.config.motion_threshold and (now - last_send_s) >= active_iv * 0.9
+                    significant_delta and (now - last_send_s) >= active_iv * 0.9
                 ) or ((now - last_send_s) >= static_iv * 0.95)
 
                 if should_send and jpeg:
                     try:
-                        await self._send_json(ws, self.adapter.encode_video_frame(jpeg))
+                        out_msgs = self.adapter.build_video_messages(
+                            jpeg,
+                            is_first=first_frame,
+                            significant_delta=significant_delta,
+                            now_s=now,
+                        )
+                        for out_msg in out_msgs:
+                            await self._send_json(ws, out_msg)
                         self._frames_sent += 1
                         last_send_s = now
                         prev_small = cur_small
@@ -1475,10 +1876,11 @@ class LiveOmniSession:
                         conn_stop.set()
                         return
 
-                sleep_s = max(0.01, min(poll_iv, deadline_s - monotonic_s()))
-                if sleep_s <= 0.0:
+                rem_deadline = deadline_s - monotonic_s()
+                if rem_deadline <= 0.0:
                     conn_stop.set()
                     return
+                sleep_s = min(poll_iv, rem_deadline)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(conn_stop.wait(), timeout=sleep_s)
 
@@ -1528,9 +1930,14 @@ class LiveOmniSession:
                     wt.cancel()
             await asyncio.gather(*wait_tasks, return_exceptions=True)
 
-            # Cancel pumps, reader, and any in-flight tool tasks cleanly
+            # Cancel pumps, reader, tool worker, and any in-flight tool tasks cleanly
             conn_stop.set()
-            to_cancel: list[asyncio.Task[Any]] = [video_task, reader_task, *list(tracked_tasks)]
+            to_cancel: list[asyncio.Task[Any]] = [
+                video_task,
+                reader_task,
+                tool_worker_task,
+                *list(tracked_tasks),
+            ]
             if audio_task is not None:
                 to_cancel.append(audio_task)
             for t in to_cancel:
@@ -1548,7 +1955,7 @@ class LiveOmniSession:
         if go_away_flag:
             return ("go_away", "Server requested goAway reconnect", 1012, True)
         if timed_out or monotonic_s() >= deadline_s:
-            return ("timeout", f"Session exceeded max_duration_s={self.config.max_duration_s}", None, False)
+            return ("timeout", f"Session exceeded max_duration_s={duration_limit}", None, False)
         if close_exc_holder:
             return self._handle_close_exception(close_exc_holder[0])
         return self._handle_ws_eof(ws, default_reason="WebSocket connection closed")
@@ -1586,12 +1993,14 @@ class LiveOmniSession:
 
         t_start = monotonic_s()
         duration_limit = float(self.config.max_duration_s if max_duration_s is None else max_duration_s)
-        deadline_s = t_start + max(0.05, duration_limit)
+        deadline_s = t_start + max(0.0, duration_limit)
         sys_prompt = system_instruction if system_instruction is not None else LIVE_SYSTEM_PROMPT
+        self._secrets = self.config._secret_values()
         spec = self.adapter.build_connect_spec(self.config)
 
         # Reset per-run state
         self._abort_event.clear()
+        self._latest_masked_jpeg = b""
         self._frames_sent = 0
         self._audio_chunks_sent = 0
         self._audio_chunks_dropped = 0
@@ -1637,6 +2046,7 @@ class LiveOmniSession:
 
         parsed_host = (urlsplit(spec.url).hostname or "").lower()
         is_loopback = parsed_host in ("127.0.0.1", "localhost", "::1")
+        connect_params = _ws_connect_params(ws_mod.connect)
 
         try:
             while not self._abort_event.is_set() and not self._done:
@@ -1662,16 +2072,55 @@ class LiveOmniSession:
 
                 connect_kwargs: dict[str, Any] = {
                     "additional_headers": spec.headers or None,
-                    "open_timeout": min(self.config.setup_timeout_s, max(0.5, remaining_s)),
+                    "open_timeout": min(self.config.setup_timeout_s, remaining_s),
                     "max_size": 8 * 1024 * 1024,
                 }
-                if is_loopback:
+                if "close_timeout" in connect_params:
+                    connect_kwargs["close_timeout"] = 1.0
+                if is_loopback and "proxy" in connect_params:
                     connect_kwargs["proxy"] = None
 
                 ws = None
+
+                async def _do_connect(_kwargs: dict[str, Any] = connect_kwargs) -> Any:
+                    return await ws_mod.connect(spec.url, **_kwargs)
+
+                connect_task = asyncio.create_task(
+                    _do_connect(),
+                    name="skydive-live-connect",
+                )
+                abort_waiter = asyncio.create_task(
+                    self._abort_event.wait(),
+                    name="skydive-live-connect-abort",
+                )
                 try:
-                    ws = await ws_mod.connect(spec.url, **connect_kwargs)
+                    done_c, _ = await asyncio.wait(
+                        {connect_task, abort_waiter},
+                        timeout=remaining_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if connect_task in done_c:
+                        ws = connect_task.result()
+                    else:
+                        connect_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            late_ws = await connect_task
+                            if late_ws is not None:
+                                await _close_ws_bounded(late_ws, timeout=0.5)
+                        if self._abort_event.is_set():
+                            stop_reason = "aborted"
+                            error_msg = None
+                        else:
+                            stop_reason = "timeout"
+                            error_msg = f"Session exceeded max_duration_s={duration_limit}"
+                        break
                 except asyncio.CancelledError:
+                    if not connect_task.done():
+                        connect_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        late_ws = await connect_task
+                        if late_ws is not None:
+                            await _close_ws_bounded(late_ws, timeout=0.5)
                     raise
                 except Exception as exc:
                     http_status = _extract_http_status(exc)
@@ -1735,8 +2184,16 @@ class LiveOmniSession:
                         with contextlib.suppress(TimeoutError):
                             await asyncio.wait_for(self._abort_event.wait(), timeout=backoff)
                     continue
+                finally:
+                    if not abort_waiter.done():
+                        abort_waiter.cancel()
+                    await asyncio.gather(abort_waiter, return_exceptions=True)
 
                 self._active_ws = ws
+                outcome = "error"
+                conn_err: str | None = None
+                close_code: int | None = None
+                should_retry = False
                 try:
                     outcome, conn_err, close_code, should_retry = await self._run_connection(
                         ws,
@@ -1745,19 +2202,20 @@ class LiveOmniSession:
                         audio_queue=audio_queue,
                         session_stop=session_stop,
                         deadline_s=deadline_s,
+                        duration_limit=duration_limit,
                     )
                 finally:
                     self._active_ws = None
-                    with contextlib.suppress(Exception):
-                        await ws.close()
+                    # Always interrupt & release active motor holds BEFORE waiting on WS close
+                    if outcome != "done":
+                        with contextlib.suppress(Exception):
+                            await self.motor.interrupt(f"live_{outcome}")
+                    await _close_ws_bounded(ws, timeout=1.0)
 
                 if outcome == "done":
                     stop_reason = "done"
                     error_msg = None
                     break
-
-                # Immediately interrupt & release any active motor hold on disconnect/goAway/error
-                await self.motor.interrupt(f"live_{outcome}")
 
                 can_retry = (
                     should_retry
@@ -1793,12 +2251,11 @@ class LiveOmniSession:
                 if callable(unsub):
                     with contextlib.suppress(Exception):
                         unsub(pcm_cb)
-            if self._active_ws is not None:
-                with contextlib.suppress(Exception):
-                    await self._active_ws.close()
-                self._active_ws = None
             with contextlib.suppress(Exception):
-                await self.motor.close("session_finally")
+                await self.motor.interrupt("session_finally")
+            if self._active_ws is not None:
+                await _close_ws_bounded(self._active_ws, timeout=1.0)
+                self._active_ws = None
             self.actor._active_goal = prev_goal
 
         elapsed_s = round(max(0.0, monotonic_s() - t_start), 4)

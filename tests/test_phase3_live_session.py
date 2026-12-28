@@ -4,9 +4,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import builtins
+import functools
+import hashlib
 import http
 import io
 import json
+import struct
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -16,7 +20,7 @@ import pytest
 import websockets
 from PIL import Image, ImageDraw
 
-from skydive.fast_actor import FastActor
+from skydive.fast_actor import ActorStep, FastActor
 from skydive.live_runtime import LiveMotorController
 from skydive.live_session import (
     GeminiLiveAdapter,
@@ -189,15 +193,20 @@ async def test_gemini_live_loopback_streams_video_and_pcm_and_executes_barge_in_
             async for raw in ws:
                 msg = json.loads(raw)
                 if "realtimeInput" in msg:
-                    for ch in msg["realtimeInput"].get("mediaChunks", []):
-                        mime = str(ch.get("mimeType") or "")
-                        data = base64.b64decode(ch["data"])
-                        if mime.startswith("image/jpeg"):
-                            server_state["video_jpegs"].append(data)
-                            got_video.set()
-                        elif mime.startswith("audio/pcm"):
-                            server_state["audio_chunks"].append((mime, data))
-                            got_audio.set()
+                    ri = msg["realtimeInput"]
+                    assert "mediaChunks" not in ri, "Deprecated mediaChunks must not be emitted"
+                    if "video" in ri:
+                        vid = ri["video"]
+                        mime = str(vid.get("mimeType") or "")
+                        assert mime.startswith("image/jpeg")
+                        server_state["video_jpegs"].append(base64.b64decode(vid["data"]))
+                        got_video.set()
+                    if "audio" in ri:
+                        aud = ri["audio"]
+                        mime = str(aud.get("mimeType") or "")
+                        assert mime.startswith("audio/pcm")
+                        server_state["audio_chunks"].append((mime, base64.b64decode(aud["data"])))
+                        got_audio.set()
                 elif "toolResponse" in msg:
                     for fr in msg["toolResponse"].get("functionResponses", []):
                         cid = str(fr.get("id") or "")
@@ -321,9 +330,11 @@ async def test_gemini_live_loopback_streams_video_and_pcm_and_executes_barge_in_
     assert result.reconnects == 0
     assert result.error is None
 
-    # Verify setup message & tool declarations
+    # Verify setup message, model-aware responseModalities & complete tool declarations
     setup = server_state["setup_msg"]["setup"]
-    decl_names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
+    assert setup["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert "outputAudioTranscription" not in setup
+    decls = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
     assert {
         "act",
         "stop_current_action",
@@ -332,7 +343,34 @@ async def test_gemini_live_loopback_streams_video_and_pcm_and_executes_barge_in_
         "memory_pin_crop",
         "memory_recall",
         "done",
-    }.issubset(decl_names)
+    }.issubset(decls.keys())
+    step_props = set(decls["act"]["parameters"]["properties"]["steps"]["items"]["properties"].keys())
+    assert {
+        "fields",
+        "drags",
+        "cues",
+        "color",
+        "trigger_color",
+        "threshold",
+        "baseline_mode",
+        "sample_notes",
+        "transpose",
+        "reset_on_pause_ms",
+        "on_beat",
+        "addressee",
+        "stop_keys",
+        "interval_ms",
+        "drag_duration_ms",
+        "start_xy",
+        "button",
+        "click_count",
+        "reacquire_label",
+        "lead_ms",
+        "watch_box",
+        "trigger_keys",
+        "track_timeout_ms",
+        "path",
+    }.issubset(step_props)
 
     # Verify valid JPEG + exact PCM16 streamed
     with Image.open(io.BytesIO(server_state["video_jpegs"][0])) as im:
@@ -387,7 +425,9 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
         "headers": {},
         "session_update": None,
         "audio_events": 0,
+        "audio_decoded_lens": [],
         "image_events": 0,
+        "image_item_ids": [],
         "tool_outputs": [],
         "response_creates": 0,
     }
@@ -399,6 +439,7 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
         got_setup = asyncio.Event()
         got_audio = asyncio.Event()
         got_image = asyncio.Event()
+        got_initial_response_create = asyncio.Event()
         got_tool_output = asyncio.Event()
 
         async def _reader() -> None:
@@ -409,7 +450,8 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
                     server_state["session_update"] = msg
                     got_setup.set()
                 elif mtype == "input_audio_buffer.append":
-                    assert base64.b64decode(msg["audio"]) == pcm_payload
+                    decoded = base64.b64decode(msg["audio"])
+                    server_state["audio_decoded_lens"].append(len(decoded))
                     server_state["audio_events"] += 1
                     got_audio.set()
                 elif mtype == "conversation.item.create":
@@ -423,9 +465,11 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
                                 "data:image/jpeg;base64,"
                             ):
                                 server_state["image_events"] += 1
+                                server_state["image_item_ids"].append(item.get("id"))
                                 got_image.set()
                 elif mtype == "response.create":
                     server_state["response_creates"] += 1
+                    got_initial_response_create.set()
 
         reader_task = asyncio.create_task(_reader())
         try:
@@ -436,6 +480,7 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
 
             await asyncio.wait_for(got_audio.wait(), timeout=2.0)
             await asyncio.wait_for(got_image.wait(), timeout=2.0)
+            await asyncio.wait_for(got_initial_response_create.wait(), timeout=2.0)
 
             # Dispatch hold_and_track via OpenAI Realtime function_call_arguments.done
             await ws.send(
@@ -493,7 +538,11 @@ async def test_openai_realtime_loopback_protocol_and_clean_disconnect_release():
     assert server_state["headers"].get("openai-beta") == "realtime=v1"
     assert server_state["session_update"]["session"]["input_audio_format"] == "pcm16"
     assert server_state["tool_outputs"][0]["call_id"] == "fc_hold_1"
-    assert server_state["response_creates"] >= 1
+    assert server_state["response_creates"] >= 2
+    assert all(isinstance(iid, str) and iid for iid in server_state["image_item_ids"])
+    # 16 kHz -> 24 kHz resampling produces exact 1.5x byte length (640 -> 960 bytes)
+    assert server_state["audio_decoded_lens"]
+    assert all(blen == int(len(pcm_payload) * 1.5) for blen in server_state["audio_decoded_lens"])
 
     # Verify button("left", False) AND release_all() ran cleanly with zero stuck inputs
     btn_events = [ev[2] for ev in seat.events if ev[1] == "button"]
@@ -669,10 +718,12 @@ async def test_live_session_memory_pin_crop_and_recall_and_privacy_mask():
             async for raw in ws:
                 msg = json.loads(raw)
                 if "realtimeInput" in msg:
-                    for ch in msg["realtimeInput"].get("mediaChunks", []):
-                        if str(ch.get("mimeType", "")).startswith("image/jpeg"):
-                            server_state["video_jpegs"].append(base64.b64decode(ch["data"]))
-                            got_video.set()
+                    ri = msg["realtimeInput"]
+                    assert "mediaChunks" not in ri
+                    vid = ri.get("video")
+                    if isinstance(vid, dict) and str(vid.get("mimeType", "")).startswith("image/jpeg"):
+                        server_state["video_jpegs"].append(base64.b64decode(vid["data"]))
+                        got_video.set()
                 elif "clientContent" in msg:
                     for turn in msg["clientContent"].get("turns", []):
                         for part in turn.get("parts", []):
@@ -971,19 +1022,77 @@ async def test_lazy_websockets_import_raises_helpful_error(monkeypatch: pytest.M
 
 
 def test_adapters_build_default_endpoints_and_scrub_keys():
-    """Adapters construct default endpoints cleanly without exposing API keys in sanitized URLs."""
+    """Adapters construct default endpoints cleanly, respect model-aware modalities, resample 16->24kHz, and scrub keys."""
     g_cfg = LiveOmniConfig(protocol="gemini_live", api_key="SECRET_GEMINI_KEY")
-    g_spec = GeminiLiveAdapter().build_connect_spec(g_cfg)
+    g_adapter = GeminiLiveAdapter()
+    g_spec = g_adapter.build_connect_spec(g_cfg)
     assert "generativelanguage.googleapis.com" in g_spec.url
     assert "SECRET_GEMINI_KEY" in g_spec.url
     assert "SECRET_GEMINI_KEY" not in g_spec.sanitized_url
 
+    # Query param parsing: ?monkey=1 does not trick key= detection; ?key=preset is preserved
+    g_monkey = g_adapter.build_connect_spec(
+        LiveOmniConfig(
+            protocol="gemini_live",
+            url="wss://generativelanguage.googleapis.com/ws/test?monkey=1",
+            api_key="SECRET_GEMINI_KEY",
+        )
+    )
+    assert "&key=SECRET_GEMINI_KEY" in g_monkey.url
+    g_preset = g_adapter.build_connect_spec(
+        LiveOmniConfig(
+            protocol="gemini_live",
+            url="wss://generativelanguage.googleapis.com/ws/test?key=ALREADY",
+            api_key="SECRET_GEMINI_KEY",
+        )
+    )
+    assert "SECRET_GEMINI_KEY" not in g_preset.url
+
+    # Model-aware responseModalities default & override
+    setup_native = g_adapter.build_setup_messages("g", "sys", g_cfg)[0]["setup"]
+    assert setup_native["generationConfig"]["responseModalities"] == ["AUDIO"]
+    assert setup_native["outputAudioTranscription"] == {}
+
+    setup_text_model = g_adapter.build_setup_messages(
+        "g", "sys", LiveOmniConfig(protocol="gemini_live", model="gemini-2.0-flash-live-001")
+    )[0]["setup"]
+    assert setup_text_model["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert "outputAudioTranscription" not in setup_text_model
+
+    setup_override = g_adapter.build_setup_messages(
+        "g",
+        "sys",
+        LiveOmniConfig(
+            protocol="gemini_live",
+            model="gemini-2.5-flash-native-audio-preview-09-2025",
+            response_modalities=("TEXT",),
+        ),
+    )[0]["setup"]
+    assert setup_override["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert "outputAudioTranscription" not in setup_override
+
+    # Secret header scrubbing includes 'secret'
+    cfg_sec = LiveOmniConfig(extra_headers={"X-Client-Secret": "super-secret-hdr-123"})
+    assert "super-secret-hdr-123" in cfg_sec._secret_values()
+
+    # OpenAI adapter endpoints and 16 kHz -> 24 kHz linear PCM resampling
     o_cfg = LiveOmniConfig(protocol="openai_realtime", api_key="SECRET_OPENAI_KEY")
-    o_spec = OpenAIRealtimeAdapter().build_connect_spec(o_cfg)
+    o_adapter = OpenAIRealtimeAdapter()
+    o_spec = o_adapter.build_connect_spec(o_cfg)
     assert "api.openai.com/v1/realtime" in o_spec.url
     assert o_spec.headers.get("Authorization") == "Bearer SECRET_OPENAI_KEY"
     assert o_spec.headers.get("OpenAI-Beta") == "realtime=v1"
     assert "SECRET_OPENAI_KEY" not in o_spec.sanitized_url
+
+    ramp_16k = struct.pack("<320h", *[i * 10 for i in range(320)])
+    enc_24k = o_adapter.encode_audio_chunk(ramp_16k, 16000)
+    raw_24k = base64.b64decode(enc_24k["audio"])
+    assert len(raw_24k) == 960  # exact 1.5x bytes (480 samples)
+    samples_24k = np.frombuffer(raw_24k, dtype="<i2")
+    assert samples_24k[0] == 0 and samples_24k[-1] >= 3180
+    # 24 kHz passthrough unchanged
+    enc_pass = o_adapter.encode_audio_chunk(raw_24k, 24000)
+    assert base64.b64decode(enc_pass["audio"]) == raw_24k
     assert LiveMotorController is not None
 
 
@@ -1079,3 +1188,656 @@ async def test_stop_current_action_tool_and_normal_close_quota_reason():
     assert res.reconnects == 0
     assert res.elapsed_s < 1.0
     assert seat.total_held_buttons() == 0
+
+
+
+@pytest.mark.asyncio
+async def test_openai_realtime_response_create_cadence_and_bounded_image_context():
+    """OpenAI Realtime emits response.create after first frame & idle deltas, and bounds retained image items."""
+    seat = _InstrumentedSeat(frame_delay_s=0.002)
+    actor = FastActor(seat)
+
+    def _set_seat_frame(color: tuple[int, int, int]) -> None:
+        im = Image.new("RGB", (seat.width, seat.height), color)
+        seat._rgb = np.asarray(im, dtype=np.uint8)
+        seat._jpeg = _encode_jpeg(seat._rgb)
+
+    _set_seat_frame((20, 20, 20))
+
+    active_frame_ids: set[str] = set()
+    active_recall_ids: set[str] = set()
+    deleted_ids: list[str] = []
+    max_concurrent_frames = 0
+    max_concurrent_recalls = 0
+    response_creates = 0
+    frame_events: list[asyncio.Event] = [asyncio.Event() for _ in range(7)]
+    frame_idx = 0
+    resp_create_events: list[asyncio.Event] = [asyncio.Event() for _ in range(6)]
+    rc_idx = 0
+    tool_outputs: dict[str, dict[str, Any]] = {}
+    tool_ev: dict[str, asyncio.Event] = {}
+
+    async def _handler(ws: Any) -> None:
+        nonlocal max_concurrent_frames, max_concurrent_recalls, response_creates, frame_idx, rc_idx
+
+        async def _reader() -> None:
+            nonlocal max_concurrent_frames, max_concurrent_recalls, response_creates, frame_idx, rc_idx
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "conversation.item.create":
+                    item = msg.get("item", {})
+                    iid = str(item.get("id") or "")
+                    if item.get("type") == "function_call_output":
+                        cid = str(item.get("call_id") or "")
+                        tool_outputs[cid] = json.loads(item.get("output") or "{}")
+                        if cid in tool_ev:
+                            tool_ev[cid].set()
+                    elif item.get("type") == "message":
+                        has_img = any(p.get("type") == "input_image" for p in item.get("content", []))
+                        if has_img and iid.startswith("img_f_"):
+                            active_frame_ids.add(iid)
+                            max_concurrent_frames = max(max_concurrent_frames, len(active_frame_ids))
+                            if frame_idx < len(frame_events):
+                                frame_events[frame_idx].set()
+                            frame_idx += 1
+                        elif has_img and iid.startswith("img_r_"):
+                            active_recall_ids.add(iid)
+                            max_concurrent_recalls = max(max_concurrent_recalls, len(active_recall_ids))
+                elif mtype == "conversation.item.delete":
+                    del_id = str(msg.get("item_id") or "")
+                    deleted_ids.append(del_id)
+                    active_frame_ids.discard(del_id)
+                    active_recall_ids.discard(del_id)
+                elif mtype == "response.create":
+                    response_creates += 1
+                    if rc_idx < len(resp_create_events):
+                        resp_create_events[rc_idx].set()
+                    rc_idx += 1
+
+        rt = asyncio.create_task(_reader())
+        try:
+            # 1) First frame immediately triggers response.create (silent visual task)
+            await asyncio.wait_for(frame_events[0].wait(), timeout=2.0)
+            await asyncio.wait_for(resp_create_events[0].wait(), timeout=2.0)
+            assert response_creates == 1
+
+            # 2) While response is in-flight, visual deltas send frames WITHOUT duplicate response.create
+            await ws.send(json.dumps({"type": "response.created", "response": {"id": "r1"}}))
+            _set_seat_frame((230, 40, 40))
+            await asyncio.wait_for(frame_events[1].wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            assert response_creates == 1, "Must not emit response.create while response_in_flight"
+
+            # 3) Server finishes response -> significant visual delta triggers a new response.create
+            await ws.send(json.dumps({"type": "response.done", "response": {"id": "r1"}}))
+            await asyncio.sleep(0.16)
+            _set_seat_frame((40, 230, 40))
+            await asyncio.wait_for(frame_events[2].wait(), timeout=2.0)
+            await asyncio.wait_for(resp_create_events[1].wait(), timeout=2.0)
+            assert response_creates == 2
+
+            # 4) Send additional frames so total >= 6 -> verify conversation.item.delete bounds to <= 4
+            colors = [(40, 40, 230), (230, 230, 40), (230, 40, 230), (40, 230, 230)]
+            for idx, col in enumerate(colors, start=3):
+                _set_seat_frame(col)
+                await asyncio.wait_for(frame_events[idx].wait(), timeout=2.0)
+
+            # 5) Pin a crop and recall twice -> second recall deletes first recall item ID
+            async def _oa_call(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                tool_ev[cid] = asyncio.Event()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "call_id": cid,
+                            "name": name,
+                            "arguments": json.dumps(args),
+                        }
+                    )
+                )
+                await asyncio.wait_for(tool_ev[cid].wait(), timeout=2.0)
+                return tool_outputs[cid]
+
+            r_pin = await _oa_call("oa_pin", "memory_pin_crop", {"key": "k1", "box": [0, 0, 500, 500], "note": "c"})
+            assert r_pin["ok"] is True
+            r_rec1 = await _oa_call("oa_rec1", "memory_recall", {"keys": ["k1"]})
+            assert r_rec1["ok"] is True and r_rec1["injected"] is True
+            r_rec2 = await _oa_call("oa_rec2", "memory_recall", {"keys": ["k1"]})
+            assert r_rec2["ok"] is True and r_rec2["injected"] is True
+
+            await _oa_call("oa_done", "done", {"summary": "bounded context ok"})
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(
+            protocol="openai_realtime",
+            url=_server_url(server),
+            fps_static=4.0,
+            fps_active=20.0,
+            motion_threshold=0.05,
+            max_duration_s=10.0,
+        )
+        session = LiveOmniSession(actor, cfg)
+        assert isinstance(session.adapter, OpenAIRealtimeAdapter)
+        session.adapter.response_create_min_interval_s = 0.12
+        result = await session.run("Observe screen updates")
+
+    assert result.ok is True and result.done is True
+    assert max_concurrent_frames <= 4
+    assert max_concurrent_recalls <= 1
+    assert any(d.startswith("img_f_") for d in deleted_ids)
+    assert any(d.startswith("img_r_") for d in deleted_ids)
+
+
+@pytest.mark.asyncio
+async def test_cross_thread_pcm_delivery_from_os_thread():
+    """PCM chunks delivered from a real OS threading.Thread arrive cleanly over Gemini Live WS."""
+    seat = _InstrumentedSeat(frame_delay_s=0.004)
+    actor = FastActor(seat)
+    audio = _FakeAudioTranscriber()
+    chunks_to_send = [struct.pack("<160h", *[(i + c * 10) for i in range(160)]) for c in range(4)]
+    received_pcm: list[bytes] = []
+
+    async def _handler(ws: Any) -> None:
+        await asyncio.wait_for(ws.recv(), timeout=2.0)  # setup
+        await ws.send(json.dumps({"setupComplete": {}}))
+
+        got_all = asyncio.Event()
+        got_done = asyncio.Event()
+
+        async def _reader() -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if "realtimeInput" in msg and "audio" in msg["realtimeInput"]:
+                    received_pcm.append(base64.b64decode(msg["realtimeInput"]["audio"]["data"]))
+                    if len(received_pcm) >= len(chunks_to_send):
+                        got_all.set()
+                elif "toolResponse" in msg:
+                    for fr in msg["toolResponse"].get("functionResponses", []):
+                        if fr.get("id") == "done-thread":
+                            got_done.set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            def _os_audio_thread() -> None:
+                for ch in chunks_to_send:
+                    audio.push_pcm(ch)
+                    time.sleep(0.01)
+
+            t = threading.Thread(target=_os_audio_thread, daemon=True)
+            t.start()
+            await asyncio.wait_for(got_all.wait(), timeout=2.0)
+            t.join(timeout=1.0)
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": "done-thread", "name": "done", "args": {"summary": "audio thread ok"}}
+                            ]
+                        }
+                    }
+                )
+            )
+            await asyncio.wait_for(got_done.wait(), timeout=2.0)
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(protocol="gemini_live", url=_server_url(server), max_duration_s=10.0)
+        res = await LiveOmniSession(actor, cfg, audio_transcriber=audio).run("Stream audio from OS thread")
+
+    assert res.ok is True and res.done is True
+    assert received_pcm == chunks_to_send
+
+
+@pytest.mark.asyncio
+async def test_safety_guard_blocks_act_without_interrupting_safe_active_job():
+    """Pre-submit ActionSafetyGuard blocks destructive act calls without interrupting an active safe job."""
+    seat = _InstrumentedSeat(frame_delay_s=0.004)
+    actor = FastActor(seat)
+    tool_resps: dict[str, dict[str, Any]] = {}
+    resp_evs: dict[str, asyncio.Event] = {}
+
+    async def _handler(ws: Any) -> None:
+        await asyncio.wait_for(ws.recv(), timeout=2.0)
+        await ws.send(json.dumps({"setupComplete": {}}))
+
+        async def _reader() -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if "toolResponse" in msg:
+                    for fr in msg["toolResponse"].get("functionResponses", []):
+                        cid = str(fr.get("id") or "")
+                        tool_resps[cid] = fr["response"]
+                        if cid in resp_evs:
+                            resp_evs[cid].set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            async def _call(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                resp_evs[cid] = asyncio.Event()
+                await ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": cid, "name": name, "args": args}]}}))
+                await asyncio.wait_for(resp_evs[cid].wait(), timeout=2.0)
+                return tool_resps[cid]
+
+            # Start safe hold_and_track job
+            r_hold = await _call(
+                "safe-hold",
+                "act",
+                {"steps": [{"kind": "hold_and_track", "target": "@xy:500,500", "track_timeout_ms": 5000}]},
+            )
+            assert r_hold["ok"] is True
+            await asyncio.wait_for(seat.first_button_down.wait(), timeout=1.0)
+            assert seat.total_held_buttons() == 1
+
+            # Attempt destructive click (target), destructive fill_many value, and destructive cue
+            r_blk_target = await _call(
+                "blk-target",
+                "act",
+                {"steps": [{"kind": "click", "target": "Delete Account"}], "replace": True},
+            )
+            assert r_blk_target["ok"] is False
+            assert r_blk_target["error"] == "blocked_safety"
+            assert r_blk_target["review_prompt"]["status"] == "review_required"
+            assert seat.total_held_buttons() == 1, "Blocked act must NOT interrupt running safe job"
+
+            r_blk_field = await _call(
+                "blk-field",
+                "act",
+                {"steps": [{"kind": "fill_many", "fields": [["Command", "wipe disk"]]}], "replace": True},
+            )
+            assert r_blk_field["ok"] is False and r_blk_field["error"] == "blocked_safety"
+            assert seat.total_held_buttons() == 1
+
+            r_blk_cue = await _call(
+                "blk-cue",
+                "act",
+                {
+                    "steps": [
+                        {
+                            "kind": "watch_trigger",
+                            "cues": [{"watch_box": [10, 10, 50, 50], "target": "Confirm Order"}],
+                        }
+                    ],
+                    "replace": True,
+                },
+            )
+            assert r_blk_cue["ok"] is False and r_blk_cue["error"] == "blocked_safety"
+            assert seat.total_held_buttons() == 1
+
+            await _call("done-safe", "done", {"summary": "safety preserved active hold"})
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(protocol="gemini_live", url=_server_url(server), max_duration_s=10.0)
+        # Default actor.safety guard (no custom safety_guard passed) must be enforced pre-submit!
+        session = LiveOmniSession(actor, cfg)
+        res = await session.run("Hold safely and refuse destructive clicks")
+
+    assert res.ok is True and res.done is True
+    assert seat.total_held_buttons() == 0
+    assert not seat.had_negative_balance
+
+
+@pytest.mark.asyncio
+async def test_malformed_json_tool_arguments_rejected_cleanly():
+    """Malformed JSON tool arguments on done and act return invalid_json_arguments without executing."""
+    seat = _InstrumentedSeat(frame_delay_s=0.002)
+    actor = FastActor(seat)
+    tool_outputs: dict[str, dict[str, Any]] = {}
+    tool_evs: dict[str, asyncio.Event] = {}
+
+    async def _handler(ws: Any) -> None:
+        async def _reader() -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "conversation.item.create":
+                    item = msg.get("item", {})
+                    if item.get("type") == "function_call_output":
+                        cid = str(item.get("call_id") or "")
+                        tool_outputs[cid] = json.loads(item.get("output") or "{}")
+                        if cid in tool_evs:
+                            tool_evs[cid].set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            async def _send_raw_fc(cid: str, name: str, raw_args: str) -> dict[str, Any]:
+                tool_evs[cid] = asyncio.Event()
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "call_id": cid,
+                            "name": name,
+                            "arguments": raw_args,
+                        }
+                    )
+                )
+                await asyncio.wait_for(tool_evs[cid].wait(), timeout=2.0)
+                return tool_outputs[cid]
+
+            r_bad_done = await _send_raw_fc("bad-done", "done", "{not valid json")
+            assert r_bad_done == {"ok": False, "error": "invalid_json_arguments"}
+
+            r_bad_act = await _send_raw_fc("bad-act", "act", "[broken")
+            assert r_bad_act == {"ok": False, "error": "invalid_json_arguments"}
+            assert seat.events == [], "Malformed act must not dispatch motor inputs"
+
+            r_ok_done = await _send_raw_fc("good-done", "done", json.dumps({"summary": "clean finish"}))
+            assert r_ok_done["ok"] is True and r_ok_done["done"] is True
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(protocol="openai_realtime", url=_server_url(server), max_duration_s=10.0)
+        res = await LiveOmniSession(actor, cfg).run("Reject bad JSON arguments")
+
+    assert res.ok is True and res.done is True
+    assert res.summary == "clean finish"
+
+
+@pytest.mark.asyncio
+async def test_caller_owned_motor_survives_run_and_session_reusable():
+    """Caller-owned LiveMotorController stays open after run() & close(); owned session is reusable across runs."""
+    seat = _InstrumentedSeat(frame_delay_s=0.002)
+    actor = FastActor(seat)
+    run_counter = 0
+
+    async def _handler(ws: Any) -> None:
+        nonlocal run_counter
+        run_counter += 1
+        cur = run_counter
+        await asyncio.wait_for(ws.recv(), timeout=2.0)  # setup
+        await ws.send(json.dumps({"setupComplete": {}}))
+        resp_evs: dict[str, asyncio.Event] = {}
+
+        async def _reader() -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if "toolResponse" in msg:
+                    for fr in msg["toolResponse"].get("functionResponses", []):
+                        cid = str(fr.get("id") or "")
+                        if cid in resp_evs:
+                            resp_evs[cid].set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            resp_evs[f"act-{cur}"] = asyncio.Event()
+            await ws.send(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {
+                                    "id": f"act-{cur}",
+                                    "name": "act",
+                                    "args": {"steps": [{"kind": "click", "target": "@xy:500,500"}]},
+                                }
+                            ]
+                        }
+                    }
+                )
+            )
+            await asyncio.wait_for(resp_evs[f"act-{cur}"].wait(), timeout=2.0)
+            await asyncio.sleep(0.03)
+
+            resp_evs[f"done-{cur}"] = asyncio.Event()
+            await ws.send(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {"id": f"done-{cur}", "name": "done", "args": {"summary": f"run {cur} ok"}}
+                            ]
+                        }
+                    }
+                )
+            )
+            await asyncio.wait_for(resp_evs[f"done-{cur}"].wait(), timeout=2.0)
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(protocol="gemini_live", url=_server_url(server), max_duration_s=10.0)
+
+        # Part A: Caller-owned motor remains open & usable after session.run() and session.close()
+        caller_motor = LiveMotorController(actor)
+        sess_ext = LiveOmniSession(actor, cfg, motor=caller_motor)
+        r_ext = await sess_ext.run("External motor run")
+        assert r_ext.ok is True and r_ext.done is True
+        assert caller_motor.active_state()["closed"] is False
+        await sess_ext.close()
+        assert caller_motor.active_state()["closed"] is False
+        job_id = await caller_motor.submit([ActorStep(kind="click", target="@xy:400,400")])
+        assert job_id.startswith("motor-")
+        await caller_motor.wait_current(timeout=2.0)
+        await caller_motor.close("caller_done")
+
+        # Part B: Session owning its motor can execute 2 consecutive runs, then close() closes its motor
+        sess_owned = LiveOmniSession(actor, cfg)
+        r1 = await sess_owned.run("Owned run 1")
+        r2 = await sess_owned.run("Owned run 2")
+        assert r1.ok is True and r1.done is True
+        assert r2.ok is True and r2.done is True
+        assert sess_owned.motor.active_state()["closed"] is False
+        await sess_owned.close()
+        assert sess_owned.motor.active_state()["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_batched_memory_pin_crop_and_recall_execute_in_order():
+    """Batched [memory_pin_crop, memory_recall] in one toolCall message executes strictly in arrival order."""
+    seat = _InstrumentedSeat(frame_delay_s=0.015)
+    actor = FastActor(seat)
+    response_order: list[str] = []
+    tool_resps: dict[str, dict[str, Any]] = {}
+    got_recall_img = asyncio.Event()
+    got_done = asyncio.Event()
+
+    async def _handler(ws: Any) -> None:
+        await asyncio.wait_for(ws.recv(), timeout=2.0)
+        await ws.send(json.dumps({"setupComplete": {}}))
+
+        async def _reader() -> None:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if "clientContent" in msg:
+                    for turn in msg["clientContent"].get("turns", []):
+                        for part in turn.get("parts", []):
+                            if "inlineData" in part:
+                                got_recall_img.set()
+                elif "toolResponse" in msg:
+                    for fr in msg["toolResponse"].get("functionResponses", []):
+                        cid = str(fr.get("id") or "")
+                        response_order.append(cid)
+                        tool_resps[cid] = fr["response"]
+                        if cid == "b-done":
+                            got_done.set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            # Send pin_crop + recall + done in a single batched Gemini toolCall message
+            await ws.send(
+                json.dumps(
+                    {
+                        "toolCall": {
+                            "functionCalls": [
+                                {
+                                    "id": "b-pin",
+                                    "name": "memory_pin_crop",
+                                    "args": {"key": "badge", "box": [100, 100, 400, 400], "note": "orange"},
+                                },
+                                {
+                                    "id": "b-rec",
+                                    "name": "memory_recall",
+                                    "args": {"keys": ["badge"]},
+                                },
+                                {
+                                    "id": "b-done",
+                                    "name": "done",
+                                    "args": {"summary": "batched order verified"},
+                                },
+                            ]
+                        }
+                    }
+                )
+            )
+            await asyncio.wait_for(got_done.wait(), timeout=3.0)
+            await asyncio.wait_for(got_recall_img.wait(), timeout=2.0)
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(protocol="gemini_live", url=_server_url(server), max_duration_s=10.0)
+        res = await LiveOmniSession(actor, cfg).run("Pin then recall in one batch")
+
+    assert res.ok is True and res.done is True
+    assert response_order == ["b-pin", "b-rec", "b-done"]
+    assert tool_resps["b-pin"]["ok"] is True
+    assert tool_resps["b-rec"]["ok"] is True
+    assert tool_resps["b-rec"]["recalled_keys"] == ["badge"]
+    assert tool_resps["b-rec"]["injected"] is True
+
+
+@pytest.mark.asyncio
+async def test_max_duration_respected_against_hanging_close_and_releases_motor_first(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Against a peer that ignores WS Close frames, motor releases BEFORE ws.close() and max_duration_s stays bounded."""
+    seat = _InstrumentedSeat(frame_delay_s=0.004, with_release_all=True)
+    actor = FastActor(seat)
+    ws_close_started_at: list[float] = []
+    peer_hold_sockets: list[asyncio.StreamWriter] = []
+
+    def _ws_server_frame(payload_text: str) -> bytes:
+        data = payload_text.encode("utf-8")
+        n = len(data)
+        if n < 126:
+            hdr = bytes([0x81, n])
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 127, n)
+        return hdr + data
+
+    async def _raw_hanging_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer_hold_sockets.append(writer)
+        try:
+            req_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            key = ""
+            for line in req_bytes.decode("latin1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+                    break
+            accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            writer.write(resp.encode("ascii"))
+            await writer.drain()
+
+            # Wait briefly for setup frame, send setupComplete + long hold_and_track, then NEVER respond to Close
+            await asyncio.sleep(0.02)
+            writer.write(_ws_server_frame(json.dumps({"setupComplete": {}})))
+            writer.write(
+                _ws_server_frame(
+                    json.dumps(
+                        {
+                            "toolCall": {
+                                "functionCalls": [
+                                    {
+                                        "id": "hold-hang",
+                                        "name": "act",
+                                        "args": {
+                                            "steps": [
+                                                {
+                                                    "kind": "hold_and_track",
+                                                    "target": "@xy:500,500",
+                                                    "track_timeout_ms": 5000,
+                                                }
+                                            ],
+                                            "replace": True,
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    )
+                )
+            )
+            await writer.drain()
+            # Hang indefinitely, ignoring all inbound frames including WS Close frames
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    orig_connect = websockets.connect
+
+    @functools.wraps(orig_connect)
+    async def _spied_connect(*args: Any, **kwargs: Any) -> Any:
+        ws = await orig_connect(*args, **kwargs)
+        orig_close = ws.close
+
+        async def _spied_close(*c_args: Any, **c_kwargs: Any) -> Any:
+            ws_close_started_at.append(time.monotonic())
+            return await orig_close(*c_args, **c_kwargs)
+
+        ws.close = _spied_close  # type: ignore[method-assign]
+        return ws
+
+    monkeypatch.setattr(websockets, "connect", _spied_connect)
+
+    raw_srv = await asyncio.start_server(_raw_hanging_peer, "127.0.0.1", 0)
+    try:
+        host, port = raw_srv.sockets[0].getsockname()[:2]
+        cfg = LiveOmniConfig(
+            protocol="gemini_live",
+            url=f"ws://{host}:{port}",
+            max_reconnects=0,
+            max_duration_s=0.35,
+        )
+        t0 = time.monotonic()
+        res = await LiveOmniSession(actor, cfg).run("Hold then timeout against hanging close")
+        wall_s = time.monotonic() - t0
+    finally:
+        for w in peer_hold_sockets:
+            w.close()
+        raw_srv.close()
+        await raw_srv.wait_closed()
+
+    assert res.ok is False
+    assert res.stop_reason == "timeout"
+    assert wall_s < 1.8, f"Hanging peer Close stalled teardown for {wall_s:.2f}s"
+    assert seat.total_held_buttons() == 0
+    assert seat.total_held_keys() == 0
+    assert not seat.had_negative_balance
+    assert ws_close_started_at, "Expected ws.close() to be invoked"
+
+    # Verify button release happened STRICTLY BEFORE ws.close() was called!
+    release_times = [
+        ts
+        for ts, kind, val in seat.events
+        if (kind == "button" and val == ("left", False)) or kind == "release_all"
+    ]
+    assert release_times, "Expected button release or release_all event"
+    assert min(release_times) <= ws_close_started_at[0], (
+        f"Motor release ({min(release_times):.4f}) happened AFTER ws.close() ({ws_close_started_at[0]:.4f})"
+    )
