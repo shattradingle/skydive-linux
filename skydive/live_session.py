@@ -667,6 +667,18 @@ class LiveProtocolAdapter(ABC):
         """Parse an inbound JSON payload from the server into normalized events."""
 
 
+_GEMINI_AUDIO_LIVE_RE = re.compile(
+    r"(?:native-audio|gemini-(?:[3-9]|[1-9]\d)(?:\.\d+)?(?:-[a-z0-9]+)*-live(?:$|-))",
+    re.IGNORECASE,
+)
+
+
+def _gemini_requires_audio_modality(model: str) -> bool:
+    """Return True for Gemini Live models that require AUDIO responseModality."""
+    bare = model.strip().removeprefix("models/")
+    return bool(_GEMINI_AUDIO_LIVE_RE.search(bare))
+
+
 class GeminiLiveAdapter(LiveProtocolAdapter):
     """Google Gemini Live (BidiGenerateContent) WebSocket adapter."""
 
@@ -700,7 +712,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         api_model = model if model.startswith("models/") else f"models/{model}"
         if config.response_modalities:
             modalities = list(config.response_modalities)
-        elif "native-audio" in model.lower():
+        elif _gemini_requires_audio_modality(model):
             modalities = ["AUDIO"]
         else:
             modalities = ["TEXT"]

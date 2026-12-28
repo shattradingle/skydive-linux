@@ -1060,6 +1060,23 @@ def test_adapters_build_default_endpoints_and_scrub_keys():
     assert setup_text_model["generationConfig"]["responseModalities"] == ["TEXT"]
     assert "outputAudioTranscription" not in setup_text_model
 
+    for live_audio_model in (
+        "gemini-4-live",
+        "gemini-3.8-live",
+        "gemini-3.1-flash-live-preview",
+    ):
+        setup_live = g_adapter.build_setup_messages(
+            "g", "sys", LiveOmniConfig(protocol="gemini_live", model=live_audio_model)
+        )[0]["setup"]
+        assert setup_live["generationConfig"]["responseModalities"] == ["AUDIO"], live_audio_model
+        assert setup_live["outputAudioTranscription"] == {}, live_audio_model
+
+    setup_robotics = g_adapter.build_setup_messages(
+        "g", "sys", LiveOmniConfig(protocol="gemini_live", model="gemini-robotics-er-2-streaming-preview")
+    )[0]["setup"]
+    assert setup_robotics["generationConfig"]["responseModalities"] == ["TEXT"]
+    assert "outputAudioTranscription" not in setup_robotics
+
     setup_override = g_adapter.build_setup_messages(
         "g",
         "sys",
