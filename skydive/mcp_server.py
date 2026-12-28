@@ -22,6 +22,7 @@ from .contracts import make_batch_result
 from .fast_actor import ActorStep, FastActor
 from .input_guard import UserInputConflict
 from .overlay import OverlayClient
+from .policy import resolve_live_api_key, validate_live_ws_endpoint
 from .procedures import ProcedureRunner, ProcedureStore, procedure_from_dict
 from .router import ActionContext, ActionRouter
 from .runtime import SkydiveRuntime, build_runtime
@@ -323,6 +324,21 @@ TOOLS = [
                 "use_fast_ocr": {"type": "boolean", "default": True},
                 "pointing_url": {"type": "string"},
                 "pointing_model": {"type": "string"},
+                "planner_model": {
+                    "type": "string",
+                    "description": "Optional live model override when transport is 'live-gemini' or 'live-openai'.",
+                },
+                "planner_api_key": {
+                    "type": "string",
+                    "description": "Optional explicit API key override for live transports; omit to use endpoint-bound env credentials.",
+                },
+                "max_duration_s": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 240,
+                    "description": "Maximum duration in seconds for a live WebSocket session (1..600).",
+                },
                 "transport": {
                     "type": "string",
                     "enum": ["http", "live-gemini", "live-openai"],
@@ -412,6 +428,13 @@ TOOLS = [
                     "default": "",
                     "description": "Optional WebSocket URL override when transport is 'live-gemini' or 'live-openai'.",
                 },
+                "max_duration_s": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 600,
+                    "default": 240,
+                    "description": "Maximum duration in seconds for a live WebSocket session (1..600).",
+                },
                 "max_rounds": {"type": "integer", "default": 4},
                 "seat_id": {"type": "string"},
             },
@@ -462,6 +485,11 @@ def validate_tool_args(name: str, args: Any) -> tuple[bool, str]:
             return False, f"argument '{key}' must be of type {expected_type}"
         if "enum" in spec and val not in spec["enum"]:
             return False, f"argument '{key}' must be one of {spec['enum']}"
+        if expected_type in ("number", "integer"):
+            if "minimum" in spec and float(val) < float(spec["minimum"]):
+                return False, f"argument '{key}' must be >= {spec['minimum']}"
+            if "maximum" in spec and float(val) > float(spec["maximum"]):
+                return False, f"argument '{key}' must be <= {spec['maximum']}"
         if expected_type == "array":
             if "minItems" in spec and len(val) < int(spec["minItems"]):
                 return False, f"argument '{key}' requires at least {spec['minItems']} items"
@@ -514,8 +542,10 @@ class SkydiveMCPServer:
         live_url: str = "",
         model: str = "",
         api_key: str = "",
+        max_duration_s: float | None = None,
         region: tuple[int, int, int, int] | None = None,
         seat_key: str = "host",
+        allowed_api_hosts: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         if transport not in ("live-gemini", "live-openai"):
             return {
@@ -524,30 +554,82 @@ class SkydiveMCPServer:
                 "seat_id": seat_key,
                 "error": f"invalid_arguments:unsupported transport '{transport}'",
             }
-        from .live_session import LiveOmniConfig, LiveOmniSession
+        clean_url = str(live_url or "").strip()
+        if clean_url:
+            ep_ok, ep_err = validate_live_ws_endpoint(clean_url, allowed_hosts=allowed_api_hosts)
+            if not ep_ok:
+                status = "blocked" if ep_err.startswith("disallowed_") else "failed"
+                err_out = ep_err if status == "blocked" else f"invalid_arguments:{ep_err}"
+                return {
+                    "ok": False,
+                    "status": status,
+                    "seat_id": seat_key,
+                    "transport": transport,
+                    "error": err_out,
+                }
+        elif allowed_api_hosts is not None:
+            default_url = (
+                "wss://generativelanguage.googleapis.com/ws/"
+                "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                if transport == "live-gemini"
+                else "wss://api.openai.com/v1/realtime"
+            )
+            ep_ok, ep_err = validate_live_ws_endpoint(default_url, allowed_hosts=allowed_api_hosts)
+            if not ep_ok:
+                return {
+                    "ok": False,
+                    "status": "blocked",
+                    "seat_id": seat_key,
+                    "transport": transport,
+                    "error": ep_err,
+                }
+
+        duration_s = 240.0
+        if max_duration_s is not None:
+            try:
+                duration_s = float(max_duration_s)
+            except (TypeError, ValueError):
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "seat_id": seat_key,
+                    "transport": transport,
+                    "error": "invalid_arguments:max_duration_s must be a number between 1 and 600",
+                }
+            if not math.isfinite(duration_s) or duration_s < 1.0 or duration_s > 600.0:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "seat_id": seat_key,
+                    "transport": transport,
+                    "error": "invalid_arguments:max_duration_s must be between 1 and 600",
+                }
 
         protocol = "gemini_live" if transport == "live-gemini" else "openai_realtime"
-        resolved_key = str(api_key or "").strip()
-        if not resolved_key:
-            resolved_key = (
-                os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_API_KEY")
-                or os.environ.get("SKYDIVE_API_KEY")
-                or ""
-                if transport == "live-gemini"
-                else os.environ.get("OPENAI_API_KEY") or os.environ.get("SKYDIVE_API_KEY") or ""
-            )
-        cfg = LiveOmniConfig(
-            protocol=protocol,  # type: ignore[arg-type]
-            url=str(live_url or "").strip(),
-            model=str(model or "").strip(),
-            api_key=resolved_key,
-        )
-        session = LiveOmniSession(actor, cfg, region=region)
+        resolved_key = resolve_live_api_key(transport, clean_url, str(api_key or ""))
         try:
-            res = await session.run(goal)
-        finally:
-            await session.close()
+            from .live_session import LiveOmniConfig, LiveOmniSession
+
+            cfg = LiveOmniConfig(
+                protocol=protocol,  # type: ignore[arg-type]
+                url=clean_url,
+                model=str(model or "").strip(),
+                api_key=resolved_key,
+                max_duration_s=duration_s,
+            )
+            session = LiveOmniSession(actor, cfg, region=region)
+            try:
+                res = await session.run(goal)
+            finally:
+                await session.close()
+        except ImportError as exc:
+            return {
+                "ok": False,
+                "status": "unavailable",
+                "seat_id": seat_key,
+                "transport": transport,
+                "error": f"missing_dependency: {exc}",
+            }
         return {
             "ok": res.ok,
             "status": "completed" if res.ok else res.stop_reason,
@@ -1059,6 +1141,7 @@ class SkydiveMCPServer:
                 goal = str(args.get("instruction") or args.get("goal") or "").strip()
                 if not goal:
                     goal = f"Execute desktop action chunk: {json.dumps(raw_steps, ensure_ascii=False)}"
+                allowed_hosts = getattr(getattr(rt.executor, "policy", None), "allowed_api_hosts", None)
                 payload = await self._run_live_session(
                     actor,
                     goal=goal,
@@ -1066,8 +1149,10 @@ class SkydiveMCPServer:
                     live_url=str(args.get("live_url") or ""),
                     model=str(args.get("planner_model") or ""),
                     api_key=str(args.get("planner_api_key") or ""),
+                    max_duration_s=args.get("max_duration_s"),
                     region=default_reg,
                     seat_key=seat_key,
+                    allowed_api_hosts=allowed_hosts,
                 )
                 return {"content": [{"type": "text", "text": json.dumps(payload)}]}
             steps = self._parse_actor_steps(raw_steps, default_reg)
@@ -1171,7 +1256,16 @@ class SkydiveMCPServer:
             use_overlay = bool(args.get("overlay", seat_key == "host"))
             ov = await self._get_overlay(seat_key, rt) if use_overlay else None
             transport = str(args.get("transport") or "http").strip()
-            if transport in ("live-gemini", "live-openai") and mode == "live":
+            if transport in ("live-gemini", "live-openai"):
+                if mode != "live":
+                    return {"content": [{"type": "text", "text": json.dumps({
+                        "ok": False,
+                        "status": "failed",
+                        "seat_id": seat_key,
+                        "transport": transport,
+                        "mode": mode,
+                        "error": "invalid_arguments:live transport requires mode='live'",
+                    })}]}
                 live_actor = FastActor(
                     rt.client,
                     overlay=ov,
@@ -1188,6 +1282,7 @@ class SkydiveMCPServer:
                 planner_url_arg = str(args.get("planner_url") or "").strip()
                 if not ws_url and planner_url_arg.startswith(("ws://", "wss://")):
                     ws_url = planner_url_arg
+                allowed_hosts = getattr(getattr(rt.executor, "policy", None), "allowed_api_hosts", None)
                 live_payload = await self._run_live_session(
                     live_actor,
                     goal=str(args["instruction"]),
@@ -1195,8 +1290,10 @@ class SkydiveMCPServer:
                     live_url=ws_url,
                     model=str(args.get("planner_model") or ""),
                     api_key=str(args.get("planner_api_key") or ""),
+                    max_duration_s=args.get("max_duration_s"),
                     region=default_reg,
                     seat_key=seat_key,
+                    allowed_api_hosts=allowed_hosts,
                 )
                 return {"content": [{"type": "text", "text": json.dumps(live_payload)}]}
             planner = ChunkPlanner(

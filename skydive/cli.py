@@ -378,12 +378,59 @@ def cmd_abort() -> None:
 
 
 async def cmd_do(args: argparse.Namespace) -> None:
-    import os
+    import math
 
     from .chunk_planner import ChunkPlanner
     from .native_client import NativeWaylandClient
     from .overlay import OverlayClient
+    from .policy import resolve_live_api_key, validate_live_ws_endpoint
     from .safety_guard import ActionSafetyGuard
+
+    transport = str(getattr(args, "transport", "http") or "http")
+    live_url = ""
+    max_duration_s = 240.0
+    if transport in ("live-gemini", "live-openai"):
+        if args.mode != "live":
+            print(json.dumps({
+                "ok": False,
+                "status": "failed",
+                "transport": transport,
+                "mode": args.mode,
+                "error": "live transport requires --mode live",
+            }, indent=2))
+            raise SystemExit(1)
+        live_url = str(getattr(args, "live_url", "") or "").strip()
+        if not live_url and (args.api_base or "").strip().startswith(("ws://", "wss://")):
+            live_url = args.api_base.strip()
+        if live_url:
+            ep_ok, ep_err = validate_live_ws_endpoint(live_url)
+            if not ep_ok:
+                print(json.dumps({
+                    "ok": False,
+                    "status": "failed",
+                    "transport": transport,
+                    "error": ep_err,
+                }, indent=2))
+                raise SystemExit(1)
+        raw_max_dur = getattr(args, "max_duration", 240.0)
+        try:
+            max_duration_s = float(raw_max_dur)
+        except (TypeError, ValueError):
+            print(json.dumps({
+                "ok": False,
+                "status": "failed",
+                "transport": transport,
+                "error": "invalid_max_duration: must be a number between 1 and 600",
+            }, indent=2))
+            raise SystemExit(1) from None
+        if not math.isfinite(max_duration_s) or max_duration_s < 1.0 or max_duration_s > 600.0:
+            print(json.dumps({
+                "ok": False,
+                "status": "failed",
+                "transport": transport,
+                "error": "invalid_max_duration: must be between 1 and 600 seconds",
+            }, indent=2))
+            raise SystemExit(1)
 
     client = NativeWaylandClient()
     overlay = OverlayClient() if not args.no_overlay else None
@@ -403,46 +450,45 @@ async def cmd_do(args: argparse.Namespace) -> None:
                 at, sz = w.get("at") or [0, 0], w.get("size") or [0, 0]
                 if int(sz[0]) > 0 and int(sz[1]) > 0:
                     reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
-        transport = str(getattr(args, "transport", "http") or "http")
         if transport in ("live-gemini", "live-openai"):
-            from .fast_actor import FastActor
-            from .live_session import LiveOmniConfig, LiveOmniSession
-
             protocol = "gemini_live" if transport == "live-gemini" else "openai_realtime"
-            api_key = args.api_key or (
-                os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_API_KEY")
-                or os.environ.get("SKYDIVE_API_KEY")
-                or ""
-                if transport == "live-gemini"
-                else os.environ.get("OPENAI_API_KEY") or os.environ.get("SKYDIVE_API_KEY") or ""
-            )
-            live_url = str(getattr(args, "live_url", "") or "").strip()
-            if not live_url and (args.api_base or "").strip().startswith(("ws://", "wss://")):
-                live_url = args.api_base.strip()
-            actor = FastActor(
-                client,
-                overlay=overlay,
-                safety=ActionSafetyGuard(
-                    review_mode=args.safety_mode,
-                    approval_token=args.approval_token,
-                ),
-                pointing_url=args.pointing_url or None,
-                pointing_model=args.pointing_model or None,
-                takeover_policy=args.takeover_policy,
-                verify_effects=not args.no_verify,
-            )
-            cfg = LiveOmniConfig(
-                protocol=protocol,  # type: ignore[arg-type]
-                url=live_url,
-                model=args.model or "",
-                api_key=api_key,
-            )
-            session = LiveOmniSession(actor, cfg, region=reg)
+            api_key = resolve_live_api_key(transport, live_url, args.api_key or "")
             try:
-                live_res = await session.run(args.instruction)
-            finally:
-                await session.close()
+                from .fast_actor import FastActor
+                from .live_session import LiveOmniConfig, LiveOmniSession
+
+                actor = FastActor(
+                    client,
+                    overlay=overlay,
+                    safety=ActionSafetyGuard(
+                        review_mode=args.safety_mode,
+                        approval_token=args.approval_token,
+                    ),
+                    pointing_url=args.pointing_url or None,
+                    pointing_model=args.pointing_model or None,
+                    takeover_policy=args.takeover_policy,
+                    verify_effects=not args.no_verify,
+                )
+                cfg = LiveOmniConfig(
+                    protocol=protocol,  # type: ignore[arg-type]
+                    url=live_url,
+                    model=args.model or "",
+                    api_key=api_key,
+                    max_duration_s=max_duration_s,
+                )
+                session = LiveOmniSession(actor, cfg, region=reg)
+                try:
+                    live_res = await session.run(args.instruction)
+                finally:
+                    await session.close()
+            except ImportError as exc:
+                print(json.dumps({
+                    "ok": False,
+                    "status": "unavailable",
+                    "transport": transport,
+                    "error": f"missing_dependency: {exc}",
+                }, indent=2))
+                raise SystemExit(1) from None
             print(json.dumps({
                 "ok": live_res.ok,
                 "status": "completed" if live_res.ok else live_res.stop_reason,
@@ -653,6 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Planner transport: http (ChunkPlanner), live-gemini, or live-openai",
     )
     do_p.add_argument("--live-url", default="", help="Optional WebSocket URL override for live transports")
+    do_p.add_argument("--max-duration", type=float, default=240.0, help="Maximum duration in seconds for live transports (1..600)")
     do_p.add_argument("--pointing-url", default="")
     do_p.add_argument("--pointing-model", default="")
     do_p.add_argument("--conversation-mode", choices=["prefix_cache", "single_turn"], default="prefix_cache")

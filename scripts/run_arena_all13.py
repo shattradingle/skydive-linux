@@ -44,6 +44,7 @@ from skydive.live_session import (
     _FatalErrorEvent,
     _import_websockets,
     _SetupCompleteEvent,
+    _TransientErrorEvent,
     _ws_connect_params,
     scrub_secrets,
 )
@@ -86,9 +87,20 @@ class PreflightResult:
 
 
 def _resolve_use_gpu(requested: bool | None) -> bool:
+    has_drm = detect_drm_render_node(use_gpu=True) is not None
     if requested is None:
-        return detect_drm_render_node(use_gpu=True) is not None
-    return bool(requested)
+        return has_drm
+    return bool(requested) and has_drm
+
+
+def _safe_url_host(url: str) -> str | None:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        return urlsplit(raw).hostname
+    except ValueError:
+        return None
 
 
 def _resolve_live_url(args: Any) -> str:
@@ -164,7 +176,46 @@ async def run_preflight_check(
                 detail="planner_url and planner_model are required for http transport",
                 elapsed_ms=_elapsed(),
             )
-        endpoint = normalize_pointing_url(planner_url)
+        raw_http_url = str(planner_url).strip()
+        try:
+            parsed_http = urlsplit(raw_http_url)
+            _ = parsed_http.port
+        except ValueError:
+            return PreflightResult(
+                ok=False,
+                transport="http",
+                reason="invalid_url",
+                detail=scrub_secrets(f"Malformed planner_url: {raw_http_url}", secrets=secrets),
+                failed_models={m: "invalid_url" for m in models},
+                elapsed_ms=_elapsed(),
+            )
+        if parsed_http.scheme.lower() not in ("http", "https") or not parsed_http.hostname:
+            return PreflightResult(
+                ok=False,
+                transport="http",
+                reason="invalid_url",
+                detail=scrub_secrets(
+                    f"planner_url must use http or https with a valid host: {raw_http_url}",
+                    secrets=secrets,
+                ),
+                failed_models={m: "invalid_url" for m in models},
+                elapsed_ms=_elapsed(),
+            )
+        try:
+            endpoint = normalize_pointing_url(raw_http_url)
+            parsed_ep = urlsplit(endpoint)
+            _ = parsed_ep.port
+            if parsed_ep.scheme.lower() not in ("http", "https") or not parsed_ep.hostname:
+                raise ValueError("invalid normalized endpoint")
+        except ValueError:
+            return PreflightResult(
+                ok=False,
+                transport="http",
+                reason="invalid_url",
+                detail=scrub_secrets(f"Malformed planner_url: {raw_http_url}", secrets=secrets),
+                failed_models={m: "invalid_url" for m in models},
+                elapsed_ms=_elapsed(),
+            )
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -182,6 +233,11 @@ async def run_preflight_check(
                 }
                 try:
                     resp = await http_client.post(endpoint, headers=headers, json=payload)
+                except httpx.InvalidURL as exc:
+                    reason = "invalid_url"
+                    failed[model] = reason
+                    last_detail = scrub_secrets(f"{type(exc).__name__}: {exc}", secrets=secrets)
+                    continue
                 except (httpx.HTTPError, TimeoutError, OSError) as exc:
                     reason = "connection_error"
                     failed[model] = reason
@@ -189,6 +245,37 @@ async def run_preflight_check(
                     continue
 
                 if 200 <= resp.status_code < 300:
+                    try:
+                        parsed_body = resp.json()
+                    except (ValueError, json.JSONDecodeError):
+                        failed[model] = "invalid_response"
+                        last_detail = scrub_secrets(
+                            f"HTTP {resp.status_code} returned non-JSON response",
+                            secrets=secrets,
+                        )
+                        continue
+                    if not isinstance(parsed_body, dict):
+                        failed[model] = "invalid_response"
+                        last_detail = scrub_secrets(
+                            f"HTTP {resp.status_code} returned non-object JSON",
+                            secrets=secrets,
+                        )
+                        continue
+                    err_obj = parsed_body.get("error")
+                    if err_obj:
+                        if isinstance(err_obj, dict):
+                            err_code = str(err_obj.get("code") or err_obj.get("type") or err_obj.get("status") or "")
+                            err_msg = str(err_obj.get("message") or "")
+                        else:
+                            err_code = ""
+                            err_msg = str(err_obj)
+                        reason = _classify_error_text(err_code, err_msg) or "protocol_error"
+                        failed[model] = reason
+                        last_detail = scrub_secrets(
+                            f"HTTP {resp.status_code} error payload ({reason}): {err_msg or err_code}".strip(),
+                            secrets=secrets,
+                        )
+                        continue
                     healthy.append(model)
                     return PreflightResult(
                         ok=True,
@@ -249,8 +336,32 @@ async def run_preflight_check(
         setup_timeout_s=timeout_s,
     )
     adapter = _build_adapter(protocol)
-    spec = adapter.build_connect_spec(cfg)
-    parsed_host = (urlsplit(spec.url).hostname or "").lower()
+    try:
+        spec = adapter.build_connect_spec(cfg)
+        parsed_ws = urlsplit(spec.url)
+        _ = parsed_ws.port
+    except ValueError:
+        return PreflightResult(
+            ok=False,
+            transport=transport,
+            reason="invalid_url",
+            detail=scrub_secrets(f"Malformed live WebSocket URL: {ws_url}", secrets=secrets),
+            failed_models={model: "invalid_url"},
+            elapsed_ms=_elapsed(),
+        )
+    if parsed_ws.scheme.lower() not in ("ws", "wss") or not parsed_ws.hostname:
+        return PreflightResult(
+            ok=False,
+            transport=transport,
+            reason="invalid_url",
+            detail=scrub_secrets(
+                f"Live WebSocket URL must use ws or wss with a valid host: {ws_url}",
+                secrets=secrets,
+            ),
+            failed_models={spec.model: "invalid_url"},
+            elapsed_ms=_elapsed(),
+        )
+    parsed_host = parsed_ws.hostname.lower()
     is_loopback = parsed_host in ("127.0.0.1", "localhost", "::1")
 
     if not is_loopback and not api_key:
@@ -325,7 +436,7 @@ async def run_preflight_check(
         except Exception as exc:
             return _ws_close_result(exc)
 
-        wait_budget = timeout_s if adapter.requires_setup_ack else min(timeout_s, 0.25)
+        wait_budget = timeout_s if adapter.requires_setup_ack else min(timeout_s, 0.35)
         deadline = time.perf_counter() + max(0.05, wait_budget)
         while True:
             rem = deadline - time.perf_counter()
@@ -376,8 +487,22 @@ async def run_preflight_check(
             if not isinstance(parsed, dict):
                 continue
 
+            if protocol == "openai_realtime":
+                raw_type = str(parsed.get("type") or "")
+                if raw_type == "session.updated":
+                    return PreflightResult(
+                        ok=True,
+                        transport=transport,
+                        reason="ok",
+                        healthy_models=[spec.model],
+                        elapsed_ms=_elapsed(),
+                    )
+                if raw_type == "session.created":
+                    # Wait for session.updated or an error/close frame rather than accepting initial greeting.
+                    continue
+
             for ev in adapter.parse_inbound(parsed):
-                if isinstance(ev, _SetupCompleteEvent):
+                if isinstance(ev, _SetupCompleteEvent) and protocol != "openai_realtime":
                     return PreflightResult(
                         ok=True,
                         transport=transport,
@@ -392,6 +517,16 @@ async def run_preflight_check(
                         reason=ev.stop_reason,
                         detail=scrub_secrets(ev.message, secrets=secrets),
                         failed_models={spec.model: ev.stop_reason},
+                        elapsed_ms=_elapsed(),
+                    )
+                if isinstance(ev, _TransientErrorEvent):
+                    reason = scrub_secrets(ev.code.strip(), secrets=secrets) or "protocol_error"
+                    return PreflightResult(
+                        ok=False,
+                        transport=transport,
+                        reason=reason,
+                        detail=scrub_secrets(ev.message, secrets=secrets),
+                        failed_models={spec.model: reason},
                         elapsed_ms=_elapsed(),
                     )
     finally:
@@ -533,28 +668,58 @@ async def play_live(
     trace: Evidence,
     live_stats: dict[str, Any],
     timeout_s: float,
+    *,
+    stop_event: asyncio.Event | None = None,
 ) -> None:
     deadline = time.monotonic() + max(1.0, float(timeout_s))
     consecutive_errors = 0
+
+    def _accumulate_result(res: Any) -> None:
+        live_stats["frames_sent"] = int(live_stats.get("frames_sent", 0)) + int(res.frames_sent)
+        live_stats["audio_chunks_sent"] = int(live_stats.get("audio_chunks_sent", 0)) + int(res.audio_chunks_sent)
+        live_stats["tool_calls"] = int(live_stats.get("tool_calls", 0)) + int(res.tool_calls)
+        live_stats["barge_ins"] = int(live_stats.get("barge_ins", 0)) + int(res.barge_ins)
+        live_stats["reconnects"] = int(live_stats.get("reconnects", 0)) + int(res.reconnects)
+        live_stats["stop_reason"] = res.stop_reason
+
+    def _accumulate_in_flight() -> None:
+        live_stats["frames_sent"] = int(live_stats.get("frames_sent", 0)) + int(getattr(session, "_frames_sent", 0))
+        live_stats["audio_chunks_sent"] = int(live_stats.get("audio_chunks_sent", 0)) + int(
+            getattr(session, "_audio_chunks_sent", 0)
+        )
+        live_stats["tool_calls"] = int(live_stats.get("tool_calls", 0)) + int(getattr(session, "_tool_calls", 0))
+        live_stats["barge_ins"] = int(live_stats.get("barge_ins", 0)) + int(getattr(session, "_barge_ins", 0))
+        live_stats["reconnects"] = int(live_stats.get("reconnects", 0)) + int(getattr(session, "_reconnects", 0))
+
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
         rem = deadline - time.monotonic()
         if rem <= 0:
             break
-        res = await session.run(prompt, max_duration_s=rem)
-        live_stats["frames_sent"] += int(res.frames_sent)
-        live_stats["audio_chunks_sent"] += int(res.audio_chunks_sent)
-        live_stats["tool_calls"] += int(res.tool_calls)
-        live_stats["barge_ins"] += int(res.barge_ins)
-        live_stats["reconnects"] += int(res.reconnects)
-        live_stats["stop_reason"] = res.stop_reason
+        recorded = False
+        try:
+            res = await session.run(prompt, max_duration_s=rem)
+            _accumulate_result(res)
+            recorded = True
+        finally:
+            if not recorded:
+                _accumulate_in_flight()
+                live_stats["stop_reason"] = (
+                    "aborted" if (stop_event is not None and stop_event.is_set()) else "cancelled"
+                )
 
         if res.stop_reason in ("auth_error", "quota_exhausted"):
             trace(dict(event="failure", reason=res.stop_reason))
             raise RuntimeError(f"live_{res.stop_reason}")
         if res.stop_reason == "aborted":
             return
+        if res.stop_reason == "timeout":
+            break
         if res.stop_reason == "done":
             consecutive_errors = 0
+            if stop_event is not None and stop_event.is_set():
+                return
             await asyncio.sleep(0.25)
             continue
 
@@ -562,31 +727,45 @@ async def play_live(
         consecutive_errors += 1
         if consecutive_errors >= 3:
             raise RuntimeError(f"live_{res.stop_reason or 'error'}")
+        if stop_event is not None and stop_event.is_set():
+            return
         await asyncio.sleep(1.0)
 
 
 async def compete(page, client, runner, prompt, trace, standalone, audio, timeout, *, live_stats=None):
     # No browser state reaches play(). Only the official terminal UI ends a run.
     selector = "#results.show" if standalone else "section.result #download"
+    stop_event = asyncio.Event()
     terminal = asyncio.create_task(page.locator(selector).wait_for(state="visible", timeout=0))
     if isinstance(runner, LiveOmniSession):
-        agent = asyncio.create_task(play_live(runner, prompt, trace, live_stats or {}, timeout))
+        stats_dict = live_stats if live_stats is not None else {}
+        agent = asyncio.create_task(
+            play_live(runner, prompt, trace, stats_dict, timeout, stop_event=stop_event)
+        )
     else:
         agent = asyncio.create_task(play(runner, prompt, trace))
     start = time.monotonic()
     try:
-        while time.monotonic() - start < timeout:
-            done, _ = await asyncio.wait([agent, terminal], timeout=3, return_when=asyncio.FIRST_COMPLETED)
-            if agent in done:
-                await agent
+        while True:
+            remaining = timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                return False
+            done, _ = await asyncio.wait(
+                [agent, terminal],
+                timeout=min(3.0, remaining),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
             if terminal in done:
                 await terminal
                 return True
+            if agent in done:
+                await agent
+                return terminal.done() and not terminal.cancelled() and terminal.exception() is None
             audio.graph.check(audio.sink_name)
             if audio._proc.poll() is not None:
                 raise RuntimeError("recorder_exited")
-        return False
     finally:
+        stop_event.set()
         runner.abort()
         if isinstance(runner, LiveOmniSession) and not agent.done():
             with contextlib.suppress(TimeoutError, Exception):
@@ -628,6 +807,7 @@ async def run_one(args, port, code, *, preflight_summary: dict[str, Any] | None 
     }
     manager = SeatManager()
     client = audio = None
+    finished = False
     started = time.monotonic()
     stage = "seat"
     try:
@@ -702,15 +882,6 @@ async def run_one(args, port, code, *, preflight_summary: dict[str, Any] | None 
                     )
                 finally:
                     await session.close()
-                    if not live_stats["stop_reason"] and (
-                        session._frames_sent or session._audio_chunks_sent or session._tool_calls
-                    ):
-                        live_stats["frames_sent"] += int(session._frames_sent)
-                        live_stats["audio_chunks_sent"] += int(session._audio_chunks_sent)
-                        live_stats["tool_calls"] += int(session._tool_calls)
-                        live_stats["barge_ins"] += int(session._barge_ins)
-                        live_stats["reconnects"] += int(session._reconnects)
-                        live_stats["stop_reason"] = "aborted" if finished else "timeout"
             else:
                 async with ChunkPlanner(
                     client, planner_url=args.planner_url, planner_cli="off", planner_model=args.planner_model,
@@ -794,10 +965,10 @@ def initialize(args, *, preflight: PreflightResult | None = None):
         model=_resolve_model(transport, args.planner_model),
         fallback_models=list(args.planner_fallbacks),
         stream=args.stream,
-        planner_host=urlsplit(args.planner_url).hostname if args.planner_url else None,
+        planner_host=_safe_url_host(args.planner_url) if args.planner_url else None,
         transport=transport,
         use_gpu=use_gpu,
-        live_host=urlsplit(live_url).hostname if (transport != "http" and live_url) else None,
+        live_host=_safe_url_host(live_url) if (transport != "http" and live_url) else None,
         preflight_check=bool(getattr(args, "preflight_check", True)),
     )
     if preflight is not None:
@@ -832,8 +1003,8 @@ def _record_preflight_failure(args: Any, preflight: PreflightResult) -> None:
         "use_gpu": use_gpu,
         "model": _resolve_model(transport, args.planner_model),
         "fallback_models": list(args.planner_fallbacks),
-        "planner_host": urlsplit(args.planner_url).hostname if args.planner_url else None,
-        "live_host": urlsplit(live_url).hostname if (transport != "http" and live_url) else None,
+        "planner_host": _safe_url_host(args.planner_url) if args.planner_url else None,
+        "live_host": _safe_url_host(live_url) if (transport != "http" and live_url) else None,
         "preflight": preflight.to_dict(),
     }
     atomic(target, payload)

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 _SENSITIVE_KEYS: frozenset[str] = frozenset({
     "text",
@@ -259,6 +259,77 @@ def validate_api_endpoint(api_base: str, allowed_hosts: tuple[str, ...] | None =
         if host not in allowed and not is_loopback_host(host):
             return False, f"disallowed_api_host:{host}"
     return True, ""
+
+
+_DEFAULT_LIVE_PROVIDER_HOSTS: dict[str, str] = {
+    "live-gemini": "generativelanguage.googleapis.com",
+    "gemini_live": "generativelanguage.googleapis.com",
+    "live-openai": "api.openai.com",
+    "openai_realtime": "api.openai.com",
+}
+
+
+def validate_live_ws_endpoint(
+    live_url: str,
+    allowed_hosts: tuple[str, ...] | None = None,
+) -> tuple[bool, str]:
+    """Validate a Live WebSocket URL (ws/wss scheme, valid host/port, and optional host allowlist)."""
+    raw = str(live_url or "").strip()
+    if not raw:
+        return False, "invalid_live_url:empty"
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return False, f"invalid_live_url:{raw}"
+    if parsed.scheme.lower() not in ("ws", "wss") or not parsed.hostname:
+        return False, f"invalid_live_url:{raw}"
+    host = parsed.hostname.lower()
+    if allowed_hosts is not None:
+        allowed = {h.strip().lower() for h in allowed_hosts if h and h.strip()}
+        if host not in allowed and not is_loopback_host(host):
+            return False, f"disallowed_live_host:{host}"
+    return True, ""
+
+
+def resolve_live_api_key(transport: str, live_url: str = "", explicit_key: str = "") -> str:
+    """Bind environment-derived Live WebSocket API keys ONLY to matching provider or configured/loopback hosts."""
+    key = str(explicit_key or "").strip()
+    if key:
+        return key
+    raw = str(live_url or "").strip()
+    t = str(transport or "").strip().lower()
+    if raw:
+        try:
+            host = (urlsplit(raw).hostname or "").lower()
+        except ValueError:
+            return ""
+    else:
+        host = _DEFAULT_LIVE_PROVIDER_HOSTS.get(t, "")
+    if not host:
+        return ""
+
+    env_base = os.environ.get("SKYDIVE_API_BASE", "").strip()
+    env_host = ""
+    if env_base:
+        try:
+            env_host = (urlsplit(env_base).hostname or "").lower()
+        except ValueError:
+            env_host = ""
+
+    if t in ("live-gemini", "gemini_live") and host == "generativelanguage.googleapis.com":
+        provider_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        if provider_key:
+            return provider_key
+    if t in ("live-openai", "openai_realtime") and host == "api.openai.com":
+        provider_key = os.environ.get("OPENAI_API_KEY") or ""
+        if provider_key:
+            return provider_key
+    if env_host and host == env_host and os.environ.get("SKYDIVE_API_KEY"):
+        return os.environ["SKYDIVE_API_KEY"]
+    if is_loopback_host(host) and os.environ.get("SKYDIVE_API_KEY"):
+        return os.environ["SKYDIVE_API_KEY"]
+    return ""
 
 
 def redact_for_log(obj: Any) -> Any:
