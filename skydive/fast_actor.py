@@ -64,6 +64,10 @@ _MONTH_MAP: dict[str, str] = {
 }
 _DATE_LABEL_RE = re.compile(r"\b(?:date|dob|birthday|birth\s*day)\b", re.IGNORECASE)
 _XY_TARGET_RE = re.compile(r"^@xy:\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
+_PROTECTED_CHROME_RE = re.compile(
+    r"\b(sound\s*(?:on|off)|muted?|unmute|exit|quit|leave\s+game|records|agent\s*guide)\b",
+    re.IGNORECASE,
+)
 
 
 def normalize_date_input_value(
@@ -163,8 +167,9 @@ class ActorStep:
     zoom_refine: bool = False  # 2-pass HiDPI zoom-crop grounding (DeskDive #342)
     verify_effect: bool | None = None  # None -> inherit FastActor.verify_effects
     click_after: bool = True
+    follow_cursor: bool = False
     track_timeout_ms: float = 9000.0
-    settle_ms: float = 650.0
+    settle_ms: float | None = None
     watch_box: tuple[float, float, float, float] | None = None
     repeat: int = 1
     idle_timeout_ms: float = 8000.0
@@ -224,6 +229,7 @@ class FastActor:
         verify_effects: bool = False,
         privacy_masking: bool = True,
         scope_active_monitor: bool = True,
+        guard_session_chrome: bool = True,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -242,6 +248,8 @@ class FastActor:
         self.verify_effects = bool(verify_effects)
         self.privacy_masking = bool(privacy_masking)
         self.scope_active_monitor = bool(scope_active_monitor)
+        self.guard_session_chrome = bool(guard_session_chrome)
+        self._active_goal: str = ""
         self._abort_event = asyncio.Event()
         self._steering_queue: asyncio.Queue[str] = asyncio.Queue()
         self._frame_seq = 1
@@ -557,6 +565,59 @@ class FastActor:
             if char_delay_ms > 0:
                 await asyncio.sleep(char_delay_ms / 1000.0)
 
+    def _check_chrome_guard(
+        self,
+        label: str,
+        res: PointingResult,
+        jpeg: bytes | None = None,
+    ) -> str:
+        """Prevent accidental stray clicks on header/media/exit chrome controls unless explicitly requested."""
+        if not self.guard_session_chrome or not self._active_goal:
+            return ""
+        goal_low = self._active_goal.lower()
+
+        def _is_protected_text(txt: str) -> str:
+            m = _PROTECTED_CHROME_RE.search(str(txt or "").strip())
+            if not m:
+                return ""
+            matched = m.group(1).strip()
+            # Allow if the user goal explicitly asks for this control
+            tok = matched.lower().split()[0]
+            if matched.lower() in goal_low or (tok in ("exit", "quit", "mute", "unmute", "records") and tok in goal_low):
+                return ""
+            return matched
+
+        hit = _is_protected_text(label)
+        if hit:
+            return hit
+
+        # For coordinate clicks in the top header chrome band (y <= 95 / 1000), inspect local OCR crop
+        if (
+            jpeg
+            and res.point is not None
+            and res.point[1] <= 95.0
+            and str(label).strip().lower().startswith("@xy:")
+            and self._use_fast_ocr
+        ):
+            ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+            if ocr_inst.available:
+                try:
+                    import io as _io
+                    from PIL import Image as _Image  # type: ignore[import-not-found]
+
+                    with _Image.open(_io.BytesIO(jpeg)) as im:
+                        w, h = im.size
+                        px = int(round(res.point[0] * (w - 1) / 1000.0))
+                        py = int(round(res.point[1] * (h - 1) / 1000.0))
+                        crop = im.crop((max(0, px - 80), max(0, py - 24), min(w, px + 80), min(h, py + 24)))
+                        buf = _io.BytesIO()
+                        crop.save(buf, format="JPEG", quality=85)
+                        snippet = ocr_inst.extract_text(buf.getvalue())
+                        return _is_protected_text(snippet)
+                except Exception:
+                    return ""
+        return ""
+
     async def _execute_click(
         self,
         label: str,
@@ -678,13 +739,14 @@ class FastActor:
                         await self.overlay.status("working", desc)
 
                     # Pure deictic single click ("click here") skips screen capture completely (<1 ms!)
+                    click_jpeg: bytes | None = None
                     if len(labels) == 1 and labels[0].strip().lower() == "@cursor":
                         deictic_hit = self._resolve_deictic_cursor(eff_region)
                         results = [deictic_hit]
                     else:
-                        jpeg = await self._capture_masked(region=eff_region)
+                        click_jpeg = await self._capture_masked(region=eff_region)
                         results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
-                            jpeg, labels, http, region=eff_region, zoom_refine=step.zoom_refine,
+                            click_jpeg, labels, http, region=eff_region, zoom_refine=step.zoom_refine,
                         )
                         ocr_hits += dh_ocr
                         vlm_calls += dh_vlm
@@ -719,6 +781,19 @@ class FastActor:
                                 index=idx, kind=step.kind, status="not_found",
                                 elapsed_ms=round(monotonic_ms() - t_step, 2),
                                 detail={"target": lbl, "reason": res.reason if res else "not_found"},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="escalate_planner", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        chrome_hit = self._check_chrome_guard(lbl, res, click_jpeg)
+                        if chrome_hit:
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="blocked_chrome",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"target": lbl, "chrome_control": chrome_hit},
                             ))
                             return ActorRunResult(
                                 ok=False, status="escalate_planner", steps=outcomes,
@@ -1266,7 +1341,7 @@ class FastActor:
                     if first_timeout_ms <= 9500.0:
                         first_timeout_ms = 18000.0
                     idle_ms = max(2500.0, float(step.idle_timeout_ms or 8000.0))
-                    settle_ms = max(250.0, min(900.0, float(step.settle_ms or 480.0)))
+                    settle_ms = max(200.0, min(900.0, float(step.settle_ms if step.settle_ms is not None else 460.0)))
                     wb = step.watch_box if step.watch_box is not None else (40.0, 340.0, 960.0, 920.0)
                     cycle_reports: list[dict[str, Any]] = []
 
@@ -1338,6 +1413,8 @@ class FastActor:
 
                             still_since_w: float | None = None
                             live_frames = 0
+                            follow_moves = 0
+                            last_follow_ms = 0.0
                             t_live0 = monotonic_ms()
                             while (monotonic_ms() - cyc_t0) < cyc_budget_ms + 12000.0:
                                 if self._check_external_abort():
@@ -1349,14 +1426,20 @@ class FastActor:
                                     fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 try:
                                     gray = decode_jpeg_gray(fi.jpeg_bytes)
-                                    _pt, _tmv, gmv = mot.update_gray(gray)
+                                    pt_now, _tmv, gmv = mot.update_gray(gray)
                                 except Exception:
                                     break
                                 live_frames += 1
+                                now_ms = monotonic_ms()
+                                if step.follow_cursor and (now_ms - last_follow_ms) >= 45.0:
+                                    fx, fy = self._norm_to_screen(pt_now, eff_region)
+                                    self.takeover.note_agent_move(fx, fy)
+                                    await self.client.move_abs(fx, fy)
+                                    last_follow_ms = now_ms
+                                    follow_moves += 1
                                 if gmv >= 1.5 or mot.last_roi_motion >= 0.08:
                                     still_since_w = None
                                 else:
-                                    now_ms = monotonic_ms()
                                     if still_since_w is None:
                                         still_since_w = now_ms
                                     elif (now_ms - still_since_w) >= settle_ms:
@@ -1391,6 +1474,7 @@ class FastActor:
                             "final_point": list(cur_pt),
                             "live_frames": live_frames,
                             "live_fps": live_fps,
+                            "follow_moves": follow_moves,
                             "clicked": step.click_after,
                         })
                         if cyc < cycles_req:
@@ -1449,7 +1533,7 @@ class FastActor:
                         still_since: float | None = None
                         t_track0 = monotonic_ms()
                         max_ms = max(400.0, float(step.track_timeout_ms))
-                        settle_ms = max(150.0, float(step.settle_ms))
+                        settle_ms = max(150.0, float(step.settle_ms if step.settle_ms is not None else 650.0))
                         try:
                             tracker = LocalMotionTracker(j0, start_pt[0], start_pt[1])
                         except Exception:

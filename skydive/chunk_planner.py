@@ -21,6 +21,7 @@ from .instant_commands import InstantCommandRouter, describe_plan
 from .pointing import normalize_pointing_url
 from .safety_guard import ActionSafetyGuard
 from .timing import monotonic_ms
+from .visual_stream import VisualEventStream, compose_keyframe_strip
 
 _SUPPORTED_CLI_BRAINS: tuple[str, ...] = ("claude", "codex", "opencode", "agy")
 
@@ -212,6 +213,8 @@ Return ONLY valid JSON:
 {
   "done": false,
   "reply": "short 1-line summary or remembered facts (keep key facts here across turns!)",
+  "memory_set": {"key": "fact to persist across turns"},
+  "memory_delete": ["obsolete_key"],
   "steps": [
     {"kind": "click", "target": "Analytics"},
     {"kind": "wait_settle"},
@@ -240,10 +243,13 @@ Rules:
 - When an object is about to move/shuffle rapidly on screen and you must follow where it lands:
   - If a dynamic challenge reveals/highlights an object and then rapidly moves/shuffles identical objects across one or more rounds (e.g. shell/cup shuffle or moving-target tracking), emit {"kind": "watch_and_track", "click_after": true, "repeat": <rounds>} right after clicking Start (in the SAME chunk!) so System-1 auto-latches every reveal at 60 FPS and tracks all objects until settled without missing fast windows between LLM turns.
   - If you already see the specific target right before motion starts, you may also emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true}.
+- If a second image (Recent transient screen changes strip, labeled T-X.Xs) is attached, read it carefully — it shows brief flash reveals or overlays that appeared and disappeared while the previous turn was running.
 - If [NEW SPOKEN INSTRUCTION] appears in the audio transcript, prioritize acting on that new spoken instruction immediately!
-- Before clicking a final Save/Submit button on a multi-field form, double-check computed numbers (e.g. full-time vs part-time years), dates, and optional fields that should stay blank.
+- NEVER click page/app header chrome controls (like Sound on/Muted, Exit, Records, Agent Guide, Help) unless the user goal explicitly asks you to.
+- Use optional "memory_set" (key-value JSON) to store important rules, constraints, route/schedule facts, source data, or explicit arithmetic steps (e.g. summing individual date spans/durations before entering totals) across turns; it stays pinned in [Pinned Working Memory] and is never pruned.
+- Before clicking a final Save/Submit button on a multi-field form, inspect EVERY visible field, checkbox (checked=true/false), dropdown, and date input in the UI digest/screenshot to confirm none are accidentally blank, unchecked, or extra-checked, and double-check computed numbers (e.g. full-time vs part-time years) and optional fields that should stay blank.
 - Never set "done": true in the same round as clicking Save/Submit; confirm the saved/completed state on the next screenshot before setting "done": true with "steps": [].
-- Put important remembered facts from the current screen or audio in "reply" so they persist across turns. When switching tabs/views or scrolling away from source information, transcribe ALL key values you will need later verbatim into "reply" so they stay in text memory after earlier screenshots are pruned.
+- Put important remembered facts from the current screen or audio in "reply" (and "memory_set") so they persist across turns. When switching tabs/views or scrolling away from source information, transcribe ALL key values you will need later verbatim into "memory_set"/"reply" so they stay in text memory after earlier screenshots are pruned.
 - In GUIDE mode, emit only {"kind": "annotate", ...} or target clicks to highlight — the runtime will highlight targets without clicking.
 """
 
@@ -269,6 +275,8 @@ class DoResult:
     cached_prompt_tokens: int = 0
     kv_cache_hit_rate: float = 0.0
     reflection_triggers: int = 0
+    transient_strips_attached: int = 0
+    working_memory: dict[str, Any] = field(default_factory=dict)
     planned_steps: list[dict[str, Any]] = field(default_factory=list)
     review_prompt: dict[str, Any] | None = None
     takeover: dict[str, Any] | None = None
@@ -362,8 +370,9 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 zoom_refine=bool(item.get("zoom_refine", False)),
                 verify_effect=item.get("verify_effect"),
                 click_after=bool(item.get("click_after", True)),
+                follow_cursor=bool(item.get("follow_cursor", False)),
                 track_timeout_ms=float(item.get("track_timeout_ms", 9000.0)),
-                settle_ms=float(item.get("settle_ms", 650.0)),
+                settle_ms=float(item["settle_ms"]) if item.get("settle_ms") is not None else None,
                 watch_box=watch_box,
                 repeat=int(item.get("repeat", 1)),
                 idle_timeout_ms=float(item.get("idle_timeout_ms", 8000.0)),
@@ -405,6 +414,8 @@ class ChunkPlanner:
         context_digest_fn: Any = None,
         audio_context_fn: Any = None,
         coordinate_grid: bool | str = "auto",
+        enable_visual_stream: bool = False,
+        guard_session_chrome: bool = True,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -424,6 +435,11 @@ class ChunkPlanner:
         self.context_digest_fn = context_digest_fn
         self.audio_context_fn = audio_context_fn
         self.coordinate_grid = coordinate_grid
+        self.enable_visual_stream = bool(enable_visual_stream)
+        self.guard_session_chrome = bool(guard_session_chrome)
+        self._visual_stream: VisualEventStream | None = None
+        self.working_memory: dict[str, Any] = {}
+        self._memory_goal: str = ""
         self._seen_audio_lines: set[str] = set()
         self.last_telemetry: dict[str, Any] = {}
         self.instant = InstantCommandRouter()
@@ -438,7 +454,52 @@ class ChunkPlanner:
             takeover_policy=takeover_policy,
             verify_effects=verify_effects,
             privacy_masking=privacy_masking,
+            guard_session_chrome=guard_session_chrome,
         )
+
+    def reset_memory(self) -> None:
+        """Clear pinned structured working memory."""
+        self.working_memory.clear()
+        self._memory_goal = ""
+
+    def _apply_memory_updates(self, plan_obj: dict[str, Any]) -> None:
+        """Apply optional memory_set / memory_delete updates emitted by the planner."""
+        mem_del = plan_obj.get("memory_delete")
+        if isinstance(mem_del, list):
+            for k in mem_del:
+                ks = str(k).strip()
+                if ks:
+                    self.working_memory.pop(ks, None)
+        mem_set = plan_obj.get("memory_set")
+        if isinstance(mem_set, dict):
+            for k, v in mem_set.items():
+                ks = str(k).strip()[:64]
+                if not ks:
+                    continue
+                if v is None:
+                    self.working_memory.pop(ks, None)
+                elif isinstance(v, (str, int, float, bool)):
+                    self.working_memory[ks] = v if not isinstance(v, str) else v[:240]
+                else:
+                    self.working_memory[ks] = json.dumps(v, ensure_ascii=False)[:240]
+            while len(self.working_memory) > 24:
+                oldest = next(iter(self.working_memory))
+                self.working_memory.pop(oldest, None)
+
+    def _format_working_memory(self) -> str:
+        if not self.working_memory:
+            return ""
+        return "[Pinned Working Memory]:\n" + json.dumps(self.working_memory, ensure_ascii=False)
+
+    def _pop_transient_strip(self, current_jpeg: bytes) -> bytes:
+        vs = self._visual_stream
+        if vs is None:
+            return b""
+        transient = vs.pop_transient_keyframes(current_jpeg, max_frames=3)
+        vs.note_reference_frame(current_jpeg)
+        if not transient:
+            return b""
+        return compose_keyframe_strip(transient, max_frames=3, tile_width=480)
 
     def steer(self, message: str) -> None:
         self.actor.steer(message)
@@ -589,9 +650,10 @@ class ChunkPlanner:
         history: list[str],
         digest: str = "",
         reflection_hint: str = "",
-    ) -> tuple[dict[str, Any] | None, str]:
+    ) -> tuple[dict[str, Any] | None, str, bool]:
         """Zero-API-key planner delegating to local authenticated claude/codex/opencode/agy CLI (DeskDive #307)."""
         jpeg = await self.actor._capture_masked(region=region)
+        strip_jpeg = self._pop_transient_strip(jpeg)
         use_grid = (
             self.coordinate_grid is True
             or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
@@ -602,12 +664,25 @@ class ChunkPlanner:
         with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
             tf.write(jpeg)
             img_path = tf.name
+        strip_path = ""
+        if strip_jpeg:
+            with tempfile.NamedTemporaryFile(prefix="skydive-strip-", suffix=".jpg", delete=False) as sf:
+                sf.write(strip_jpeg)
+                strip_path = sf.name
+        mem_txt = self._format_working_memory()
         parts = [
             CHUNK_SYSTEM_PROMPT,
             f"Screen screenshot path: {img_path}",
             f"Mode: {mode}\nGoal: {goal}",
             f"Previous rounds:\n{hist_txt}",
         ]
+        if mem_txt:
+            parts.append(mem_txt)
+        if strip_path:
+            parts.append(
+                f"Recent transient screen changes strip path: {strip_path}\n"
+                "(Shows brief flash reveals/overlays captured T-X.Xs before the current screen while the previous turn ran.)"
+            )
         if digest:
             parts.append(f"Structured UI digest:\n{digest}")
         if reflection_hint:
@@ -618,6 +693,9 @@ class ChunkPlanner:
         if cli_name == "claude":
             cmd = [cli_path, "-p", prompt, "--output-format", "text"]
         elif cli_name == "codex":
+            img_args = ["-i", img_path]
+            if strip_path:
+                img_args += ["-i", strip_path]
             fallback_cmd = [
                 cli_path,
                 "exec",
@@ -625,8 +703,7 @@ class ChunkPlanner:
                 "--ephemeral",
                 "-s",
                 "read-only",
-                "-i",
-                img_path,
+                *img_args,
                 "--",
                 prompt,
             ]
@@ -637,8 +714,7 @@ class ChunkPlanner:
                 "--ephemeral",
                 "-s",
                 "read-only",
-                "-i",
-                img_path,
+                *img_args,
                 "--ignore-user-config",
                 "--ignore-rules",
                 "--effort",
@@ -689,16 +765,19 @@ class ChunkPlanner:
                 err_raw = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0 and not raw:
                 err_s = err_raw[:160]
-                return None, f"cli_planner_failed:{cli_name}:{err_s}"
+                return None, f"cli_planner_failed:{cli_name}:{err_s}", bool(strip_jpeg)
             parsed = _extract_json_object(raw)
             if parsed is None:
-                return None, f"cli_planner_invalid_json:{cli_name}:{raw[:120]}"
-            return parsed, ""
+                return None, f"cli_planner_invalid_json:{cli_name}:{raw[:120]}", bool(strip_jpeg)
+            return parsed, "", bool(strip_jpeg)
         except Exception as exc:
-            return None, f"cli_planner_error:{cli_name}:{type(exc).__name__}:{exc}"
+            return None, f"cli_planner_error:{cli_name}:{type(exc).__name__}:{exc}", bool(strip_jpeg)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(img_path)
+            if strip_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(strip_path)
 
     async def _plan_chunk_with_llm(
         self,
@@ -712,7 +791,7 @@ class ChunkPlanner:
         round_num: int = 1,
         last_feedback: str = "",
         reflection_hint: str = "",
-    ) -> tuple[dict[str, Any] | None, str, str, int, int]:
+    ) -> tuple[dict[str, Any] | None, str, str, int, int, bool]:
         digest = await self._collect_context_digest(region)
         audio_txt = await self._collect_audio_context()
         if audio_txt:
@@ -735,15 +814,16 @@ class ChunkPlanner:
         if not endpoint:
             cli_hit = detect_cli_planner(self.planner_cli)
             if cli_hit is not None:
-                obj, err = await self._plan_chunk_with_cli(
+                obj, err, had_strip = await self._plan_chunk_with_cli(
                     cli_hit[0], cli_hit[1], goal,
                     mode=mode, region=region, history=history,
                     digest=digest, reflection_hint=reflection_hint,
                 )
-                return obj, err, "cli_planner", 0, 0
-            return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL or SKYDIVE_PLANNER_CLI=auto", "chunk_planner", 0, 0
+                return obj, err, "cli_planner", 0, 0, had_strip
+            return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL or SKYDIVE_PLANNER_CLI=auto", "chunk_planner", 0, 0, False
         model = self.planner_model or "qwen3-vl:2b-instruct"
         jpeg = await self.actor._capture_masked(region=region)
+        strip_jpeg = self._pop_transient_strip(jpeg)
         use_grid = (
             self.coordinate_grid is True
             or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
@@ -751,10 +831,16 @@ class ChunkPlanner:
         if use_grid:
             jpeg = draw_coordinate_grid(jpeg)
         img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+        strip_uri = (
+            "data:image/jpeg;base64," + base64.b64encode(strip_jpeg).decode("ascii")
+            if strip_jpeg
+            else ""
+        )
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.planner_api_key:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
 
+        mem_txt = self._format_working_memory()
         use_prefix = self.conversation_mode == "prefix_cache" and messages is not None
         appended_user = False
         if use_prefix:
@@ -764,20 +850,24 @@ class ChunkPlanner:
             turn_lines = [f"Round {round_num} | Mode: {mode}"]
             if round_num == 1:
                 turn_lines.append(f"Goal: {goal}")
+            if mem_txt:
+                turn_lines.append(mem_txt)
             if last_feedback:
                 turn_lines.append(f"Previous round outcome: {last_feedback}")
+            if strip_uri:
+                turn_lines.append(
+                    "[Transient screen changes strip attached as image 2: shows brief flash reveals/overlays that appeared T-X.Xs before the current screenshot.]"
+                )
             if digest:
                 turn_lines.append(f"Structured UI digest:\n{digest}")
             if reflection_hint:
                 turn_lines.append(f"[Reflect] {reflection_hint}")
             turn_lines.append("Return ONLY valid JSON for the next chunk.")
-            messages.append({
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": img_uri}},
-                    {"type": "text", "text": "\n".join(turn_lines)},
-                ],
-            })
+            user_content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": img_uri}}]
+            if strip_uri:
+                user_content.append({"type": "image_url", "image_url": {"url": strip_uri}})
+            user_content.append({"type": "text", "text": "\n".join(turn_lines)})
+            messages.append({"role": "user", "content": user_content})
             appended_user = True
             outbound_messages = prune_prefix_messages(
                 messages,
@@ -787,20 +877,24 @@ class ChunkPlanner:
         else:
             hist_txt = "\n".join(f"- {h}" for h in history[-4:]) if history else "(none)"
             parts = [f"Mode: {mode}", f"Goal: {goal}", f"Previous rounds:\n{hist_txt}"]
+            if mem_txt:
+                parts.append(mem_txt)
+            if strip_uri:
+                parts.append(
+                    "[Transient screen changes strip attached as image 2: shows brief flash reveals/overlays captured T-X.Xs before the current screen.]"
+                )
             if digest:
                 parts.append(f"Structured UI digest:\n{digest}")
             if reflection_hint:
                 parts.append(f"[Reflect] {reflection_hint}")
             parts.append("Return JSON now.")
+            st_content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": img_uri}}]
+            if strip_uri:
+                st_content.append({"type": "image_url", "image_url": {"url": strip_uri}})
+            st_content.append({"type": "text", "text": "\n".join(parts)})
             outbound_messages = [
                 {"role": "system", "content": CHUNK_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": img_uri}},
-                        {"type": "text", "text": "\n".join(parts)},
-                    ],
-                },
+                {"role": "user", "content": st_content},
             ]
 
         def _rollback_dangling_user() -> None:
@@ -861,7 +955,7 @@ class ChunkPlanner:
                     if use_prefix and messages is not None:
                         messages.append({"role": "assistant", "content": raw})
                         appended_user = False
-                    return parsed, "", "chunk_planner", total_ptoks, total_ctoks
+                    return parsed, "", "chunk_planner", total_ptoks, total_ctoks, bool(strip_jpeg)
                 # Resilient 1-retry repair on malformed JSON (MiniSkydive #95)
                 if attempt == 0:
                     repair_msgs = list(outbound_messages) + [
@@ -874,12 +968,12 @@ class ChunkPlanner:
                     outbound_messages = repair_msgs
                     continue
                 _rollback_dangling_user()
-                return None, f"planner_invalid_json:{raw[:120]}", "chunk_planner", total_ptoks, total_ctoks
+                return None, f"planner_invalid_json:{raw[:120]}", "chunk_planner", total_ptoks, total_ctoks, bool(strip_jpeg)
             except Exception as exc:
                 _rollback_dangling_user()
-                return None, f"planner_error:{type(exc).__name__}:{exc}", "chunk_planner", total_ptoks, total_ctoks
+                return None, f"planner_error:{type(exc).__name__}:{exc}", "chunk_planner", total_ptoks, total_ctoks, bool(strip_jpeg)
         _rollback_dangling_user()
-        return None, "planner_invalid_json:empty", "chunk_planner", total_ptoks, total_ctoks
+        return None, "planner_invalid_json:empty", "chunk_planner", total_ptoks, total_ctoks, bool(strip_jpeg)
 
     async def execute(
         self,
@@ -983,6 +1077,19 @@ class ChunkPlanner:
                 )
 
             # Tier 1: Split-brain multi-step chunk planner (prefix_cache rolling context + smart reflection)
+            if self._memory_goal and self._memory_goal != instruction:
+                self.working_memory.clear()
+            self._memory_goal = instruction
+            self.actor._active_goal = instruction
+
+            if self.enable_visual_stream and hasattr(self.client, "capture"):
+                self._visual_stream = VisualEventStream(
+                    self.client,
+                    overlay=self.overlay,
+                    region=region,
+                )
+                await self._visual_stream.start()
+
             history: list[str] = []
             conv_messages: list[dict[str, Any]] = []
             total_clicks = 0
@@ -994,6 +1101,7 @@ class ChunkPlanner:
             planner_calls = 0
             rounds_exec = 0
             reflect_triggers = 0
+            transient_strips = 0
             stall_count = 0
             last_step_sig = ""
             last_feedback = ""
@@ -1019,6 +1127,8 @@ class ChunkPlanner:
                     "cached_prompt_tokens": total_ctoks,
                     "kv_cache_hit_rate": _hit_rate(),
                     "reflection_triggers": reflect_triggers,
+                    "transient_strips_attached": transient_strips,
+                    "working_memory_keys": len(self.working_memory),
                     "conversation_mode": self.conversation_mode,
                     "planned_steps_count": len(all_planned),
                 }
@@ -1027,7 +1137,9 @@ class ChunkPlanner:
                 rounds_exec = rnd
                 if self.overlay is not None:
                     await self.overlay.status("working", f"Planning chunk {rnd}: {instruction[:48]}")
-                plan_obj, err, route_used, ptoks, ctoks = await self._plan_chunk_with_llm(
+                if self._visual_stream is not None:
+                    self._visual_stream.resume()
+                plan_obj, err, route_used, ptoks, ctoks, had_strip = await self._plan_chunk_with_llm(
                     instruction,
                     mode=eff_mode,
                     region=region,
@@ -1042,6 +1154,8 @@ class ChunkPlanner:
                 planner_calls += 1
                 total_ptoks += ptoks
                 total_ctoks += ctoks
+                if had_strip:
+                    transient_strips += 1
                 _sync_telemetry()
                 if plan_obj is None:
                     return DoResult(
@@ -1061,11 +1175,14 @@ class ChunkPlanner:
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
                         reflection_triggers=reflect_triggers,
+                        transient_strips_attached=transient_strips,
+                        working_memory=dict(self.working_memory),
                         planned_steps=all_planned,
                         effect_warnings=all_warnings,
                         error=err,
                     )
 
+                self._apply_memory_updates(plan_obj)
                 last_reply = str(plan_obj.get("reply") or "")
                 raw_steps = plan_obj.get("steps") if isinstance(plan_obj.get("steps"), list) else []
                 steps = _parse_steps_list(raw_steps, region)
@@ -1092,6 +1209,8 @@ class ChunkPlanner:
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
                         reflection_triggers=reflect_triggers,
+                        transient_strips_attached=transient_strips,
+                        working_memory=dict(self.working_memory),
                         planned_steps=all_planned,
                         effect_warnings=all_warnings,
                     )
@@ -1122,12 +1241,20 @@ class ChunkPlanner:
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
                         reflection_triggers=reflect_triggers,
+                        transient_strips_attached=transient_strips,
+                        working_memory=dict(self.working_memory),
                         planned_steps=all_planned,
                         guide_boxes=g_boxes,
                         guide_arrows=g_arrows,
                     )
 
-                run_res = await self.actor.run_chunk(steps)
+                if self._visual_stream is not None:
+                    self._visual_stream.pause()
+                try:
+                    run_res = await self.actor.run_chunk(steps)
+                finally:
+                    if self._visual_stream is not None:
+                        self._visual_stream.resume()
                 total_clicks += run_res.clicks_executed
                 total_ocr += run_res.fast_ocr_hits
                 total_vlm += run_res.vlm_calls
@@ -1154,6 +1281,8 @@ class ChunkPlanner:
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
                         reflection_triggers=reflect_triggers,
+                        transient_strips_attached=transient_strips,
+                        working_memory=dict(self.working_memory),
                         planned_steps=all_planned,
                         review_prompt=run_res.review_prompt,
                         takeover=run_res.takeover,
@@ -1163,6 +1292,7 @@ class ChunkPlanner:
                     last_feedback = f"Steered by user: {run_res.steering_message}"
                     history.append(f"Round {rnd} steered by user: {run_res.steering_message}")
                     instruction = run_res.steering_message
+                    self.actor._active_goal = instruction
                     stall_count = 0
                     continue
                 if run_res.ok and bool(plan_obj.get("done")):
@@ -1184,6 +1314,8 @@ class ChunkPlanner:
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
                         reflection_triggers=reflect_triggers,
+                        transient_strips_attached=transient_strips,
+                        working_memory=dict(self.working_memory),
                         planned_steps=all_planned,
                         effect_warnings=all_warnings,
                     )
@@ -1195,6 +1327,11 @@ class ChunkPlanner:
                     str(o.detail.get("target") or "")
                     for o in run_res.steps
                     if o.status == "not_found"
+                ]
+                blocked_chrome = [
+                    str(o.detail.get("chrome_control") or o.detail.get("target") or "")
+                    for o in run_res.steps
+                    if o.status == "blocked_chrome"
                 ]
                 had_problem = (
                     run_res.status == "escalate_planner"
@@ -1210,6 +1347,10 @@ class ChunkPlanner:
                 fb_bits = [f"status={run_res.status}", f"clicks={run_res.clicks_executed}"]
                 if not_found_targets:
                     fb_bits.append(f"not_found={not_found_targets}")
+                if blocked_chrome:
+                    fb_bits.append(
+                        f"blocked_chrome_control={blocked_chrome} (do NOT click header/audio/exit chrome unless explicitly asked)"
+                    )
                 if run_res.effect_warnings:
                     fb_bits.append(f"warnings={len(run_res.effect_warnings)} (no visual change)")
                 last_feedback = ", ".join(fb_bits)
@@ -1242,9 +1383,15 @@ class ChunkPlanner:
                 cached_prompt_tokens=total_ctoks,
                 kv_cache_hit_rate=_hit_rate(),
                 reflection_triggers=reflect_triggers,
+                transient_strips_attached=transient_strips,
+                working_memory=dict(self.working_memory),
                 planned_steps=all_planned,
                 effect_warnings=all_warnings,
             )
         finally:
+            if self._visual_stream is not None:
+                with contextlib.suppress(Exception):
+                    await self._visual_stream.stop()
+                self._visual_stream = None
             if own_http:
                 await http.aclose()

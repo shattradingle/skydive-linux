@@ -74,9 +74,11 @@ class SeatAudioTranscriber:
         device: str = "cpu",
         compute_type: str = "int8",
         rms_threshold: float = 0.008,
-        silence_gap_s: float = 0.45,
-        max_utterance_s: float = 4.5,
-        min_utterance_s: float = 0.35,
+        silence_gap_s: float = 0.28,
+        max_utterance_s: float = 2.6,
+        min_utterance_s: float = 0.25,
+        streaming_partial: bool = True,
+        partial_interval_s: float = 1.0,
     ) -> None:
         safe = _SAFE_ID_RE.sub("_", str(seat_id or "default")).strip("_")[:32] or "default"
         self.sink_name = f"skydive_seat_{safe}"
@@ -87,12 +89,15 @@ class SeatAudioTranscriber:
         self.silence_gap_s = float(silence_gap_s)
         self.max_utterance_s = float(max_utterance_s)
         self.min_utterance_s = float(min_utterance_s)
+        self.streaming_partial = bool(streaming_partial)
+        self.partial_interval_s = max(0.4, float(partial_interval_s))
         self._module_id: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._buf_lock = threading.Lock()
         self._lines: deque[tuple[float, str]] = deque(maxlen=64)
+        self._partial_line: tuple[float, str] | None = None
         self._last_read_seq = 0
         self._t0 = time.monotonic()
         self._started = False
@@ -148,7 +153,7 @@ class SeatAudioTranscriber:
                     "--format=s16le",
                     "--rate=16000",
                     "--channels=1",
-                    "--latency-msec=80",
+                    "--latency-msec=40",
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -187,6 +192,25 @@ class SeatAudioTranscriber:
         with self._buf_lock:
             self.utterances_transcribed += 1
             self._lines.append((now, cleaned))
+            self._partial_line = None
+
+    def _set_partial_line(self, text: str) -> None:
+        cleaned = " ".join(text.split()).strip()
+        if not cleaned:
+            return
+        now = time.monotonic()
+        with self._buf_lock:
+            self._partial_line = (now, cleaned)
+
+    def recent_events(self, *, window_s: float = 90.0) -> list[tuple[float, float, str]]:
+        """Return timestamped (mono_ts, rel_s, text) utterances for cross-modal alignment."""
+        now = time.monotonic()
+        with self._buf_lock:
+            return [
+                (ts, round(ts - self._t0, 2), txt)
+                for ts, txt in self._lines
+                if (now - ts) <= window_s
+            ]
 
     def pop_new_utterances(self, *, max_chars: int = 800) -> str:
         """Return only utterances transcribed since the last call to pop_new_utterances()."""
@@ -203,10 +227,11 @@ class SeatAudioTranscriber:
 
     def _capture_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None and np is not None
-        chunk_bytes = 3200  # 100 ms @ 16 kHz mono s16le
+        chunk_bytes = 1600  # 50 ms @ 16 kHz mono s16le for low-latency VAD
         speech_chunks: list[Any] = []
         speech_dur = 0.0
         silence_dur = 0.0
+        last_partial_dur = 0.0
         stdout = self._proc.stdout
 
         while not self._stop_ev.is_set():
@@ -228,17 +253,42 @@ class SeatAudioTranscriber:
                 speech_dur += dur
                 silence_dur += dur
 
+            if (
+                self.streaming_partial
+                and speech_chunks
+                and silence_dur < self.silence_gap_s
+                and speech_dur < self.max_utterance_s
+                and (speech_dur - last_partial_dur) >= self.partial_interval_s
+            ):
+                last_partial_dur = speech_dur
+                partial_audio = np.concatenate(speech_chunks)
+                with contextlib.suppress(Exception):
+                    ptxt = self._transcribe_samples(partial_audio)
+                    if ptxt:
+                        self._set_partial_line(ptxt)
+
             if speech_chunks and (
                 silence_dur >= self.silence_gap_s or speech_dur >= self.max_utterance_s
             ):
+                hit_max = speech_dur >= self.max_utterance_s and silence_dur < self.silence_gap_s
                 audio = np.concatenate(speech_chunks)
+                # Preserve 250ms tail overlap when splitting continuous speech mid-sentence
+                tail = audio[-4000:].copy() if (hit_max and len(audio) > 4000) else None
                 speech_chunks.clear()
-                speech_dur = 0.0
+                if tail is not None:
+                    speech_chunks.append(tail)
+                    speech_dur = len(tail) / 16000.0
+                else:
+                    speech_dur = 0.0
                 silence_dur = 0.0
+                last_partial_dur = 0.0
                 with contextlib.suppress(Exception):
                     txt = self._transcribe_samples(audio)
                     if txt:
                         self._record_line(txt)
+                    else:
+                        with self._buf_lock:
+                            self._partial_line = None
 
     def recent_transcript(self, *, max_chars: int = 1200, window_s: float = 90.0) -> str:
         """Return recent spoken transcript lines within `window_s` seconds, capped to `max_chars`."""
@@ -249,6 +299,9 @@ class SeatAudioTranscriber:
                 for ts, txt in self._lines
                 if (now - ts) <= window_s
             ]
+            if self._partial_line is not None and (now - self._partial_line[0]) <= 6.0:
+                pts, ptxt = self._partial_line
+                rows.append(f"[+{pts - self._t0:.1f}s live] {ptxt}")
         if not rows:
             return ""
         joined = "\n".join(rows)

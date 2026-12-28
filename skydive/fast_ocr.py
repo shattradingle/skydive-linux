@@ -104,6 +104,9 @@ def _is_isolated_span(words: list[OCRWord], start_idx: int, n_tok: int) -> bool:
             continue
         if w.line_key != line_key:
             continue
+        # Ignore 1-char checkbox/bullet/radio glyph artifacts (e.g. '☐' misread as '7'/'b'/'o') next to a control label
+        if len(w.word) == 1 and (w.x2 - w.x1) <= max(18, int((y2 - y1) * 1.4)):
+            continue
         # Neighboring word on the same line within normal word-spacing distance -> prose, not isolated control
         if w.x2 <= x1 and (x1 - w.x2) < gap_thresh:
             return False
@@ -274,6 +277,16 @@ class FastOCR:
         for i in text_indices:
             out[i] = _match_phrase(words1, token_sets[i], iw, ih, require_isolated_single=True)
 
+        # If any text targets were missed on 1x (common for 9-11px UI text like 3-letter acronyms on scaled captures),
+        # retry on a 2x upscaled grayscale pass before paying for slow VLM fallback.
+        if any(out[i] is None for i in text_indices) and max(iw, ih) <= 1600:
+            up_w, up_h = iw * 2, ih * 2
+            up_img = first_img.resize((up_w, up_h), Image.Resampling.BILINEAR)
+            words_up = self._scan_gray_bytes(up_img.tobytes(), up_w, up_h)
+            for i in text_indices:
+                if out[i] is None:
+                    out[i] = _match_phrase(words_up, token_sets[i], up_w, up_h, require_isolated_single=True)
+
         # Only run opposite-polarity pass if a text-labeled target was missed (e.g. bright button on dark UI)
         if any(out[i] is None for i in text_indices):
             blur = img.filter(ImageFilter.BoxBlur(radius=9))
@@ -292,6 +305,24 @@ class FastOCR:
                         out[i] = _match_phrase(words2, token_sets[i], iw, ih, require_isolated_single=True)
 
         return out
+
+    def extract_text(self, jpeg_bytes: bytes) -> str:
+        """Return plain whitespace-joined OCR tokens from a JPEG frame/crop (auto-handles dark/light polarity)."""
+        if not self._available or not jpeg_bytes:
+            return ""
+        try:
+            from PIL import Image, ImageOps, ImageStat
+        except ImportError:
+            return ""
+        img = Image.open(io.BytesIO(jpeg_bytes)).convert("L")
+        iw, ih = max(1, img.width), max(1, img.height)
+        is_dark = float(ImageStat.Stat(img).mean[0]) < 128.0
+        gray = ImageOps.invert(img) if is_dark else img
+        if max(iw, ih) < 320:
+            iw, ih = iw * 2, ih * 2
+            gray = gray.resize((iw, ih), Image.Resampling.BILINEAR)
+        words = self._scan_gray_bytes(gray.tobytes(), iw, ih)
+        return " ".join(w.word for w in words)
 
     def close(self) -> None:
         with self._lock:

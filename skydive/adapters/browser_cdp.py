@@ -143,6 +143,7 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
           entry.value = String(el.value || '').slice(0, 120);
         } else if (tag === 'select') {
           entry.value = String(el.value || '');
+          entry.options = Array.from(el.options || []).map(o => (o.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
         }
         elements.push(entry);
       }
@@ -156,6 +157,9 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
   return {
     url: window.location.href,
     title: document.title || '',
+    scroll_y: Math.round(window.scrollY || 0),
+    scroll_height: Math.round((document.documentElement && document.documentElement.scrollHeight) || 0),
+    viewport_height: Math.round(window.innerHeight || 0),
     elements,
     truncated,
   };
