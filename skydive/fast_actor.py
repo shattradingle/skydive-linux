@@ -186,6 +186,8 @@ class ActorStep:
     release_on: str = ""
     sample_notes: int = 0
     transpose: bool = False
+    reset_on_pause_ms: int = 0
+    on_beat: bool = False
 
 
 @dataclass

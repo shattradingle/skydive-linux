@@ -338,7 +338,7 @@ class ReactiveControl:
         self.result.metrics.update(presses=count, stopped=False)
 
     async def audio_trigger(self) -> None:
-        from .audio_dsp import matches_phrase
+        from .audio_dsp import detect_reference_change, matches_phrase
 
         dsp = getattr(self.source, "dsp", None)
         step = self.step
@@ -347,32 +347,93 @@ class ReactiveControl:
         length = int(step.sample_notes)
         if not 0 <= length <= 32:
             raise ValueError("invalid sample length")
+        reset_on_pause_ms = int(getattr(step, "reset_on_pause_ms", 0) or 0)
+        if reset_on_pause_ms < 0:
+            raise ValueError("invalid reset_on_pause_ms")
+        pause_s = reset_on_pause_ms / 1000.0
+        on_beat = bool(getattr(step, "on_beat", False))
         notes: list[int] = []
+        phrase_events: list[Any] = []
+        relearning = False
+        resets = 0
         seq = hits = 0
         reference: list[int] = []
         # Include notes from up to 2.5s before step start when learning a sample phrase so we don't miss its attack.
         cutoff = self.start - 2.5 if length else self.start
-        while time.monotonic() < self.deadline and not self.interrupted():
-            for event in dsp.since(seq):
-                seq = event.seq
-                if event.timestamp < cutoff:
-                    continue
-                if length:
-                    if event.midi is None:
+        try:
+            while time.monotonic() < self.deadline and not self.interrupted():
+                for event in dsp.since(seq):
+                    seq = event.seq
+                    if event.timestamp < cutoff:
                         continue
-                    if len(reference) < length:
-                        reference.append(event.midi)
-                        continue
-                    notes.append(event.midi)
-                    if not matches_phrase(notes, reference, transpose=step.transpose):
-                        continue
-                if self.interrupted():
-                    return
-                await self.actor._press_chord(step.keys)
-                hits += 1
-                self.result.metrics.update(fired=hits, latency_ms=round((time.monotonic() - event.timestamp) * 1000, 2))
-                if hits >= max(1, min(step.repeat, 128)):
-                    return
-            await asyncio.sleep(0.004)
-        if self.result.status == "ok" and not hits:
-            self.result.status = "timeout"
+                    if length:
+                        if event.midi is None:
+                            continue
+                        if pause_s > 0.0 and phrase_events:
+                            gap_s = float(event.timestamp) - float(phrase_events[-1].timestamp)
+                            if gap_s >= pause_s:
+                                notes.clear()
+                                if len(reference) < length:
+                                    reference.clear()
+                                    phrase_events.clear()
+                                else:
+                                    relearning = True
+                                    phrase_events = [phrase_events[-1]]
+                            elif not relearning:
+                                phrase_events = [phrase_events[-1]]
+                        phrase_events.append(event)
+                        if len(reference) < length:
+                            reference.append(int(event.midi))
+                            continue
+                        if relearning:
+                            new_ref = detect_reference_change(
+                                phrase_events,
+                                silence_gap_s=pause_s,
+                                min_notes=length,
+                            )
+                            if new_ref is not None:
+                                reference = new_ref[:length]
+                                notes.clear()
+                                phrase_events = [event]
+                                relearning = False
+                                resets += 1
+                                self.result.metrics["reference_resets"] = resets
+                            continue
+                        notes.append(int(event.midi))
+                        if not matches_phrase(notes, reference, transpose=step.transpose):
+                            continue
+                        notes.clear()
+                    if on_beat:
+                        beat_fn = getattr(dsp, "beat_phase", None)
+                        if callable(beat_fn):
+                            est = beat_fn(now_s=time.monotonic())
+                            if est is not None and est.confidence > 0.0 and est.bpm > 0.0:
+                                wait_s = est.next_beat_s - time.monotonic()
+                                if wait_s > 0.0:
+                                    remaining = self.deadline - time.monotonic()
+                                    if remaining <= 0.0:
+                                        break
+                                    if not await self.delay(min(wait_s, remaining)):
+                                        return
+                                    if time.monotonic() >= self.deadline:
+                                        break
+                                self.result.metrics.update(
+                                    beat_bpm=est.bpm,
+                                    beat_confidence=round(est.confidence, 3),
+                                )
+                    if self.interrupted() or time.monotonic() >= self.deadline:
+                        return
+                    await self.actor._press_chord(step.keys)
+                    hits += 1
+                    self.result.metrics.update(
+                        fired=hits,
+                        latency_ms=round((time.monotonic() - event.timestamp) * 1000, 2),
+                    )
+                    if hits >= max(1, min(step.repeat, 128)):
+                        return
+                await asyncio.sleep(0.004)
+            if self.result.status == "ok" and not hits:
+                self.result.status = "timeout"
+        finally:
+            if hits:
+                self.result.metrics["fired"] = hits

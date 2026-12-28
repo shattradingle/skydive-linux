@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from types import SimpleNamespace
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from skydive.audio_dsp import (
+    AudioDSP,
+    BeatEstimate,
+    PitchFrame,
+    detect_reference_change,
+    matches_phrase,
+)
+from skydive.chunk_planner import _parse_steps_list
+from skydive.fast_actor import ActorStep, FastActor
+
+
+def _midi_to_hz(midi: int) -> float:
+    return 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+
+def _synth_melody_over_pad(
+    notes: list[int],
+    *,
+    rate: int = 16000,
+    note_step_s: float = 0.45,
+    note_dur_s: float = 0.30,
+    start_s: float = 0.25,
+    lead_amp: float = 0.42,
+    pad_amp: float = 0.14,
+) -> np.ndarray:
+    """Synthesize harmonic-rich lead melody over a continuous C3+G3 bass pad."""
+    total_s = start_s + len(notes) * note_step_s + 0.25
+    n = int(round(total_s * rate))
+    t = np.arange(n, dtype=np.float64) / rate
+
+    # Continuous softer C3 (130.81 Hz) + G3 (196.00 Hz) bass pad with gentle 2nd harmonic
+    c3 = _midi_to_hz(48)
+    g3 = _midi_to_hz(55)
+    sig = pad_amp * (
+        0.60 * np.sin(2 * np.pi * c3 * t)
+        + 0.15 * np.sin(2 * np.pi * 2 * c3 * t)
+        + 0.55 * np.sin(2 * np.pi * g3 * t)
+        + 0.12 * np.sin(2 * np.pi * 2 * g3 * t)
+    )
+
+    for idx, midi in enumerate(notes):
+        t0 = start_s + idx * note_step_s
+        t1 = t0 + note_dur_s
+        i0 = int(round(t0 * rate))
+        i1 = min(n, int(round(t1 * rate)))
+        local_t = np.arange(i1 - i0, dtype=np.float64) / rate
+        # Smooth 8 ms attack and 15 ms release envelope
+        env = np.ones_like(local_t)
+        atk = max(1, int(0.008 * rate))
+        rel = max(1, int(0.015 * rate))
+        env[:atk] = np.linspace(0.0, 1.0, atk)
+        env[-rel:] = np.linspace(1.0, 0.0, rel)
+        f0 = _midi_to_hz(midi)
+        tone = (
+            1.00 * np.sin(2 * np.pi * f0 * local_t)
+            + 0.45 * np.sin(2 * np.pi * 2 * f0 * local_t)
+            + 0.22 * np.sin(2 * np.pi * 3 * f0 * local_t)
+        )
+        sig[i0:i1] += lead_amp * env * (tone / 1.4)
+
+    return sig.astype(np.float32)
+
+
+def _synth_pulse_train(
+    beat_times: list[float],
+    *,
+    total_s: float,
+    rate: int = 16000,
+    pulse_dur_s: float = 0.055,
+    freq_hz: float = 330.0,
+) -> np.ndarray:
+    n = int(round(total_s * rate))
+    sig = np.zeros(n, dtype=np.float64)
+    plen = int(round(pulse_dur_s * rate))
+    local_t = np.arange(plen, dtype=np.float64) / rate
+    env = np.exp(-local_t / 0.018)
+    env[: max(1, int(0.003 * rate))] *= np.linspace(0.0, 1.0, max(1, int(0.003 * rate)))
+    pulse = 0.65 * env * np.sin(2 * np.pi * freq_hz * local_t)
+    for bt in beat_times:
+        i0 = int(round(bt * rate))
+        i1 = min(n, i0 + plen)
+        if i1 > i0 >= 0:
+            sig[i0:i1] += pulse[: i1 - i0]
+    return sig.astype(np.float32)
+
+
+class _DummySeat:
+    width, height = 240, 140
+    hypr = None
+
+    def __init__(self) -> None:
+        self.keys: list[tuple[int, bool]] = []
+        self.key_times: list[tuple[int, bool, float]] = []
+
+    async def key(self, k: int, down: bool) -> None:
+        self.keys.append((k, down))
+        self.key_times.append((k, down, time.monotonic()))
+
+
+def test_yin_melody_tracks_lead_note_over_low_chord_accompaniment():
+    rate = 16000
+    target = [72, 76, 79, 81, 79]  # C5-E5-G5-A5-G5
+    distractor = [72, 76, 79, 80, 79]  # 1-semitone-off (G#5 instead of A5)
+
+    pcm = _synth_melody_over_pad(target, rate=rate)
+    dsp = AudioDSP(rate)
+    chunk = 480  # 30 ms chunks
+    for i in range(0, len(pcm), chunk):
+        end = min(len(pcm), i + chunk)
+        dsp.feed(pcm[i:end], end_time=end / rate)
+
+    events = [e for e in dsp.since() if e.midi is not None]
+    extracted_notes = [e.midi for e in events]
+    assert extracted_notes == target
+
+    # Pitch contour returns PitchFrame sequence covering the exact melody notes
+    contour = dsp.pitch_contour(window_s=4.0)
+    assert contour
+    assert all(isinstance(f, PitchFrame) for f in contour)
+    assert all(0.0 <= f.confidence <= 1.0 and f.hz > 0.0 for f in contour)
+    # Collapse consecutive rounded MIDI values in high-confidence contour frames
+    strong = [round(f.midi) for f in contour if f.confidence >= 0.7]
+    collapsed: list[int] = []
+    for m in strong:
+        if not collapsed or collapsed[-1] != m:
+            collapsed.append(m)
+    assert collapsed == target
+
+    # Also verify legato transitions over a louder C3+G3 bass pad (zero silence between lead notes)
+    legato_pcm = _synth_melody_over_pad(
+        target, rate=rate, note_step_s=0.45, note_dur_s=0.45, lead_amp=0.35, pad_amp=0.22
+    )
+    legato_dsp = AudioDSP(rate)
+    for i in range(0, len(legato_pcm), 320):
+        end = min(len(legato_pcm), i + 320)
+        legato_dsp.feed(legato_pcm[i:end], end_time=end / rate)
+    assert [e.midi for e in legato_dsp.since() if e.midi is not None] == target
+
+    # Phrase matching accepts exact melody and rejects 1-semitone-off distractor
+    assert matches_phrase(extracted_notes, target)
+    assert not matches_phrase(extracted_notes, distractor)
+    assert not matches_phrase(extracted_notes, distractor, transpose=True)
+
+    # allow_mid_reset flag preserves default True and enforces boundary alignment when False
+    assert matches_phrase([60, *target], target, allow_mid_reset=True)
+    assert not matches_phrase([60, *target], target, allow_mid_reset=False)
+    assert matches_phrase(target, target, allow_mid_reset=False)
+
+
+def test_beat_phase_tracker_locks_150bpm_and_handles_tempo_shift():
+    rate = 16000
+    # Phase 1: 8 beats at 120 BPM (period = 0.500 s), starting at t = 0.200 s
+    beats_120 = [0.200 + 0.500 * k for k in range(8)]  # 0.2 .. 3.7
+    # Phase 2: shift cleanly to 150 BPM (period = 0.400 s) starting at t = 4.100 s
+    beats_150 = [4.100 + 0.400 * k for k in range(8)]  # 4.1 .. 6.9
+    all_beats = beats_120 + beats_150
+    total_s = 7.15
+    pcm = _synth_pulse_train(all_beats, total_s=total_s, rate=rate)
+
+    dsp = AudioDSP(rate)
+    chunk = 320  # 20 ms chunks
+
+    # Feed through end of 120 BPM section (t = 3.90 s; true next 120 BPM beat would be 4.20 s)
+    split_sample = int(round(3.90 * rate))
+    for i in range(0, split_sample, chunk):
+        end = min(split_sample, i + chunk)
+        dsp.feed(pcm[i:end], end_time=end / rate)
+
+    est_120 = dsp.beat_phase()
+    assert isinstance(est_120, BeatEstimate)
+    assert abs(est_120.bpm - 120.0) <= 2.0
+    assert est_120.confidence > 0.5
+    assert abs(est_120.next_beat_s - 4.200) <= 0.025
+
+    # Feed through end of 150 BPM section (t = 7.15 s; true next 150 BPM beat is 7.300 s)
+    for i in range(split_sample, len(pcm), chunk):
+        end = min(len(pcm), i + chunk)
+        dsp.feed(pcm[i:end], end_time=end / rate)
+
+    est_150 = dsp.beat_phase()
+    assert isinstance(est_150, BeatEstimate)
+    assert abs(est_150.bpm - 150.0) <= 2.0
+    assert est_150.confidence > 0.5
+    assert abs(est_150.next_beat_s - 7.300) <= 0.025
+
+    # Explicit now_s projection advances to the next beat on the same timeline
+    est_future = dsp.beat_phase(now_s=7.400)
+    assert abs(est_future.next_beat_s - 7.700) <= 0.025
+
+
+async def test_audio_trigger_detects_new_reference_phrase_after_pause():
+    # Direct unit test of detect_reference_change
+    base = 100.0
+    ev = [
+        SimpleNamespace(seq=1, timestamp=base + 0.0, midi=72),
+        SimpleNamespace(seq=2, timestamp=base + 0.2, midi=76),
+        SimpleNamespace(seq=3, timestamp=base + 0.4, midi=79),
+        SimpleNamespace(seq=4, timestamp=base + 1.9, midi=74),
+        SimpleNamespace(seq=5, timestamp=base + 2.1, midi=77),
+        SimpleNamespace(seq=6, timestamp=base + 2.3, midi=81),
+    ]
+    assert detect_reference_change(ev[:3], silence_gap_s=1.0, min_notes=3) is None
+    assert detect_reference_change(ev[:5], silence_gap_s=1.0, min_notes=3) is None
+    assert detect_reference_change(ev, silence_gap_s=1.0, min_notes=3) == [74, 77, 81]
+
+    # End-to-end audio_trigger test with reset_on_pause_ms=1000:
+    # Ref A -> Match A (FIRES #1) -> 1.5s pause + Ref B -> Distractor A (NO FIRE) -> Match B (FIRES #2)
+    t0 = time.monotonic()
+    timeline = [
+        # Ref A
+        SimpleNamespace(seq=1, timestamp=t0 + 0.00, midi=72),
+        SimpleNamespace(seq=2, timestamp=t0 + 0.20, midi=76),
+        SimpleNamespace(seq=3, timestamp=t0 + 0.40, midi=79),
+        # Match A (gap 0.40s < 1.0s) -> fire #1
+        SimpleNamespace(seq=4, timestamp=t0 + 0.80, midi=72),
+        SimpleNamespace(seq=5, timestamp=t0 + 1.00, midi=76),
+        SimpleNamespace(seq=6, timestamp=t0 + 1.20, midi=79),
+        # 1.5s pause (2.70 - 1.20 = 1.50s >= 1.0s) + Ref B
+        SimpleNamespace(seq=7, timestamp=t0 + 2.70, midi=74),
+        SimpleNamespace(seq=8, timestamp=t0 + 2.90, midi=77),
+        SimpleNamespace(seq=9, timestamp=t0 + 3.10, midi=81),
+        # Distractor of old A (gap 0.40s < 1.0s) -> must NOT fire
+        SimpleNamespace(seq=10, timestamp=t0 + 3.50, midi=72),
+        SimpleNamespace(seq=11, timestamp=t0 + 3.70, midi=76),
+        SimpleNamespace(seq=12, timestamp=t0 + 3.90, midi=79),
+        # Match B (gap 0.40s < 1.0s) -> fire #2
+        SimpleNamespace(seq=13, timestamp=t0 + 4.30, midi=74),
+        SimpleNamespace(seq=14, timestamp=t0 + 4.50, midi=77),
+        SimpleNamespace(seq=15, timestamp=t0 + 4.70, midi=81),
+    ]
+
+    class StagedDSP:
+        def __init__(self) -> None:
+            self.released = 0
+
+        def since(self, seq: int = 0):
+            return [e for e in timeline[: self.released] if e.seq > seq]
+
+    dsp = StagedDSP()
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=dsp))
+    step = ActorStep(
+        "audio_trigger",
+        keys="space",
+        sample_notes=3,
+        repeat=2,
+        reset_on_pause_ms=1000,
+        track_timeout_ms=2000,
+    )
+    task = asyncio.create_task(actor.run_chunk([step]))
+
+    # Stage 1: Ref A + Match A -> should fire exactly once
+    dsp.released = 6
+    await asyncio.sleep(0.04)
+    assert seat.keys == [(57, True), (57, False)]
+
+    # Stage 2: 1.5s pause + Ref B + Distractor A -> must NOT fire on old A!
+    dsp.released = 12
+    await asyncio.sleep(0.04)
+    assert seat.keys == [(57, True), (57, False)]
+
+    # Stage 3: Match B -> MUST fire second time and complete
+    dsp.released = 15
+    result = await asyncio.wait_for(task, timeout=1.0)
+    assert result.ok
+    assert seat.keys == [(57, True), (57, False), (57, True), (57, False)]
+
+
+async def test_audio_trigger_on_beat_alignment_and_cancellation():
+    # Verify _parse_steps_list wires reset_on_pause_ms and on_beat
+    parsed = _parse_steps_list(
+        [{"kind": "audio_trigger", "keys": "space", "sample_notes": 4, "reset_on_pause_ms": 1200, "on_beat": True}],
+        None,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].reset_on_pause_ms == 1200
+    assert parsed[0].on_beat is True
+
+    # 1. Beat alignment: firing waits until next_beat_s
+    target_beat = time.monotonic() + 0.10
+
+    class BeatDSP:
+        def since(self, seq: int = 0):
+            return [SimpleNamespace(seq=1, timestamp=time.monotonic(), midi=69)] if seq == 0 else []
+
+        def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
+            return BeatEstimate(bpm=120.0, next_beat_s=target_beat, confidence=0.92)
+
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=BeatDSP()))
+    step = ActorStep("audio_trigger", keys="space", on_beat=True, repeat=1, track_timeout_ms=600)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    assert seat.keys == [(57, True), (57, False)]
+    press_time = seat.key_times[0][2]
+    assert press_time >= target_beat - 0.010
+    assert abs(press_time - target_beat) <= 0.045
+
+    # 2. Cancellation safety while waiting for a future beat
+    far_beat = time.monotonic() + 2.0
+
+    class SlowBeatDSP:
+        def since(self, seq: int = 0):
+            return [SimpleNamespace(seq=1, timestamp=time.monotonic(), midi=69)] if seq == 0 else []
+
+        def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
+            return BeatEstimate(bpm=60.0, next_beat_s=far_beat, confidence=0.9)
+
+    seat2 = _DummySeat()
+    actor2 = FastActor(seat2, audio_source=SimpleNamespace(dsp=SlowBeatDSP()))
+    step2 = ActorStep("audio_trigger", keys="space", on_beat=True, repeat=1, track_timeout_ms=3000)
+    task = asyncio.create_task(actor2.run_chunk([step2]))
+    await asyncio.sleep(0.03)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # No stuck key pressed before cancellation
+    assert seat2.keys == []
+    assert math.isfinite(far_beat)

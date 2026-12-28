@@ -265,7 +265,7 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
   pass cues:[{"watch_box":[x1,y1,x2,y2],"keys":"a","color":[R,G,B]}]. Keep boxes tight around the cue.
 - speech_loop: keys (repeated), interval_ms, addressee (your name), stop_keys, track_timeout_ms.
   Use for repeated keypress work while listening for a direct stop command, ignoring negations, quotes and other names.
-- audio_trigger: keys, sample_notes:N (learn first N notes then trigger on exact pitch match, 0=each onset), transpose:bool, repeat, track_timeout_ms.
+- audio_trigger: keys, sample_notes:N (learn first N notes then trigger on exact pitch match, 0=each onset), transpose:bool, reset_on_pause_ms:N (relearn reference after pause), on_beat:bool (align press to next beat), repeat, track_timeout_ms.
 - hold_key: keys:"s", hold_ms. All boxes and points use 0..1000. Use track_timeout_ms to bound listening.
 """
 
@@ -423,6 +423,8 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 stop_keys=str(item.get("stop_keys") or ""),
                 sample_notes=int(item.get("sample_notes", 0)),
                 transpose=bool(item.get("transpose", False)),
+                reset_on_pause_ms=int(item.get("reset_on_pause_ms", 0)),
+                on_beat=bool(item.get("on_beat", False)),
             )
         )
     return out
