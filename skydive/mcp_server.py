@@ -17,7 +17,7 @@ from .adapters.atspi_adapter import AtspiSemanticAdapter
 from .adapters.browser_cdp import BrowserCdpAdapter
 from .adapters.vision_pointing import VisionPointingAdapter
 from .agent import AgentConfig, SkydiveAgent, default_model_name
-from .chunk_planner import ChunkPlanner
+from .chunk_planner import ChunkPlanner, _parse_steps_list
 from .contracts import make_batch_result
 from .fast_actor import ActorStep, FastActor
 from .input_guard import UserInputConflict
@@ -290,7 +290,7 @@ TOOLS = [
     },
     {
         "name": "skydive_run_chunk",
-        "description": "Execute a multi-step local FastActor micro-plan (click, click_many, fill_many, type_text, hotkey, key, drag, scroll, wait_settle, annotate) using 18ms in-process FastOCR -> local Vulkan KV-cached VLM fallback, CAP_DIFF settle, self-masked Glass HUD overlay, and Review Pause safety guard.",
+        "description": "Execute a multi-step local FastActor micro-plan (click, click_many, fill_many, type_text, hotkey, key, drag, draw_path, hold_and_track, watch_trigger, hold_key, scroll, wait_settle, annotate) using 18ms in-process FastOCR -> local Vulkan KV-cached VLM fallback, CAP_DIFF settle, self-masked Glass HUD overlay, and Review Pause safety guard.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -481,44 +481,7 @@ class SkydiveMCPServer:
 
     @staticmethod
     def _parse_actor_steps(raw_steps: list[dict[str, Any]], default_region: tuple[int, int, int, int] | None) -> list[ActorStep]:
-        parsed: list[ActorStep] = []
-        for item in raw_steps:
-            reg = item.get("region")
-            step_reg = tuple(int(v) for v in reg) if isinstance(reg, list) and len(reg) == 4 else default_region
-            crect = item.get("card_rect")
-            card_rect = tuple(int(v) for v in crect) if isinstance(crect, list) and len(crect) == 4 else None
-            raw_fields = item.get("fields") or []
-            fields = [(str(pair[0]), str(pair[1])) for pair in raw_fields if isinstance(pair, (list, tuple)) and len(pair) == 2]
-            raw_off = item.get("click_offset")
-            click_offset = (int(raw_off[0]), int(raw_off[1])) if isinstance(raw_off, (list, tuple)) and len(raw_off) == 2 else (0, 0)
-            parsed.append(
-                ActorStep(
-                    kind=str(item.get("kind") or "click"),
-                    target=str(item.get("target") or ""),
-                    targets=[str(t) for t in (item.get("targets") or [])],
-                    fields=fields,
-                    drag_to=str(item.get("drag_to") or ""),
-                    drag_steps=int(item.get("drag_steps", 12)),
-                    drag_duration_ms=float(item.get("drag_duration_ms", 110.0)),
-                    scroll_dx=float(item.get("scroll_dx", 0.0)),
-                    scroll_dy=float(item.get("scroll_dy", 0.0)),
-                    text=str(item.get("text") or ""),
-                    keys=item.get("keys") if item.get("keys") is not None else "",
-                    key_code=int(item.get("key_code", 0)),
-                    clear_first=bool(item.get("clear_first", True)),
-                    instant_paste=item.get("instant_paste"),
-                    click_offset=click_offset,
-                    region=step_reg,  # type: ignore[arg-type]
-                    card_rect=card_rect,  # type: ignore[arg-type]
-                    click_delay_ms=float(item.get("click_delay_ms", 18.0)),
-                    wait_after=bool(item.get("wait_after", False)),
-                    button=str(item.get("button") or "left"),
-                    click_count=int(item.get("click_count", 1)),
-                    zoom_refine=bool(item.get("zoom_refine", False)),
-                    verify_effect=item.get("verify_effect"),
-                )
-            )
-        return parsed
+        return _parse_steps_list(raw_steps, default_region)
 
     def _get_runtime(self, seat_id: str | None) -> tuple[SkydiveRuntime, str]:
         key = (seat_id or "").strip() or "host"

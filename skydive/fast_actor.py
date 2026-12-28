@@ -15,6 +15,8 @@ from .fast_ocr import FastOCR, get_fast_ocr
 from .keymap import CHAR_TO_KEY, MOD_SHIFT, parse_key_spec
 from .pointing import PointingResult, locate_target_zoom_refine, locate_targets_kv_cached
 from .privacy_mask import extract_window_privacy_rects, mask_jpeg_regions
+from .reactive import KINDS as REACTIVE_KINDS
+from .reactive import ReactiveControl
 from .safety_guard import ActionSafetyGuard, SafetyVerdict
 from .settle import SettleResult, wait_for_settle
 from .takeover import PhysicalTakeoverGuard, TakeoverEvent
@@ -173,6 +175,17 @@ class ActorStep:
     watch_box: tuple[float, float, float, float] | None = None
     repeat: int = 1
     idle_timeout_ms: float = 8000.0
+    points: list[tuple[float, float]] = field(default_factory=list)
+    cues: list[dict[str, Any]] = field(default_factory=list)
+    color: tuple[int, int, int] | None = None
+    threshold: float = 0.08
+    interval_ms: float = 180
+    hold_ms: float = 300
+    addressee: str = ""
+    stop_keys: str = ""
+    release_on: str = ""
+    sample_notes: int = 0
+    transpose: bool = False
 
 
 @dataclass
@@ -230,8 +243,10 @@ class FastActor:
         privacy_masking: bool = True,
         scope_active_monitor: bool = True,
         guard_session_chrome: bool = True,
+        audio_source: Any = None,
     ) -> None:
         self.client = client
+        self.audio_source = audio_source
         self.overlay = overlay
         self.safety = safety or ActionSafetyGuard(review_mode="block")
         self.pointing_url = pointing_url
@@ -516,9 +531,11 @@ class FastActor:
             if mod_mask:
                 await self.client.modifiers(mod_mask)
             if main_code is not None and not (len(mods) == 1 and mods[0][0] == main_code):
-                await self.client.key(main_code, True)
-                await asyncio.sleep(max(0.001, hold_ms / 1000.0))
-                await self.client.key(main_code, False)
+                try:
+                    await self.client.key(main_code, True)
+                    await asyncio.sleep(max(0.001, hold_ms / 1000.0))
+                finally:
+                    await self.client.key(main_code, False)
             elif hold_ms > 0:
                 await asyncio.sleep(hold_ms / 1000.0)
         finally:
@@ -655,9 +672,11 @@ class FastActor:
         await asyncio.sleep(0.002)
         btn = button if button in ("left", "right", "middle") else "left"
         for c_i in range(max(1, int(click_count))):
-            await self.client.button(btn, True)
-            await asyncio.sleep(0.002)
-            await self.client.button(btn, False)
+            try:
+                await self.client.button(btn, True)
+                await asyncio.sleep(0.002)
+            finally:
+                await self.client.button(btn, False)
             if c_i + 1 < click_count:
                 await asyncio.sleep(0.04)
         return True, None
@@ -732,7 +751,28 @@ class FastActor:
                 eff_region = self._resolve_effective_region(step.region)
                 want_verify = self.verify_effects if step.verify_effect is None else bool(step.verify_effect)
 
-                if step.kind in ("click", "click_many"):
+                if step.kind in REACTIVE_KINDS:
+                    reaction = await ReactiveControl(self, step, eff_region, http).run()
+                    clicks += reaction.clicks
+                    ocr_hits += reaction.metrics.get("ocr", 0)
+                    vlm_calls += reaction.metrics.get("vlm", 0)
+                    kv_hits += reaction.metrics.get("kv", 0)
+                    outcomes.append(StepOutcome(
+                        idx, step.kind, reaction.status, round(monotonic_ms() - t_step, 2), reaction.metrics,
+                    ))
+                    if reaction.status != "ok":
+                        status = reaction.status
+                        if status not in ("blocked_safety", "aborted", "steered", "user_takeover"):
+                            status = "escalate_planner"
+                        return ActorRunResult(
+                            ok=status == "steered", status=status, steps=outcomes,
+                            total_ms=round(monotonic_ms() - t_start, 2), clicks_executed=clicks,
+                            fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            review_prompt=reaction.review, takeover=reaction.takeover,
+                            steering_message=reaction.steering, privacy_masked_rects=self._privacy_masked_total,
+                            effect_warnings=effect_warnings,
+                        )
+                elif step.kind in ("click", "click_many"):
                     labels = step.targets if step.kind == "click_many" else [step.target]
                     if self.overlay is not None:
                         desc = f"Burst {len(labels)} clicks" if len(labels) > 1 else f"Click: {labels[0]}"
@@ -1671,9 +1711,11 @@ class FastActor:
                             review_prompt=rp,
                             privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                         )
-                    await self.client.key(step.key_code, True)
-                    await asyncio.sleep(0.002)
-                    await self.client.key(step.key_code, False)
+                    try:
+                        await self.client.key(step.key_code, True)
+                        await asyncio.sleep(0.002)
+                    finally:
+                        await self.client.key(step.key_code, False)
                     outcomes.append(StepOutcome(
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),

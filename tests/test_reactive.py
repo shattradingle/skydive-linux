@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import time
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image, ImageDraw
+
+from skydive.audio_stream import SeatAudioTranscriber
+from skydive.chunk_planner import _parse_steps_list
+from skydive.fast_actor import ActorStep, FastActor
+
+
+def frame(x=None):
+    im = Image.new("RGB", (240, 140), "#171b25")
+    if x:
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((x-14, 59, x+14, 81), fill=(242, 80, 34))
+        dr.line((x-4, 70, x+4, 70), fill="white", width=3)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+
+class Seat:
+    width, height = 240, 140
+    hypr = None
+
+    def __init__(self, *frames):
+        self.frames = list(frames)
+        self.keys, self.buttons, self.moves = [], [], []
+
+    async def capture(self, *args, **kw):
+        await asyncio.sleep(0.002)
+        return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+
+    async def move_abs(self, x, y):
+        self.moves.append((x, y))
+
+    async def button(self, button, down):
+        self.buttons.append((button, down))
+
+    async def key(self, k, down):
+        self.keys.append((k, down))
+
+
+async def test_draw_path_preserves_vertices_and_crop():
+    seat = Seat()
+    steps = _parse_steps_list([{"kind": "draw_path", "points": [[0, 0], [500, 500], [1000, 0]],
+                                "drag_duration_ms": 42}], (10, 20, 200, 100))
+    result = await FastActor(seat).run_chunk(steps)
+    assert result.ok and seat.buttons == [("left", True), ("left", False)]
+    assert seat.moves[0] == (10, 20) and (110, 70) in seat.moves and seat.moves[-1] == (209, 20)
+    assert len(seat.moves) >= 6
+
+
+@pytest.mark.parametrize("bad", [[], [[0, 0]], [[0, 0], [1001, 500]], [[5, 5], [5, 5]], [[0, 0], [float('nan'), 3]]])
+async def test_bad_path_fails_before_input(bad):
+    seat = Seat()
+    result = await FastActor(seat).run_chunk([ActorStep("draw_path", points=bad)])
+    assert not result.ok and not seat.buttons and not seat.moves
+
+
+@pytest.mark.parametrize("kind", ["draw_path", "hold_and_track", "hold_key"])
+async def test_cancel_releases_input(kind):
+    seat = Seat(frame(120))
+    actor = FastActor(seat)
+    step = ActorStep(kind, target="@xy:500,500", points=[[10, 50], [900, 700]], drag_duration_ms=2000,
+                     keys="s", hold_ms=3000, track_timeout_ms=3000)
+    task = asyncio.create_task(actor.run_chunk([step]))
+    async with asyncio.timeout(1):
+        while not seat.keys and not seat.buttons:
+            await asyncio.sleep(.001)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [down for _, down in (seat.buttons or seat.keys)] == [True, False]
+
+
+async def test_hold_and_track_follows_and_releases():
+    seat = Seat(*(frame(x) for x in range(120, 164, 4)))
+    actor = FastActor(seat)
+    result = await actor.run_chunk([ActorStep("hold_and_track", target="@xy:500,500", track_timeout_ms=160)])
+    assert result.ok and seat.buttons == [("left", True), ("left", False)]
+    assert seat.moves[-1][0] - seat.moves[0][0] >= 16
+
+
+async def test_watch_trigger_roi_rearms_and_ignores_distant_change():
+    seat = Seat(frame(), frame(40), frame(120), frame(120), frame(), frame(120))
+    actor = FastActor(seat)
+    step = ActorStep("watch_trigger", watch_box=(400, 400, 600, 600), keys="1",
+                     track_timeout_ms=130, color=(242, 80, 34), repeat=3, interval_ms=1)
+    result = await actor.run_chunk([step])
+    assert result.ok and seat.keys == [(2, True), (2, False)]
+    assert result.steps[0].detail["frames"] >= 6
+
+
+async def test_watch_trigger_timing_and_miss():
+    seat = Seat(frame(), frame(40), frame(120))
+    actor = FastActor(seat)
+    step = ActorStep("watch_trigger", watch_box=(400, 400, 600, 600), keys="1", track_timeout_ms=100)
+    result = await actor.run_chunk([step])
+    assert result.ok and result.steps[0].detail["frames"] == 3 and len(seat.keys) == 2
+    result = await actor.run_chunk([step])
+    assert not result.ok and result.steps[0].status == "timeout" and len(seat.keys) == 2
+
+
+async def test_speech_interrupt_prevents_rest_of_chunk():
+    seat = Seat()
+    src = SeatAudioTranscriber("test")
+    src._record_line("Alex stop")
+    actor = FastActor(seat, audio_source=src)
+    speech = ActorStep("speech_loop", keys="enter", addressee="Alex", stop_keys="space", track_timeout_ms=650)
+    task = asyncio.create_task(actor.run_chunk([speech, ActorStep("hotkey", keys="x")]))
+    async with asyncio.timeout(1):
+        while not seat.keys:
+            await asyncio.sleep(.002)
+    src._record_line("Alex don't stop")
+    src._record_line("Alex said stop")
+    src._record_line("Chris stop")
+    await asyncio.sleep(.04)
+    assert seat.keys == [(28, True), (28, False)]
+    src._record_line("Alex, please stop")
+    result = await task
+    assert result.steps[0].status == "interrupted"
+    assert seat.keys == [(28, True), (28, False), (57, True), (57, False)]
+
+
+async def test_safety_blocks_before_motor_and_barrier():
+    seat = Seat()
+    result = await FastActor(seat).run_chunk([ActorStep("hold_and_track", target="Delete account")])
+    assert result.status == "blocked_safety" and result.review_prompt
+    assert not seat.moves and not seat.buttons
+
+
+async def test_audio_trigger_from_live_events():
+    class Source:
+        def since(self, seq):
+            return [SimpleNamespace(timestamp=time.monotonic(), seq=1, midi=60)] if not seq else []
+
+    seat = Seat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=Source()))
+    result = await actor.run_chunk([ActorStep("audio_trigger", keys="space", track_timeout_ms=100)])
+    assert result.ok and seat.keys == [(57, True), (57, False)]
