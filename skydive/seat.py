@@ -47,6 +47,22 @@ _ATSPI_REG_CANDIDATES = (
     "/usr/libexec/at-spi2-registryd",
     "/usr/lib/at-spi2-core/at-spi2-registryd",
 )
+DEFAULT_DRM_RENDER_NODE = "/dev/dri/renderD128"
+
+
+def detect_drm_render_node(preferred: str | None = None, *, use_gpu: bool = True) -> str | None:
+    """Return a readable+writable DRM render node path when GPU is enabled, else None."""
+    if not use_gpu:
+        return None
+    candidate = preferred if preferred is not None else (os.environ.get("SKYDIVE_DRM_RENDER_NODE", "").strip() or DEFAULT_DRM_RENDER_NODE)
+    if not candidate:
+        return None
+    try:
+        if os.path.exists(candidate) and os.access(candidate, os.R_OK | os.W_OK):
+            return candidate
+    except OSError:
+        return None
+    return None
 
 
 def _first_existing(paths: tuple[str, ...]) -> str:
@@ -98,6 +114,8 @@ class SeatConfig:
     enable_atspi: bool = True
     sway_bin: str | None = None
     seat_id: str | None = None
+    use_gpu: bool = True
+    drm_render_node: str | None = None
 
 
 def validate_seat_config(cfg: SeatConfig) -> tuple[bool, str]:
@@ -116,6 +134,10 @@ def validate_seat_config(cfg: SeatConfig) -> tuple[bool, str]:
     if cfg.seat_id is not None:
         if not isinstance(cfg.seat_id, str) or not _SEAT_ID_RE.match(cfg.seat_id) or cfg.seat_id.lower() == "host":
             return False, f"invalid_seat_id:{cfg.seat_id!r}"
+    if not isinstance(cfg.use_gpu, bool):
+        return False, f"invalid_use_gpu:{cfg.use_gpu!r}"
+    if cfg.drm_render_node is not None and not isinstance(cfg.drm_render_node, str):
+        return False, f"invalid_drm_render_node:{cfg.drm_render_node!r}"
     return True, ""
 
 
@@ -134,6 +156,7 @@ class SeatHandle:
     boot_ms: float
     status: str = "ready"
     cdp_port: int | None = None
+    drm_render_node: str | None = None
     _procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
     _app_procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
     _pids: list[int] = field(default_factory=list, repr=False)
@@ -166,13 +189,14 @@ class SeatHandle:
             "atspi_address": self.atspi_address,
             "output": dict(self.output),
             "cdp_port": self.cdp_port,
+            "drm_render_node": self.drm_render_node,
             "owner_lock": str(self.owner_lock),
             "boot_ms": self.boot_ms,
             "status": self.status if self.is_healthy() else "stopped",
         }
 
 
-def _build_seat_env(runtime_dir: Path) -> dict[str, str]:
+def _build_seat_env(runtime_dir: Path, *, render_node: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key in (
         "WAYLAND_DISPLAY",
@@ -182,11 +206,14 @@ def _build_seat_env(runtime_dir: Path) -> dict[str, str]:
         "DISPLAY",
         "DBUS_SESSION_BUS_ADDRESS",
         "AT_SPI_BUS_ADDRESS",
+        "WLR_RENDER_DRM_DEVICE",
     ):
         env.pop(key, None)
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["WLR_BACKENDS"] = "headless"
     env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+    if render_node:
+        env["WLR_RENDER_DRM_DEVICE"] = render_node
     env["XDG_SESSION_TYPE"] = "wayland"
     env["GDK_BACKEND"] = "wayland"
     env["QT_QPA_PLATFORM"] = "wayland"
@@ -227,7 +254,8 @@ class SeatManager:
         t0 = time.perf_counter()
         runtime_dir = Path(tempfile.mkdtemp(prefix=f"skydive-{seat_id}-"))
         os.chmod(runtime_dir, 0o700)
-        env = _build_seat_env(runtime_dir)
+        render_node = detect_drm_render_node(cfg.drm_render_node, use_gpu=cfg.use_gpu)
+        env = _build_seat_env(runtime_dir, render_node=render_node)
         procs: list[subprocess.Popen[Any]] = []
         pids: list[int] = []
 
@@ -315,6 +343,7 @@ class SeatManager:
                 output={"name": "HEADLESS-1", "w": int(cfg.width), "h": int(cfg.height), "scale": float(cfg.scale), "transform": cfg.transform},
                 boot_ms=boot_ms,
                 status="ready",
+                drm_render_node=render_node,
                 _procs=procs,
                 _pids=pids,
                 _sway_proc=sway_proc,

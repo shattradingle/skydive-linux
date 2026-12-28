@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,10 +27,18 @@
 #include "gen/xdg-output-unstable-v1-client-protocol.h"
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static char g_raw_shm_name[64] = {0};
 
 static void on_term_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
+}
+
+static void cleanup_raw_shm_atexit(void) {
+    if (g_raw_shm_name[0] != '\0') {
+        shm_unlink(g_raw_shm_name);
+        g_raw_shm_name[0] = '\0';
+    }
 }
 
 static uint64_t now_ms(void) {
@@ -141,6 +150,12 @@ struct AppState {
     uint32_t buf_h;
     uint32_t buf_stride;
     uint32_t buf_format;
+
+    /* Reused POSIX SHM buffer for CAP_RAW packed RGB24 */
+    int raw_shm_fd;
+    void *raw_shm_data;
+    size_t raw_shm_cap;
+    char raw_shm_name[64];
 
     /* Per-capture state */
     bool cap_pending_copy;
@@ -899,7 +914,7 @@ static bool capture_shm_frame(AppState *st, int overlay_cursor, uint64_t *cap_ep
     }
     zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
 
-    while (!st->cap_done && !st->cap_failed) {
+    while (!st->cap_done && !st->cap_failed && !g_stop_requested) {
         if (wl_display_dispatch(st->display) < 0) {
             st->cap_failed = true;
             break;
@@ -1010,6 +1025,189 @@ static void downscale_3to2(const uint8_t *src, uint32_t sh, uint32_t stride,
             d1[ox + 1] = avg_px(m1, n1);
         }
     }
+}
+
+static void free_raw_shm(AppState *st) {
+    if (st->raw_shm_data && st->raw_shm_data != MAP_FAILED) {
+        munmap(st->raw_shm_data, st->raw_shm_cap);
+        st->raw_shm_data = NULL;
+    }
+    if (st->raw_shm_fd >= 0) {
+        close(st->raw_shm_fd);
+        st->raw_shm_fd = -1;
+    }
+    st->raw_shm_cap = 0;
+    if (st->raw_shm_name[0] != '\0') {
+        shm_unlink(st->raw_shm_name);
+        st->raw_shm_name[0] = '\0';
+    }
+    g_raw_shm_name[0] = '\0';
+}
+
+static bool ensure_raw_shm(AppState *st, size_t need) {
+    if (need == 0 || need > (size_t)INT32_MAX) return false;
+    if (st->raw_shm_data && st->raw_shm_data != MAP_FAILED && need <= st->raw_shm_cap) {
+        return true;
+    }
+    if (st->raw_shm_fd >= 0) {
+        if (st->raw_shm_data && st->raw_shm_data != MAP_FAILED) {
+            munmap(st->raw_shm_data, st->raw_shm_cap);
+            st->raw_shm_data = NULL;
+        }
+        st->raw_shm_cap = 0;
+        if (ftruncate(st->raw_shm_fd, (off_t)need) < 0) {
+            free_raw_shm(st);
+            return false;
+        }
+        void *data = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, st->raw_shm_fd, 0);
+        if (data == MAP_FAILED) {
+            free_raw_shm(st);
+            return false;
+        }
+        st->raw_shm_data = data;
+        st->raw_shm_cap = need;
+        return true;
+    }
+
+    snprintf(st->raw_shm_name, sizeof(st->raw_shm_name), "/skydive-raw-%ld", (long)getpid());
+    int fd = shm_open(st->raw_shm_name, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        st->raw_shm_name[0] = '\0';
+        return false;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    snprintf(g_raw_shm_name, sizeof(g_raw_shm_name), "%s", st->raw_shm_name);
+    if (ftruncate(fd, (off_t)need) < 0) {
+        close(fd);
+        shm_unlink(st->raw_shm_name);
+        st->raw_shm_name[0] = '\0';
+        g_raw_shm_name[0] = '\0';
+        return false;
+    }
+    void *data = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (data == MAP_FAILED) {
+        close(fd);
+        shm_unlink(st->raw_shm_name);
+        st->raw_shm_name[0] = '\0';
+        g_raw_shm_name[0] = '\0';
+        return false;
+    }
+    st->raw_shm_fd = fd;
+    st->raw_shm_data = data;
+    st->raw_shm_cap = need;
+    return true;
+}
+
+static void pack_xrgb_to_rgb24(const uint8_t *src, uint32_t sh, uint32_t stride,
+                               uint8_t *dst, uint32_t w, uint32_t h,
+                               bool y_inv, bool is_bgrx) {
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t sy = y_inv ? (sh - 1 - y) : y;
+        const uint8_t *srow = src + (size_t)sy * stride;
+        uint8_t *drow = dst + (size_t)y * (size_t)w * 3;
+        if (is_bgrx) {
+            for (uint32_t x = 0; x < w; x++) {
+                const uint8_t *p = srow + (size_t)x * 4;
+                drow[0] = p[2];
+                drow[1] = p[1];
+                drow[2] = p[0];
+                drow += 3;
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++) {
+                const uint8_t *p = srow + (size_t)x * 4;
+                drow[0] = p[0];
+                drow[1] = p[1];
+                drow[2] = p[2];
+                drow += 3;
+            }
+        }
+    }
+}
+
+/* ---------- Zero-Copy POSIX SHM Raw RGB24 Capture (CAP_RAW) ---------- */
+static void handle_capture_raw(AppState *st, double scale, int overlay_cursor) {
+    if (!isfinite(scale) || scale <= 0.05 || scale > 1.0) scale = 1.0;
+
+    uint64_t t0 = 0, t1 = 0, cap_epoch = 0;
+    int tj_pf = 0;
+    bool is_bgrx = false;
+    if (!capture_shm_frame(st, overlay_cursor, &cap_epoch, &t0, &t1, &tj_pf, &is_bgrx)) return;
+
+    const uint8_t *src = NULL;
+    uint32_t sw = 0, sh = 0, stride = 0;
+    bool y_inv = false;
+    if (!prepare_upright_frame(st, &src, &sw, &sh, &stride, &y_inv)) return;
+
+    uint32_t lw = st->logical_w > 0 ? st->logical_w : (st->out_w > 0 ? st->out_w : sw);
+    uint32_t lh = st->logical_h > 0 ? st->logical_h : (st->out_h > 0 ? st->out_h : sh);
+
+    uint32_t dw = (uint32_t)(sw * scale + 0.5);
+    uint32_t dh = (uint32_t)(sh * scale + 0.5);
+    if (dw < 16) dw = 16;
+    if (dh < 16) dh = 16;
+
+    if ((size_t)dh > SIZE_MAX / ((size_t)dw * 3)) {
+        reply_error("oom");
+        return;
+    }
+    size_t rgb_bytes = (size_t)dw * (size_t)dh * 3;
+    if (!ensure_raw_shm(st, rgb_bytes)) {
+        reply_error("shm_alloc_failed");
+        return;
+    }
+
+    if (dw == sw && dh == sh) {
+        pack_xrgb_to_rgb24(src, sh, stride, (uint8_t *)st->raw_shm_data, dw, dh, y_inv, is_bgrx);
+    } else {
+        if ((size_t)dh > SIZE_MAX / ((size_t)dw * 4)) {
+            reply_error("oom");
+            return;
+        }
+        size_t work_need = (size_t)dw * (size_t)dh * 4;
+        if (!ensure_work_buf(st, work_need)) {
+            reply_error("oom");
+            return;
+        }
+        uint32_t *dst32 = (uint32_t *)st->work_buf;
+        if ((uint64_t)sw * 2 == (uint64_t)dw * 3 && (uint64_t)sh * 2 == (uint64_t)dh * 3 &&
+            (dw & 1) == 0 && (dh & 1) == 0) {
+            downscale_3to2(src, sh, stride, dst32, dw, dh, y_inv);
+        } else if ((uint64_t)sw == (uint64_t)dw * 2 && (uint64_t)sh == (uint64_t)dh * 2) {
+            downscale_2to1(src, sh, stride, dst32, dw, dh, y_inv);
+        } else {
+            uint64_t x_step = ((uint64_t)sw << 16) / dw;
+            uint64_t y_step = ((uint64_t)sh << 16) / dh;
+            for (uint32_t y = 0; y < dh; y++) {
+                uint32_t sy = (uint32_t)((y * y_step) >> 16);
+                if (sy >= sh) sy = sh - 1;
+                if (y_inv) sy = sh - 1 - sy;
+                const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * stride);
+                uint32_t *drow = dst32 + (size_t)y * dw;
+                uint64_t sx_fp = 0;
+                for (uint32_t x = 0; x < dw; x++) {
+                    drow[x] = srow[sx_fp >> 16];
+                    sx_fp += x_step;
+                }
+            }
+        }
+        pack_xrgb_to_rgb24(st->work_buf, dh, dw * 4, (uint8_t *)st->raw_shm_data, dw, dh, false, is_bgrx);
+    }
+
+    uint64_t t2 = now_us();
+    char out_esc[256];
+    json_escape_str(st->out_name, out_esc, sizeof(out_esc));
+    printf("{\"ok\":true,\"shm\":\"%s\",\"w\":%u,\"h\":%u,\"bytes\":%zu,\"ts_ms\":%" PRIu64 ","
+           "\"src_w\":%u,\"src_h\":%u,\"out_w\":%u,\"out_h\":%u,"
+           "\"logical_w\":%u,\"logical_h\":%u,\"logical_x\":%d,\"logical_y\":%d,"
+           "\"buf_w\":%u,\"buf_h\":%u,\"scale\":%d,\"transform\":%d,\"output\":\"%s\",\"geom_seq\":%" PRIu64 ","
+           "\"cap_ms\":%.2f,\"conv_ms\":%.2f}\n",
+           st->raw_shm_name, dw, dh, rgb_bytes, cap_epoch,
+           sw, sh, st->out_w, st->out_h,
+           lw, lh, st->logical_x, st->logical_y,
+           st->buf_w, st->buf_h, st->out_scale, st->out_transform, out_esc, st->geom_seq,
+           (t1 - t0) / 1000.0, (t2 - t1) / 1000.0);
+    fflush(stdout);
 }
 
 /* ---------- Capture + Downscale + Composite + TurboJPEG ---------- */
@@ -1515,6 +1713,7 @@ static void cleanup_state(AppState *st) {
     free(st->prev_diff_pixels);
     free(st->cache.pixels);
     if (st->cache.jpeg) tjFree(st->cache.jpeg);
+    free_raw_shm(st);
     free_shm_buffer(st);
     if (st->vkbd) zwp_virtual_keyboard_v1_destroy(st->vkbd);
     if (st->vkbd_mgr) zwp_virtual_keyboard_manager_v1_destroy(st->vkbd_mgr);
@@ -1551,9 +1750,12 @@ int main(void) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    atexit(cleanup_raw_shm_atexit);
+
     AppState st;
     memset(&st, 0, sizeof(st));
     st.shm_fd = -1;
+    st.raw_shm_fd = -1;
     st.active_output = -1;
     st.out_scale = 1;
     st.geom_seq = 1;
@@ -1638,6 +1840,18 @@ int main(void) {
                        st.out_scale, st.out_transform, out_esc, count_outputs(&st), st.geom_seq);
                 fflush(stdout);
             }
+        } else if (strcmp(line, "CAP_RAW") == 0 || strncmp(line, "CAP_RAW ", 8) == 0) {
+            poll_wayland_events(&st);
+            double scale = 1.0;
+            int ov = 0;
+            if (line[7] == ' ') {
+                int parsed = sscanf(line + 8, "%lf %d", &scale, &ov);
+                if (parsed < 1) {
+                    reply_error("bad_cap_raw_args");
+                    continue;
+                }
+            }
+            handle_capture_raw(&st, scale, ov);
         } else if (strcmp(line, "CAP_DIFF") == 0 || strncmp(line, "CAP_DIFF ", 9) == 0) {
             poll_wayland_events(&st);
             int quality = 80, cx = -1, cy = -1, ov = 0;

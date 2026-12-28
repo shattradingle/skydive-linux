@@ -2,7 +2,7 @@ CC ?= gcc
 WAYLAND_SCANNER ?= wayland-scanner
 CFLAGS = -O3 -Wall -Wextra -Werror -I.
 ASAN_CFLAGS = -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.
-LIBS = -lwayland-client -lturbojpeg -lxkbcommon -lm
+LIBS = -lwayland-client -lturbojpeg -lxkbcommon -lm -lrt
 OVERLAY_LIBS = -lwayland-client -lcairo -lm
 
 PROTOS = \

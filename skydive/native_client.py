@@ -5,20 +5,36 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
+import mmap
 import os
 import shutil
 import subprocess
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .hypr_ipc import HyprIPC
 from .timing import FrameMeta, monotonic_ms
 
-__all__ = ["DEFAULT_WL_BIN", "HyprIPC", "NativeWaylandClient", "find_wl_binary"]
+if TYPE_CHECKING:
+    import numpy as np
+
+__all__ = ["DEFAULT_WL_BIN", "HyprIPC", "NativeWaylandClient", "RawFrame", "find_wl_binary"]
+
+
+@dataclass
+class RawFrame:
+    """Zero-copy SHM raw RGB24 frame with monotonic capture timestamp."""
+
+    rgb: np.ndarray
+    mono_ms: float
+    width: int
+    height: int
 
 DEFAULT_WL_BIN = Path(__file__).resolve().parent.parent / "native" / "skydive_wl"
 _PACKAGED_WL_BIN = Path(__file__).resolve().parent / "bin" / "skydive_wl"
@@ -123,6 +139,9 @@ class NativeWaylandClient:
         self._ring: Any = None
         self._stderr_lines: deque[str] = deque(maxlen=64)
         self._stderr_task: asyncio.Task[None] | None = None
+        self._cap_raw_unsupported: bool = False
+        self._raw_fallback_seq: int = 0
+        self._last_raw_shm: str | None = None
         self.hypr = HyprIPC(env=self.env)
 
     async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
@@ -220,6 +239,8 @@ class NativeWaylandClient:
         if not active_env.get("WAYLAND_DISPLAY"):
             raise RuntimeError("no_wayland_display: WAYLAND_DISPLAY is not set")
         self._stderr_lines.clear()
+        self._cap_raw_unsupported = False
+        self._last_raw_shm = None
         await self._stop_stderr_drain()
         self.proc = await asyncio.create_subprocess_exec(
             str(self.binary_path),
@@ -238,7 +259,21 @@ class NativeWaylandClient:
         self.has_keyboard = bool(info.get("has_keyboard"))
         return info
 
+    def _unlink_raw_shm(self, pid: int | None = None) -> None:
+        candidates: set[str] = set()
+        if self._last_raw_shm:
+            candidates.add(self._last_raw_shm.lstrip("/"))
+            self._last_raw_shm = None
+        if pid is not None and pid > 0:
+            candidates.add(f"skydive-raw-{pid}")
+        for name in candidates:
+            if not name or "/" in name or ".." in name:
+                continue
+            with contextlib.suppress(FileNotFoundError, OSError):
+                (Path("/dev/shm") / name).unlink()
+
     async def close(self) -> None:
+        pid = self.proc.pid if self.proc is not None else None
         if self.proc and self.proc.returncode is None:
             try:
                 await self._cmd("QUIT")
@@ -252,9 +287,11 @@ class NativeWaylandClient:
                 self.proc.kill()
         await self._stop_stderr_drain()
         self.proc = None
+        self._unlink_raw_shm(pid)
 
     async def _abort_proc(self) -> None:
         proc = self.proc
+        pid = proc.pid if proc is not None else None
         self.proc = None
         if proc and proc.returncode is None:
             with contextlib.suppress(OSError):
@@ -262,6 +299,7 @@ class NativeWaylandClient:
             with contextlib.suppress(OSError, TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=1.0)
         await self._stop_stderr_drain()
+        self._unlink_raw_shm(pid)
 
     async def restart(self) -> dict[str, Any]:
         """Cleanly close and restart skydive_wl, notifying listeners to retire stale frames."""
@@ -426,6 +464,101 @@ class NativeWaylandClient:
             cmd, frame_id, generation, cursor_x, cursor_y, "capture",
             req_scale=scale, req_quality=quality,
         )
+
+    async def _capture_raw_fallback(self, scale: float) -> RawFrame:
+        import numpy as np
+        from PIL import Image
+
+        self._raw_fallback_seq += 1
+        meta = await self.capture(
+            frame_id=self._raw_fallback_seq,
+            generation=1,
+            scale=scale,
+            quality=85,
+            overlay_cursor=False,
+        )
+        with Image.open(io.BytesIO(meta.jpeg_bytes)) as img:
+            arr = np.asarray(img.convert("RGB"), dtype=np.uint8).copy()
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        return RawFrame(rgb=arr, mono_ms=meta.capture_mono_ms, width=w, height=h)
+
+    async def capture_raw(self, scale: float = 1.0) -> RawFrame:
+        """Capture packed RGB24 directly via POSIX SHM (CAP_RAW), falling back to JPEG capture if unsupported."""
+        if self._cap_raw_unsupported:
+            return await self._capture_raw_fallback(scale)
+
+        import numpy as np
+
+        use_fallback = False
+        async with self._lock:
+            if not self.proc or self.proc.returncode is not None:
+                raise RuntimeError("skydive_wl process is not running")
+            assert self.proc.stdin and self.proc.stdout
+            t_mono = monotonic_ms()
+            cmd = f"CAP_RAW {float(scale):.4f}"
+            try:
+                self.proc.stdin.write((cmd + "\n").encode("utf-8"))
+                await asyncio.wait_for(self.proc.stdin.drain(), timeout=self.capture_timeout_s)
+                raw_hdr = await asyncio.wait_for(self.proc.stdout.readline(), timeout=self.capture_timeout_s)
+                if not raw_hdr:
+                    await self._abort_proc()
+                    raise RuntimeError("skydive_wl closed stdout during raw capture")
+                hdr = json.loads(raw_hdr.decode("utf-8"))
+            except asyncio.CancelledError:
+                await self._abort_proc()
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                await self._abort_proc()
+                raise RuntimeError("skydive_wl stdout framing desync during raw capture") from exc
+            except TimeoutError as exc:
+                await self._abort_proc()
+                raise RuntimeError("skydive_wl raw capture timeout (stalled)") from exc
+            except OSError as exc:
+                await self._abort_proc()
+                raise RuntimeError(f"skydive_wl raw capture pipe error: {exc}") from exc
+
+            if not hdr.get("ok"):
+                err = str(hdr.get("error") or "")
+                err_low = err.lower()
+                if any(tok in err_low for tok in ("unknown", "support", "not_implemented", "unrecognized", "disabled", "shm")):
+                    self._cap_raw_unsupported = True
+                    use_fallback = True
+                else:
+                    raise RuntimeError(f"skydive_wl raw capture error: {err}")
+            else:
+                shm_raw = str(hdr.get("shm") or "")
+                shm_name = shm_raw.lstrip("/")
+                w = int(hdr.get("w") or 0)
+                h = int(hdr.get("h") or 0)
+                nbytes = int(hdr.get("bytes") or 0)
+                if not shm_name or "/" in shm_name or ".." in shm_name or w <= 0 or h <= 0 or nbytes != w * h * 3:
+                    await self._abort_proc()
+                    raise RuntimeError(f"skydive_wl invalid CAP_RAW metadata: {hdr}")
+                self._last_raw_shm = shm_name
+                shm_path = Path("/dev/shm") / shm_name
+                fd = -1
+                mm: mmap.mmap | None = None
+                try:
+                    fd = os.open(shm_path, os.O_RDONLY)
+                    mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
+                    rgb = np.frombuffer(mm, dtype=np.uint8, count=nbytes).reshape((h, w, 3)).copy()
+                except OSError as exc:
+                    await self._abort_proc()
+                    raise RuntimeError(f"skydive_wl raw SHM read failed ({shm_path}): {exc}") from exc
+                finally:
+                    if mm is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            mm.close()
+                    if fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                if "logical_w" in hdr or "out_w" in hdr:
+                    self._apply_geometry_header(hdr)
+                return RawFrame(rgb=rgb, mono_ms=t_mono, width=w, height=h)
+
+        if use_fallback:
+            return await self._capture_raw_fallback(scale)
+        raise RuntimeError("skydive_wl raw capture failed unexpectedly")
 
     async def capture_region(
         self,

@@ -75,6 +75,23 @@ class SeatAppLauncher:
     def __init__(self, policy: SecurityPolicy | None = None) -> None:
         self.policy = policy or SecurityPolicy()
 
+    @staticmethod
+    def chromium_gpu_flags(render_node: str | None) -> list[str]:
+        """Return GPU acceleration flags when a DRM render node is present, else SwiftShader fallback."""
+        if render_node:
+            return [
+                "--use-gl=angle",
+                "--use-angle=vulkan",
+                "--enable-features=Vulkan",
+                "--enable-gpu-rasterization",
+                "--ignore-gpu-blocklist",
+            ]
+        return [
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+        ]
+
     def launch_app(
         self,
         seat: SeatHandle,
@@ -136,6 +153,9 @@ class SeatAppLauncher:
         port = int(cdp_port) if cdp_port and int(cdp_port) > 0 else _free_loopback_port()
         w = int(seat.output.get("w", 1280))
         h = int(seat.output.get("h", 720))
+        env_flags = chromium_env_flags()
+        render_node = seat.drm_render_node or seat.env.get("WLR_RENDER_DRM_DEVICE")
+        gpu_flags = [] if "--disable-gpu" in env_flags else self.chromium_gpu_flags(render_node)
         argv = [
             chrome,
             "--ozone-platform=wayland",
@@ -144,7 +164,8 @@ class SeatAppLauncher:
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-sync",
-            *chromium_env_flags(),
+            *gpu_flags,
+            *env_flags,
             f"--user-data-dir={prof}",
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",
