@@ -252,7 +252,7 @@ class FastOCR:
         return _parse_tsv_words(tsv)
 
     def locate_targets(self, jpeg_bytes: bytes, targets: list[str]) -> list[PointingResult | None]:
-        """Locate labeled UI targets in 1-2 warm in-process C++ OCR passes (zero numpy required)."""
+        """Locate labels with warm in-process OCR, retrying only unresolved targets."""
         if not self._available or not targets:
             return [None for _ in targets]
         # Short-circuit pure visual/icon targets immediately so we never waste 250ms OCR before VLM
@@ -276,6 +276,26 @@ class FastOCR:
         words1 = self._scan_gray_bytes(first_img.tobytes(), iw, ih)
         for i in text_indices:
             out[i] = _match_phrase(words1, token_sets[i], iw, ih, require_isolated_single=True)
+
+        # White lettering over coloured gradients often merges with the button.
+        # Isolate highlights before the expensive 2x pass. Thresholding can erase
+        # neighbours, so reject hits the original scan places inside a sentence.
+        if is_dark and any(out[i] is None for i in text_indices):
+            highlights = img.point(lambda p: 0 if p >= 218 else 255)
+            words = self._scan_gray_bytes(highlights.tobytes(), iw, ih)
+            for i in text_indices:
+                if out[i] is not None:
+                    continue
+                hit = _match_phrase(words, token_sets[i], iw, ih, require_isolated_single=True)
+                if hit is None or hit.point is None:
+                    continue
+                px, py = hit.point[0] * iw / 1000, hit.point[1] * ih / 1000
+                if len(token_sets[i]) == 1 and any(
+                    w.x1 <= px <= w.x2 and w.y1 <= py <= w.y2 and not _is_isolated_span(words1, n, 1)
+                    for n, w in enumerate(words1)
+                ):
+                    continue
+                out[i] = hit
 
         # If any text targets were missed on 1x (common for 9-11px UI text like 3-letter acronyms on scaled captures),
         # retry on a 2x upscaled grayscale pass before paying for slow VLM fallback.
