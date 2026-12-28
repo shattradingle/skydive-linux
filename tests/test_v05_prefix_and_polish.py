@@ -825,3 +825,106 @@ async def test_coordinate_grid_and_audio_delta_banner() -> None:
     assert "[NEW SPOKEN INSTRUCTION" in seen_texts[0]
     assert "Change budget to 500" in seen_texts[1]
     assert "[NEW SPOKEN INSTRUCTION" in seen_texts[1]
+
+
+def test_multi_object_tracker_crossing_occlusion_and_reveal_burst() -> None:
+    """Verify MultiObjectMotionTracker survives full crossing overlap & analyze_reveal_and_motion_burst skips title fades."""
+    import math
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from skydive.tracking import MultiObjectMotionTracker, analyze_reveal_and_motion_burst
+
+    def _render_gray(
+        positions: list[tuple[int, int]],
+        *,
+        lifted_idx: int | None = None,
+        banner_alpha: int = 0,
+    ) -> np.ndarray:
+        im = Image.new("L", (400, 260), 42)
+        d = ImageDraw.Draw(im)
+        # Draw a distracting border frame below the objects
+        d.rectangle((10, 225, 390, 240), fill=95)
+        for idx, (cx, cy) in enumerate(positions):
+            if idx == lifted_idx:
+                # Reveal ball at resting slot + lifted cup above
+                d.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=235)
+                d.polygon([(cx - 10, cy - 26), (cx + 10, cy - 26), (cx + 7, cy - 48), (cx - 7, cy - 48)], fill=175, outline=240)
+            else:
+                d.polygon([(cx - 10, cy + 11), (cx + 10, cy + 11), (cx + 7, cy - 11), (cx - 7, cy - 11)], fill=175, outline=240)
+                d.line((cx - 9, cy + 5, cx + 9, cy + 5), fill=245, width=3)
+        if banner_alpha > 0:
+            # Earlier title fade in center (must NOT fool reveal detector!)
+            d.rectangle((140, 140, 260, 175), fill=42 + banner_alpha)
+        return np.asarray(im, dtype=np.uint8)
+
+    slots = [(90, 165), (200, 165), (310, 165)]
+    # 1. Direct MultiObjectMotionTracker test: Cup 0 (left) and Cup 2 (right) swap right across stationary Cup 1!
+    g0 = _render_gray(slots)
+    mot = MultiObjectMotionTracker(
+        g0,
+        slots[0][0] * 1000.0 / 399.0,
+        slots[0][1] * 1000.0 / 259.0,
+        watch_box=(20.0, 400.0, 980.0, 900.0),
+        radius=14,
+    )
+    assert mot.track_count == 3
+    for step in range(1, 21):
+        t = step / 20.0
+        x0 = int(round(90 + 220 * t))
+        y0 = int(round(165 - 8 * math.sin(math.pi * t)))
+        x2 = int(round(310 - 220 * t))
+        y2 = int(round(165 + 8 * math.sin(math.pi * t)))
+        mot.update_gray(_render_gray([(x0, y0), (200, 165), (x2, y2)]))
+    fx, _fy = mot.point_norm
+    assert abs(fx - (310 * 1000.0 / 399.0)) < 35.0
+
+    # 2. Full ring-buffer Reveal + Motion Burst analysis:
+    #    frames 0..14: earlier banner fade in center
+    #    frames 15..22: quiet
+    #    frames 23..40: Cup 2 (right, x=310) lifts to reveal pearl and lowers
+    #    frames 41..47: quiet resting state (k_onset)
+    #    frames 48..67: Cup 2 swaps to Cup 0's slot (x=90) while Cup 0 moves to x=310
+    ring: list[np.ndarray] = []
+    for k in range(15):
+        ring.append(_render_gray(slots, banner_alpha=int(60 * math.sin(math.pi * k / 14.0))))
+    for _ in range(8):
+        ring.append(_render_gray(slots))
+    for _ in range(18):
+        ring.append(_render_gray(slots, lifted_idx=2))
+    for _ in range(7):
+        ring.append(_render_gray(slots))
+    for step in range(1, 21):
+        t = step / 20.0
+        x0 = int(round(90 + 220 * t))
+        y0 = int(round(165 - 10 * math.sin(math.pi * t)))
+        x2 = int(round(310 - 220 * t))
+        y2 = int(round(165 + 10 * math.sin(math.pi * t)))
+        ring.append(_render_gray([(x0, y0), (200, 165), (x2, y2)]))
+
+    res = analyze_reveal_and_motion_burst(ring, watch_box=(20.0, 350.0, 980.0, 920.0))
+    assert res is not None
+    tracker, meta = res
+    assert meta["peers"] == 3
+    # Target started at right slot (~777) and ended at left slot (~225)
+    assert abs(meta["start_point"][0] - (310 * 1000.0 / 399.0)) < 55.0
+    assert abs(tracker.point_norm[0] - (90 * 1000.0 / 399.0)) < 45.0
+
+
+def test_fast_ocr_rejects_embedded_single_word_prose() -> None:
+    """Single-word targets like 'Start' must not misfire on body prose ('Rounds start automatically')."""
+    from skydive.fast_ocr import OCRWord, _match_phrase
+
+    prose = [
+        OCRWord((1, 1, 1), "rounds", 100, 200, 155, 218),
+        OCRWord((1, 1, 1), "start", 162, 200, 198, 218),
+        OCRWord((1, 1, 1), "automatically", 205, 200, 305, 218),
+    ]
+    hit = _match_phrase(prose, ["start"], 1280, 800, require_isolated_single=True)
+    assert hit is None
+
+    # Isolated standalone button label 'Start' IS accepted cleanly
+    btn = [OCRWord((2, 1, 1), "start", 590, 600, 645, 622)]
+    hit2 = _match_phrase(prose + btn, ["start"], 1280, 800, require_isolated_single=True)
+    assert hit2 is not None
+    assert hit2.point is not None
+    assert hit2.point[1] > 700.0

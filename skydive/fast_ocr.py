@@ -129,7 +129,14 @@ def _token_matches(ocr_tok: str, target_tok: str, *, allow_fuzzy: bool = False) 
     return False
 
 
-def _match_phrase(words: list[OCRWord], target_tokens: list[str], iw: int, ih: int) -> PointingResult | None:
+def _match_phrase(
+    words: list[OCRWord],
+    target_tokens: list[str],
+    iw: int,
+    ih: int,
+    *,
+    require_isolated_single: bool = False,
+) -> PointingResult | None:
     if not target_tokens or not words:
         return None
     n_tok = len(target_tokens)
@@ -162,7 +169,9 @@ def _match_phrase(words: list[OCRWord], target_tokens: list[str], iw: int, ih: i
                 dedup = isolated
 
         if len(dedup) == 1:
-            x1, y1, x2, y2, _ = dedup[0]
+            x1, y1, x2, y2, is_iso = dedup[0]
+            if require_isolated_single and n_tok == 1 and not is_iso:
+                return None
             pad_x = max(8, int((x2 - x1) * 0.08))
             pad_y = max(6, int((y2 - y1) * 0.25))
             bx1 = max(0.0, (x1 - pad_x) / iw * 1000.0)
@@ -263,7 +272,7 @@ class FastOCR:
 
         words1 = self._scan_gray_bytes(first_img.tobytes(), iw, ih)
         for i in text_indices:
-            out[i] = _match_phrase(words1, token_sets[i], iw, ih)
+            out[i] = _match_phrase(words1, token_sets[i], iw, ih, require_isolated_single=True)
 
         # Only run opposite-polarity pass if a text-labeled target was missed (e.g. bright button on dark UI)
         if any(out[i] is None for i in text_indices):
@@ -280,7 +289,7 @@ class FastOCR:
                 words2 = self._scan_gray_bytes(second_img.tobytes(), iw, ih)
                 for i in text_indices:
                     if out[i] is None:
-                        out[i] = _match_phrase(words2, token_sets[i], iw, ih)
+                        out[i] = _match_phrase(words2, token_sets[i], iw, ih, require_isolated_single=True)
 
         return out
 

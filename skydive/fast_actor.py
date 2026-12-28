@@ -137,7 +137,7 @@ def default_abort_file() -> Path:
 class ActorStep:
     """Single declarative action inside a Fast Actor micro-plan chunk."""
 
-    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "scroll" | "wait_settle" | "annotate"
+    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "watch_and_track" | "scroll" | "wait_settle" | "annotate"
     target: str = ""
     targets: list[str] = field(default_factory=list)
     fields: list[tuple[str, str]] = field(default_factory=list)
@@ -165,6 +165,9 @@ class ActorStep:
     click_after: bool = True
     track_timeout_ms: float = 9000.0
     settle_ms: float = 650.0
+    watch_box: tuple[float, float, float, float] | None = None
+    repeat: int = 1
+    idle_timeout_ms: float = 8000.0
 
 
 @dataclass
@@ -1249,6 +1252,164 @@ class FastActor:
                         detail={"drags": executed_drags, **verify_info},
                     ))
 
+                elif step.kind == "watch_and_track" or (
+                    step.kind == "track_object" and step.target.strip().lower() in ("@auto", "auto", "")
+                ):
+                    from collections import deque as _deque
+
+                    import numpy as _np
+
+                    from .tracking import analyze_reveal_and_motion_burst, decode_jpeg_gray
+
+                    cycles_req = max(1, min(20, int(step.repeat or 1)))
+                    first_timeout_ms = max(4000.0, float(step.track_timeout_ms or 18000.0))
+                    if first_timeout_ms <= 9500.0:
+                        first_timeout_ms = 18000.0
+                    idle_ms = max(2500.0, float(step.idle_timeout_ms or 8000.0))
+                    settle_ms = max(250.0, min(900.0, float(step.settle_ms or 480.0)))
+                    wb = step.watch_box if step.watch_box is not None else (40.0, 340.0, 960.0, 920.0)
+                    cycle_reports: list[dict[str, Any]] = []
+
+                    for cyc in range(1, cycles_req + 1):
+                        if self._check_external_abort():
+                            return ActorRunResult(
+                                ok=False, status="aborted", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        tk_cyc = self.takeover.check()
+                        if tk_cyc.detected:
+                            return _make_takeover_result(tk_cyc)
+                        if self.overlay is not None:
+                            await self.overlay.status("working", f"Watching & tracking cycle {cyc}/{cycles_req}")
+
+                        cyc_t0 = monotonic_ms()
+                        cyc_budget_ms = first_timeout_ms if cyc == 1 else max(idle_ms, first_timeout_ms)
+                        burst_wait_ms = first_timeout_ms if cyc == 1 else idle_ms
+                        ring: _deque[Any] = _deque(maxlen=480)
+                        move_flags: _deque[int] = _deque(maxlen=22)
+                        prev_g: Any = None
+                        mot: Any = None
+                        burst_meta: dict[str, Any] = {}
+
+                        ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
+                        async with ctx:
+                            while (monotonic_ms() - cyc_t0) < burst_wait_ms:
+                                if self._check_external_abort():
+                                    break
+                                if eff_region is not None:
+                                    rx, ry, rw, rh = eff_region
+                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
+                                else:
+                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
+                                try:
+                                    gray = decode_jpeg_gray(fi.jpeg_bytes)
+                                except Exception:
+                                    break
+                                gh, gw = gray.shape[:2]
+                                wx0 = max(0, min(gw - 2, int(round(wb[0] * (gw - 1) / 1000.0))))
+                                wy0 = max(0, min(gh - 2, int(round(wb[1] * (gh - 1) / 1000.0))))
+                                wx1 = max(wx0 + 2, min(gw, int(round(wb[2] * (gw - 1) / 1000.0))))
+                                wy1 = max(wy0 + 2, min(gh, int(round(wb[3] * (gh - 1) / 1000.0))))
+                                ring.append(gray)
+                                if prev_g is not None and prev_g.shape == gray.shape:
+                                    d = _np.abs(gray[wy0:wy1, wx0:wx1].astype(_np.int16) - prev_g[wy0:wy1, wx0:wx1].astype(_np.int16))
+                                    mpx = int(_np.count_nonzero(d > 16))
+                                    move_flags.append(1 if mpx >= 140 else 0)
+                                    if len(move_flags) >= 20 and sum(move_flags) >= 16 and len(ring) >= 24:
+                                        base_g = ring[-17]
+                                        d_span = _np.abs(
+                                            gray[wy0:wy1, wx0:wx1].astype(_np.int16)
+                                            - base_g[wy0:wy1, wx0:wx1].astype(_np.int16)
+                                        ) > 20
+                                        xs_s = _np.nonzero(d_span)[1]
+                                        if xs_s.size >= 220 and (int(xs_s.max()) - int(xs_s.min())) >= int((wx1 - wx0) * 0.14):
+                                            analyzed = analyze_reveal_and_motion_burst(list(ring), watch_box=wb)
+                                            if analyzed is not None:
+                                                mot, burst_meta = analyzed
+                                                break
+                                            move_flags.clear()
+                                prev_g = gray
+
+                            if mot is None:
+                                # No further motion burst -> multi-round sequence ended cleanly
+                                break
+
+                            still_since_w: float | None = None
+                            live_frames = 0
+                            t_live0 = monotonic_ms()
+                            while (monotonic_ms() - cyc_t0) < cyc_budget_ms + 12000.0:
+                                if self._check_external_abort():
+                                    break
+                                if eff_region is not None:
+                                    rx, ry, rw, rh = eff_region
+                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
+                                else:
+                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
+                                try:
+                                    gray = decode_jpeg_gray(fi.jpeg_bytes)
+                                    _pt, _tmv, gmv = mot.update_gray(gray)
+                                except Exception:
+                                    break
+                                live_frames += 1
+                                if gmv >= 1.5 or mot.last_roi_motion >= 0.08:
+                                    still_since_w = None
+                                else:
+                                    now_ms = monotonic_ms()
+                                    if still_since_w is None:
+                                        still_since_w = now_ms
+                                    elif (now_ms - still_since_w) >= settle_ms:
+                                        break
+
+                        cur_pt = mot.point_norm
+                        live_fps = round(live_frames / max(0.01, (monotonic_ms() - t_live0) / 1000.0), 1)
+                        final_res = PointingResult(
+                            status="found",
+                            point=cur_pt,
+                            bbox=(max(0.0, cur_pt[0] - 18.0), max(0.0, cur_pt[1] - 18.0), min(1000.0, cur_pt[0] + 18.0), min(1000.0, cur_pt[1] + 18.0)),
+                            source="local_tracker",
+                            match_count=1,
+                            corroborated=True,
+                        )
+                        if step.click_after:
+                            ok_click, blocked_v = await self._execute_click(
+                                f"watch_tracked:{cyc}", final_res, eff_region, color="green",
+                            )
+                            if not ok_click:
+                                rp = blocked_v.to_review_prompt() if blocked_v else None
+                                return ActorRunResult(
+                                    ok=False, status="blocked_safety", steps=outcomes,
+                                    total_ms=round(monotonic_ms() - t_start, 2),
+                                    clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                    review_prompt=rp,
+                                )
+                            clicks += 1
+                        cycle_reports.append({
+                            "cycle": cyc,
+                            **burst_meta,
+                            "final_point": list(cur_pt),
+                            "live_frames": live_frames,
+                            "live_fps": live_fps,
+                            "clicked": step.click_after,
+                        })
+                        if cyc < cycles_req:
+                            # Park pointer just outside the watch band to clear CSS :hover effects before next cycle
+                            ux, uy = self._norm_to_screen((max(10.0, wb[0]), max(10.0, wb[1] - 40.0)), eff_region)
+                            self.takeover.note_agent_move(ux, uy)
+                            await self.client.move_abs(ux, uy)
+                            await asyncio.sleep(1.05)
+
+                    outcomes.append(StepOutcome(
+                        index=idx, kind=step.kind, status="ok",
+                        elapsed_ms=round(monotonic_ms() - t_step, 2),
+                        detail={
+                            "cycles_requested": cycles_req,
+                            "cycles_completed": len(cycle_reports),
+                            "cycles": cycle_reports,
+                        },
+                    ))
+
                 elif step.kind == "track_object":
                     from .tracking import LocalMotionTracker
 
@@ -1309,12 +1470,12 @@ class FastActor:
                                     break
                                 cur_pt = new_pt
                                 total_disp = abs(cur_pt[0] - start_pt[0]) + abs(cur_pt[1] - start_pt[1])
-                                scene_active = tracker.last_scene_motion >= 1.2
-                                if moved_px >= 2.8 or total_disp >= 18.0:
+                                band_active = tracker.last_roi_motion >= 0.12
+                                if moved_px >= 2.2 or total_disp >= 16.0:
                                     saw_motion = True
                                     still_since = None
                                 elif saw_motion:
-                                    if scene_active:
+                                    if band_active:
                                         still_since = None
                                     else:
                                         now_ms = monotonic_ms()

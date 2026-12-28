@@ -222,6 +222,7 @@ Return ONLY valid JSON:
     {"kind": "drag", "target": "Card A", "drag_to": "In Progress"},
     {"kind": "drag_many", "drags": [["@xy:200,750", "@xy:300,320"], ["@xy:400,750", "@xy:500,320"]]},
     {"kind": "track_object", "target": "@xy:500,560", "click_after": true, "track_timeout_ms": 9000, "settle_ms": 650},
+    {"kind": "watch_and_track", "click_after": true, "repeat": 10, "watch_box": [40, 340, 960, 920]},
     {"kind": "hotkey", "keys": "ctrl+l"},
     {"kind": "type_text", "text": "hello"},
     {"kind": "scroll", "scroll_dy": 120},
@@ -236,7 +237,9 @@ Rules:
 - Use short exact visible labels as printed on screen (e.g. "Total years of full-time work", NOT concatenated help-text paragraphs).
 - Always emit {"kind": "wait_settle"} after clicking a tab/navigation link that changes the view.
 - For unlabeled canvas objects, icons, or spreadsheet cells, pass "@xy:X,Y" (0..1000 normalized screen coordinates — read the cyan 100..900 ruler ticks when shown) as "target" or "drag_to".
-- When an object is about to move/shuffle rapidly on screen and you must follow where it lands, emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true} right when you see the target before/as motion begins — FastActor tracks it locally at 30-60 FPS until motion stops and clicks it.
+- When an object is about to move/shuffle rapidly on screen and you must follow where it lands:
+  - If a dynamic challenge reveals/highlights an object and then rapidly moves/shuffles identical objects across one or more rounds (e.g. shell/cup shuffle or moving-target tracking), emit {"kind": "watch_and_track", "click_after": true, "repeat": <rounds>} right after clicking Start (in the SAME chunk!) so System-1 auto-latches every reveal at 60 FPS and tracks all objects until settled without missing fast windows between LLM turns.
+  - If you already see the specific target right before motion starts, you may also emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true}.
 - If [NEW SPOKEN INSTRUCTION] appears in the audio transcript, prioritize acting on that new spoken instruction immediately!
 - Before clicking a final Save/Submit button on a multi-field form, double-check computed numbers (e.g. full-time vs part-time years), dates, and optional fields that should stay blank.
 - Never set "done": true in the same round as clicking Save/Submit; confirm the saved/completed state on the next screenshot before setting "done": true with "steps": [].
@@ -317,6 +320,12 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
             for p in raw_drags
             if isinstance(p, (list, tuple)) and len(p) == 2
         ]
+        wbox = item.get("watch_box")
+        watch_box = (
+            (float(wbox[0]), float(wbox[1]), float(wbox[2]), float(wbox[3]))
+            if isinstance(wbox, (list, tuple)) and len(wbox) == 4
+            else None
+        )
         out.append(
             ActorStep(
                 kind=str(item.get("kind") or "click"),
@@ -346,6 +355,9 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 click_after=bool(item.get("click_after", True)),
                 track_timeout_ms=float(item.get("track_timeout_ms", 9000.0)),
                 settle_ms=float(item.get("settle_ms", 650.0)),
+                watch_box=watch_box,
+                repeat=int(item.get("repeat", 1)),
+                idle_timeout_ms=float(item.get("idle_timeout_ms", 8000.0)),
             )
         )
     return out
@@ -438,7 +450,7 @@ class ChunkPlanner:
         """Locate targets and draw Glass HUD highlights/arrows/cards with ZERO mouse/keyboard mutations."""
         targets: list[str] = []
         for st in steps:
-            if st.kind in ("click", "select_option", "track_object") and st.target:
+            if st.kind in ("click", "select_option", "track_object") and st.target and st.target.strip().lower() not in ("@auto", "auto"):
                 targets.append(st.target)
             elif st.kind == "click_many":
                 targets.extend(st.targets)
