@@ -518,6 +518,11 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         raw_kind = str(item.get("kind") or "click").strip()
         if raw_kind == "type":
             raw_kind = "type_text"
+        elif raw_kind in ("press_key", "keypress", "key_press"):
+            raw_kind = "hotkey"
+        raw_keys = item.get("keys")
+        if raw_keys is None:
+            raw_keys = item.get("key")
         out.append(
             ActorStep(
                 kind=raw_kind,
@@ -531,7 +536,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 scroll_dx=_opt_float(item.get("scroll_dx"), 0.0),
                 scroll_dy=_opt_float(item.get("scroll_dy"), 0.0),
                 text=str(item.get("text") or ""),
-                keys=item.get("keys") if item.get("keys") is not None else "",
+                keys=raw_keys if raw_keys is not None else "",
                 key_code=_opt_int(item.get("key_code"), 0),
                 clear_first=bool(item.get("clear_first", True)),
                 commit_enter=bool(item.get("commit_enter", False)),

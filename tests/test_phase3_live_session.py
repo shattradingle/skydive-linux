@@ -2173,4 +2173,10 @@ def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
     assert "silent" not in silent_resp["response"]
     assert adapter.response_in_flight is False
 
+    # press_key alias normalizes cleanly to hotkey with key/keys field
+    from skydive.chunk_planner import _parse_steps_list
+
+    parsed = _parse_steps_list([{"kind": "press_key", "key": "space"}], None)
+    assert len(parsed) == 1 and parsed[0].kind == "hotkey" and parsed[0].keys == "space"
+
 

@@ -341,6 +341,7 @@ def live_tool_declarations() -> list[dict[str, Any]]:
                                 "drag_steps": {"type": "integer"},
                                 "drag_duration_ms": {"type": "number"},
                                 "text": {"type": "string"},
+                                "key": {"type": "string"},
                                 "keys": {"type": "string"},
                                 "key_code": {"type": "integer"},
                                 "clear_first": {"type": "boolean"},
@@ -1654,16 +1655,15 @@ class LiveOmniSession:
                                         "step_kinds": step_kinds,
                                         "barge_in": did_barge,
                                         "latency_ms": latency_ms,
+                                        "silent": True,
                                     }
                                     if has_reactive:
                                         response["status"] = "running_in_background"
-                                        response["silent"] = True
                                         response["note"] = (
                                             "Reactive controller is actively running in background; "
                                             "do NOT re-call act for the same controller while running."
                                         )
                                     elif only_wait:
-                                        response["silent"] = True
                                         response["note"] = (
                                             "Video/audio already stream continuously; emit concrete actions "
                                             "(click, draw_path, drag, fill_cells, etc.) instead of wait_settle."
