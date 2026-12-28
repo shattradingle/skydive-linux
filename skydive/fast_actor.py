@@ -1406,7 +1406,7 @@ class FastActor:
                         first_timeout_ms = 18000.0
                     idle_ms = max(2500.0, float(step.idle_timeout_ms or 8000.0))
                     settle_ms = max(200.0, min(900.0, float(step.settle_ms if step.settle_ms is not None else 460.0)))
-                    wb = step.watch_box if step.watch_box is not None else (40.0, 340.0, 960.0, 920.0)
+                    wb = step.watch_box if step.watch_box is not None else (0.0, 0.0, 1000.0, 1000.0)
                     cycle_reports: list[dict[str, Any]] = []
 
                     for cyc in range(1, cycles_req + 1):
@@ -1443,7 +1443,7 @@ class FastActor:
                                 else:
                                     fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 try:
-                                    gray = decode_jpeg_gray(fi.jpeg_bytes)
+                                    gray = decode_jpeg_gray(self._apply_privacy_mask(fi.jpeg_bytes, eff_region))
                                 except Exception:
                                     break
                                 gh, gw = gray.shape[:2]
@@ -1475,6 +1475,7 @@ class FastActor:
                                 # No further motion burst -> multi-round sequence ended cleanly
                                 break
 
+                            settled = False
                             still_since_w: float | None = None
                             live_frames = 0
                             follow_moves = 0
@@ -1489,7 +1490,7 @@ class FastActor:
                                 else:
                                     fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 try:
-                                    gray = decode_jpeg_gray(fi.jpeg_bytes)
+                                    gray = decode_jpeg_gray(self._apply_privacy_mask(fi.jpeg_bytes, eff_region))
                                     pt_now, _tmv, gmv = mot.update_gray(gray)
                                 except Exception:
                                     break
@@ -1507,8 +1508,15 @@ class FastActor:
                                     if still_since_w is None:
                                         still_since_w = now_ms
                                     elif (now_ms - still_since_w) >= settle_ms:
+                                        settled = True
                                         break
 
+                        # Never click a stale estimate after timeout, cancellation or capture failure.
+                        if not settled or self._check_external_abort():
+                            break
+                        takeover = self.takeover.check()
+                        if takeover.detected:
+                            return _make_takeover_result(takeover)
                         cur_pt = mot.point_norm
                         live_fps = round(live_frames / max(0.01, (monotonic_ms() - t_live0) / 1000.0), 1)
                         final_res = PointingResult(
@@ -1548,8 +1556,9 @@ class FastActor:
                             await self.client.move_abs(ux, uy)
                             await asyncio.sleep(1.05)
 
+                    complete = len(cycle_reports) == cycles_req
                     outcomes.append(StepOutcome(
-                        index=idx, kind=step.kind, status="ok",
+                        index=idx, kind=step.kind, status="ok" if complete else "not_found",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
                         detail={
                             "cycles_requested": cycles_req,
@@ -1557,6 +1566,13 @@ class FastActor:
                             "cycles": cycle_reports,
                         },
                     ))
+                    if not complete:
+                        return ActorRunResult(
+                            ok=False, status="aborted" if self._check_external_abort() else "escalate_planner",
+                            steps=outcomes, total_ms=round(monotonic_ms() - t_start, 2),
+                            clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                        )
 
                 elif step.kind == "track_object":
                     from .tracking import LocalMotionTracker

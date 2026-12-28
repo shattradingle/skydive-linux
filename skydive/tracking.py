@@ -1130,7 +1130,10 @@ class MultiObjectMotionTracker:
         self._rx0, self._ry0, self._rx1, self._ry1 = rx0, ry0, rx1, ry1
         self._r = r
         self._tmpl = gray[py - r : py + r + 1, px - r : px + r + 1].copy()
-        self._step = 2 if r >= 10 else 1
+        # Pixel-scale texture aliases on odd translations after box downsampling.
+        # Retain full resolution for such targets, regardless of the search location.
+        roughness = np.abs(np.diff(self._tmpl.astype(np.int16), axis=1)).mean()
+        self._step = 2 if r >= 10 and roughness < 0.65 * self._tmpl.std() else 1
         self._t2 = _downscale_area_u8(self._tmpl, self._step) if self._step > 1 else self._tmpl
         roi = gray[ry0:ry1, rx0:rx1]
         roi2 = _downscale_area_u8(roi, self._step) if self._step > 1 else roi
@@ -1400,7 +1403,7 @@ def analyze_reveal_and_motion_burst(
     if n < 24:
         return None
     h, w = frames[-1].shape[:2]
-    wb = watch_box if watch_box is not None else (40.0, 260.0, 960.0, 920.0)
+    wb = watch_box if watch_box is not None else (0.0, 0.0, 1000.0, 1000.0)
     wx0 = max(0, min(w - 2, int(round(max(0.0, min(1000.0, wb[0])) * (w - 1) / 1000.0))))
     wy0 = max(0, min(h - 2, int(round(max(0.0, min(1000.0, wb[1])) * (h - 1) / 1000.0))))
     wx1 = max(wx0 + 2, min(w, int(round(max(0.0, min(1000.0, wb[2])) * (w - 1) / 1000.0))))

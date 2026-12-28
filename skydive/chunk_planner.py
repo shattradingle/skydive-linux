@@ -315,7 +315,7 @@ Return ONLY valid JSON:
     {"kind": "drag", "target": "Card A", "drag_to": "In Progress"},
     {"kind": "drag_many", "drags": [["@xy:200,750", "@xy:300,320"], ["@xy:400,750", "@xy:500,320"]]},
     {"kind": "track_object", "target": "@xy:500,560", "click_after": true, "track_timeout_ms": 9000, "settle_ms": 650},
-    {"kind": "watch_and_track", "click_after": true, "repeat": 10, "watch_box": [40, 340, 960, 920]},
+    {"kind": "watch_and_track", "click_after": true, "repeat": 1},
     {"kind": "hotkey", "keys": "ctrl+l"},
     {"kind": "type_text", "text": "hello"},
     {"kind": "scroll", "scroll_dy": 120},
@@ -367,7 +367,7 @@ LIVE_PROMPT = """Control the visible desktop in real time. Emit one terse JSON o
 Use the cyan 0..1000 grid. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
 Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as Start, and re-arm on new rounds):
-- Identical objects physically shuffling/swapping -> watch_and_track(repeat:10) (NEVER for slideshows, grids, drawing, or audio).
+- Identical objects physically shuffling/swapping -> watch_and_track(repeat according to the instructions) (NEVER for slideshows, grids, drawing, or audio).
 - Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
 - Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, reset_on_pause_ms, on_beat, repeat, track_timeout_ms).

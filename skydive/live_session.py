@@ -74,7 +74,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
   - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — use whenever a task requires fast visual/audio tracking or timing):
-    - `{"kind": "watch_and_track", "click_after": true, "repeat": 10, "watch_box": [40, 340, 960, 920]}`: track a highlighted/moving object across swaps and click its final location.
+    - `{"kind": "watch_and_track", "click_after": true, "repeat": 1}`: track a highlighted/moving object across swaps and click its final location.
     - `{"kind": "hold_and_track", "target": "@xy:X,Y", "track_timeout_ms": 15000, "reacquire_label": "..."}`: hold mouse button while smoothly tracking a moving target.
     - `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space"}`: track target velocity and trigger with lead compensation.
     - `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20}`: react immediately to visual appearance/motion inside regions.
