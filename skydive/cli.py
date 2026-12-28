@@ -378,6 +378,8 @@ def cmd_abort() -> None:
 
 
 async def cmd_do(args: argparse.Namespace) -> None:
+    import os
+
     from .chunk_planner import ChunkPlanner
     from .native_client import NativeWaylandClient
     from .overlay import OverlayClient
@@ -401,6 +403,70 @@ async def cmd_do(args: argparse.Namespace) -> None:
                 at, sz = w.get("at") or [0, 0], w.get("size") or [0, 0]
                 if int(sz[0]) > 0 and int(sz[1]) > 0:
                     reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+        transport = str(getattr(args, "transport", "http") or "http")
+        if transport in ("live-gemini", "live-openai"):
+            from .fast_actor import FastActor
+            from .live_session import LiveOmniConfig, LiveOmniSession
+
+            protocol = "gemini_live" if transport == "live-gemini" else "openai_realtime"
+            api_key = args.api_key or (
+                os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or os.environ.get("SKYDIVE_API_KEY")
+                or ""
+                if transport == "live-gemini"
+                else os.environ.get("OPENAI_API_KEY") or os.environ.get("SKYDIVE_API_KEY") or ""
+            )
+            live_url = str(getattr(args, "live_url", "") or "").strip()
+            if not live_url and (args.api_base or "").strip().startswith(("ws://", "wss://")):
+                live_url = args.api_base.strip()
+            actor = FastActor(
+                client,
+                overlay=overlay,
+                safety=ActionSafetyGuard(
+                    review_mode=args.safety_mode,
+                    approval_token=args.approval_token,
+                ),
+                pointing_url=args.pointing_url or None,
+                pointing_model=args.pointing_model or None,
+                takeover_policy=args.takeover_policy,
+                verify_effects=not args.no_verify,
+            )
+            cfg = LiveOmniConfig(
+                protocol=protocol,  # type: ignore[arg-type]
+                url=live_url,
+                model=args.model or "",
+                api_key=api_key,
+            )
+            session = LiveOmniSession(actor, cfg, region=reg)
+            try:
+                live_res = await session.run(args.instruction)
+            finally:
+                await session.close()
+            print(json.dumps({
+                "ok": live_res.ok,
+                "status": "completed" if live_res.ok else live_res.stop_reason,
+                "transport": transport,
+                "protocol": live_res.protocol,
+                "model": live_res.model,
+                "done": live_res.done,
+                "summary": live_res.summary,
+                "elapsed_s": live_res.elapsed_s,
+                "frames_sent": live_res.frames_sent,
+                "audio_chunks_sent": live_res.audio_chunks_sent,
+                "tool_calls": live_res.tool_calls,
+                "barge_ins": live_res.barge_ins,
+                "reconnects": live_res.reconnects,
+                "stop_reason": live_res.stop_reason,
+                "error": live_res.error,
+                "memory": live_res.memory,
+                "visual_memory_keys": live_res.visual_memory_keys,
+                "telemetry": live_res.telemetry,
+            }, indent=2))
+            if not live_res.ok:
+                raise SystemExit(1)
+            return
+
         planner = ChunkPlanner(
             client,
             overlay=overlay,
@@ -460,7 +526,7 @@ async def cmd_do(args: argparse.Namespace) -> None:
         await client.close()
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="skydive", description="Wayland/wlroots computer-use engine and MCP server")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -580,6 +646,13 @@ def main(argv: list[str] | None = None) -> None:
     do_p.add_argument("--api-base", default="")
     do_p.add_argument("--api-key", default="")
     do_p.add_argument("--model", default="")
+    do_p.add_argument(
+        "--transport",
+        choices=["http", "live-gemini", "live-openai"],
+        default="http",
+        help="Planner transport: http (ChunkPlanner), live-gemini, or live-openai",
+    )
+    do_p.add_argument("--live-url", default="", help="Optional WebSocket URL override for live transports")
     do_p.add_argument("--pointing-url", default="")
     do_p.add_argument("--pointing-model", default="")
     do_p.add_argument("--conversation-mode", choices=["prefix_cache", "single_turn"], default="prefix_cache")
@@ -604,7 +677,11 @@ def main(argv: list[str] | None = None) -> None:
     pip_p.add_argument("--width", type=int, default=560)
     pip_p.add_argument("--height", type=int, default=315)
     pip_p.add_argument("--fps", type=float, default=25.0)
+    return p
 
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
     args = p.parse_args(argv)
     if args.cmd == "bench":
         asyncio.run(cmd_bench(args.frames, args.scale, args.quality))

@@ -323,6 +323,17 @@ TOOLS = [
                 "use_fast_ocr": {"type": "boolean", "default": True},
                 "pointing_url": {"type": "string"},
                 "pointing_model": {"type": "string"},
+                "transport": {
+                    "type": "string",
+                    "enum": ["http", "live-gemini", "live-openai"],
+                    "default": "http",
+                    "description": "Execution transport ('http' runs local FastActor chunk; 'live-gemini' / 'live-openai' routes through LiveOmniSession).",
+                },
+                "live_url": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional WebSocket URL override when transport is 'live-gemini' or 'live-openai'.",
+                },
                 "seat_id": {"type": "string"},
             },
             "required": ["steps"],
@@ -390,6 +401,17 @@ TOOLS = [
                 "planner_api_key": {"type": "string"},
                 "pointing_url": {"type": "string"},
                 "pointing_model": {"type": "string"},
+                "transport": {
+                    "type": "string",
+                    "enum": ["http", "live-gemini", "live-openai"],
+                    "default": "http",
+                    "description": "Planner transport ('http' uses ChunkPlanner; 'live-gemini' / 'live-openai' streams through LiveOmniSession).",
+                },
+                "live_url": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional WebSocket URL override when transport is 'live-gemini' or 'live-openai'.",
+                },
                 "max_rounds": {"type": "integer", "default": 4},
                 "seat_id": {"type": "string"},
             },
@@ -482,6 +504,71 @@ class SkydiveMCPServer:
     @staticmethod
     def _parse_actor_steps(raw_steps: list[dict[str, Any]], default_region: tuple[int, int, int, int] | None) -> list[ActorStep]:
         return _parse_steps_list(raw_steps, default_region)
+
+    async def _run_live_session(
+        self,
+        actor: FastActor,
+        *,
+        goal: str,
+        transport: str,
+        live_url: str = "",
+        model: str = "",
+        api_key: str = "",
+        region: tuple[int, int, int, int] | None = None,
+        seat_key: str = "host",
+    ) -> dict[str, Any]:
+        if transport not in ("live-gemini", "live-openai"):
+            return {
+                "ok": False,
+                "status": "failed",
+                "seat_id": seat_key,
+                "error": f"invalid_arguments:unsupported transport '{transport}'",
+            }
+        from .live_session import LiveOmniConfig, LiveOmniSession
+
+        protocol = "gemini_live" if transport == "live-gemini" else "openai_realtime"
+        resolved_key = str(api_key or "").strip()
+        if not resolved_key:
+            resolved_key = (
+                os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or os.environ.get("SKYDIVE_API_KEY")
+                or ""
+                if transport == "live-gemini"
+                else os.environ.get("OPENAI_API_KEY") or os.environ.get("SKYDIVE_API_KEY") or ""
+            )
+        cfg = LiveOmniConfig(
+            protocol=protocol,  # type: ignore[arg-type]
+            url=str(live_url or "").strip(),
+            model=str(model or "").strip(),
+            api_key=resolved_key,
+        )
+        session = LiveOmniSession(actor, cfg, region=region)
+        try:
+            res = await session.run(goal)
+        finally:
+            await session.close()
+        return {
+            "ok": res.ok,
+            "status": "completed" if res.ok else res.stop_reason,
+            "seat_id": seat_key,
+            "transport": transport,
+            "protocol": res.protocol,
+            "model": res.model,
+            "done": res.done,
+            "summary": res.summary,
+            "elapsed_s": res.elapsed_s,
+            "frames_sent": res.frames_sent,
+            "audio_chunks_sent": res.audio_chunks_sent,
+            "tool_calls": res.tool_calls,
+            "barge_ins": res.barge_ins,
+            "reconnects": res.reconnects,
+            "stop_reason": res.stop_reason,
+            "error": res.error,
+            "memory": res.memory,
+            "visual_memory_keys": res.visual_memory_keys,
+            "telemetry": res.telemetry,
+        }
 
     def _get_runtime(self, seat_id: str | None) -> tuple[SkydiveRuntime, str]:
         key = (seat_id or "").strip() or "host"
@@ -966,7 +1053,24 @@ class SkydiveMCPServer:
                 takeover_policy=str(args.get("takeover_policy") or "mouse_and_keyboard"),
                 verify_effects=bool(args.get("verify_effects", True)),
             )
-            steps = self._parse_actor_steps(list(args.get("steps") or []), default_reg)
+            raw_steps = list(args.get("steps") or [])
+            transport = str(args.get("transport") or "http").strip()
+            if transport in ("live-gemini", "live-openai"):
+                goal = str(args.get("instruction") or args.get("goal") or "").strip()
+                if not goal:
+                    goal = f"Execute desktop action chunk: {json.dumps(raw_steps, ensure_ascii=False)}"
+                payload = await self._run_live_session(
+                    actor,
+                    goal=goal,
+                    transport=transport,
+                    live_url=str(args.get("live_url") or ""),
+                    model=str(args.get("planner_model") or ""),
+                    api_key=str(args.get("planner_api_key") or ""),
+                    region=default_reg,
+                    seat_key=seat_key,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+            steps = self._parse_actor_steps(raw_steps, default_reg)
             run_res = await actor.run_chunk(steps)
             payload = {
                 "ok": run_res.ok,
@@ -1066,6 +1170,35 @@ class SkydiveMCPServer:
                         default_reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
             use_overlay = bool(args.get("overlay", seat_key == "host"))
             ov = await self._get_overlay(seat_key, rt) if use_overlay else None
+            transport = str(args.get("transport") or "http").strip()
+            if transport in ("live-gemini", "live-openai") and mode == "live":
+                live_actor = FastActor(
+                    rt.client,
+                    overlay=ov,
+                    safety=ActionSafetyGuard(
+                        review_mode=str(args.get("safety_mode") or "block"),
+                        approval_token=str(args.get("approval_token") or ""),
+                    ),
+                    pointing_url=args.get("pointing_url"),
+                    pointing_model=args.get("pointing_model"),
+                    takeover_policy=str(args.get("takeover_policy") or "mouse_and_keyboard"),
+                    verify_effects=bool(args.get("verify_effects", True)),
+                )
+                ws_url = str(args.get("live_url") or "").strip()
+                planner_url_arg = str(args.get("planner_url") or "").strip()
+                if not ws_url and planner_url_arg.startswith(("ws://", "wss://")):
+                    ws_url = planner_url_arg
+                live_payload = await self._run_live_session(
+                    live_actor,
+                    goal=str(args["instruction"]),
+                    transport=transport,
+                    live_url=ws_url,
+                    model=str(args.get("planner_model") or ""),
+                    api_key=str(args.get("planner_api_key") or ""),
+                    region=default_reg,
+                    seat_key=seat_key,
+                )
+                return {"content": [{"type": "text", "text": json.dumps(live_payload)}]}
             planner = ChunkPlanner(
                 rt.client,
                 overlay=ov,
