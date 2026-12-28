@@ -371,6 +371,7 @@ class FastActor:
         *,
         region: tuple[int, int, int, int] | None = None,
         quality: int = 80,
+        scale: float = 0.6667,
     ) -> bytes:
         """Capture frame while guaranteeing overlay is self-masked (`HIDE` -> `CAP` -> `SHOW`) and private windows redacted."""
         eff_region = self._resolve_effective_region(region)
@@ -383,7 +384,7 @@ class FastActor:
                 )
             else:
                 frame = await self.client.capture(
-                    self._next_frame_id(), 1, scale=0.6667, quality=quality, overlay_cursor=False
+                    self._next_frame_id(), 1, scale=scale, quality=quality, overlay_cursor=False
                 )
             self._last_hash = getattr(frame, "frame_hash", "") or self._last_hash
             return self._apply_privacy_mask(frame.jpeg_bytes, eff_region)

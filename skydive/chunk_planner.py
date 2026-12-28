@@ -6,6 +6,7 @@ import base64
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -360,9 +361,19 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         return default if val is None else float(val)
 
     def _opt_rgb(val: Any) -> tuple[int, int, int] | None:
-        if isinstance(val, (list, tuple)) and len(val) == 3 and all(v is not None for v in val):
-            return (int(val[0]), int(val[1]), int(val[2]))
-        return None
+        if val is None:
+            return None
+        if not isinstance(val, (list, tuple)) or len(val) != 3:
+            raise ValueError(f"invalid RGB color: {val!r}")
+        channels: list[int] = []
+        for v in val:
+            if isinstance(v, bool) or v is None:
+                raise ValueError(f"invalid RGB channel: {val!r}")
+            fv = float(v)
+            if not math.isfinite(fv) or not (0.0 <= fv <= 255.0):
+                raise ValueError(f"RGB channel out of range 0..255: {val!r}")
+            channels.append(int(round(fv)))
+        return (channels[0], channels[1], channels[2])
 
     out: list[ActorStep] = []
     for item in raw_steps:
@@ -408,9 +419,14 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         if raw_tk is None:
             trigger_keys: str | list[str] = ""
         elif isinstance(raw_tk, (list, tuple)):
-            trigger_keys = [str(k) for k in raw_tk if k is not None and str(k).strip()]
+            trigger_keys = [
+                " " if str(k) == " " else str(k).strip()
+                for k in raw_tk
+                if k is not None and (str(k) == " " or str(k).strip())
+            ]
         else:
-            trigger_keys = str(raw_tk)
+            s_tk = str(raw_tk)
+            trigger_keys = " " if s_tk == " " else s_tk
         raw_kind = str(item.get("kind") or "click").strip()
         if raw_kind == "type":
             raw_kind = "type_text"

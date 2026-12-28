@@ -6,6 +6,7 @@ import contextlib
 import io
 import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,15 +55,26 @@ def _normalize_key_specs(raw: Any) -> list[str | list[str]]:
     if not raw:
         return []
     if isinstance(raw, str):
-        return [raw] if raw.strip() else []
+        if raw == " ":
+            return [" "]
+        return [raw.strip()] if raw.strip() else []
     if isinstance(raw, (list, tuple)):
-        parts = [str(p).strip() for p in raw if p is not None and str(p).strip()]
+        parts: list[str] = []
+        for p in raw:
+            if p is None:
+                continue
+            sp = str(p)
+            if sp == " ":
+                parts.append(" ")
+            elif sp.strip():
+                parts.append(sp.strip())
         if not parts:
             return []
         # Treat ['ctrl', 's'] / ('shift', 'a') as a single chord when leading tokens are modifiers
         if len(parts) >= 2 and all(p.lower() in MODIFIER_NAMES for p in parts[:-1]):
-            return [parts]
-        return list(parts)
+            chord = ["space" if p == " " else p for p in parts]
+            return [chord]
+        return parts
     raise ValueError("invalid trigger_keys")
 
 
@@ -156,8 +168,14 @@ class ReactiveControl:
         self.result = Reaction()
         self.start = time.monotonic()
         self.seq = 0
-        self.deadline = self.start + max(0.01, min(60, step.track_timeout_ms / 1000))
+        raw_timeout_ms = float(step.track_timeout_ms)
+        self.deadline = (
+            self.start + max(0.01, min(60.0, raw_timeout_ms / 1000.0))
+            if math.isfinite(raw_timeout_ms)
+            else self.start
+        )
         self._raw_unavailable = not callable(getattr(actor.client, "capture_raw", None))
+        self._frame_shape: tuple[int, int] | None = None
 
     def interrupted(self) -> bool:
         if self.actor._check_external_abort():
@@ -186,9 +204,12 @@ class ReactiveControl:
     async def run(self) -> Reaction:
         try:
             step = self.step
+            if not math.isfinite(float(step.track_timeout_ms)):
+                raise ValueError("track_timeout_ms must be finite")
             action = "drag" if step.kind in {"draw_path", "hold_and_track"} else "key"
             texts = [
                 step.target,
+                str(getattr(step, "reacquire_label", "") or ""),
                 str(step.keys),
                 str(getattr(step, "trigger_keys", "")),
                 step.stop_keys,
@@ -213,8 +234,37 @@ class ReactiveControl:
         self.actor.takeover.note_agent_move(*point)
         await self.actor.client.move_abs(*point)
 
-    async def capture(self) -> bytes:
+    async def capture(self, *, scale: float | None = None) -> bytes:
+        if scale is not None:
+            return await self.actor._capture_masked(region=self.region, quality=78, scale=scale)
         return await self.actor._capture_masked(region=self.region, quality=78)
+
+    def _encode_masked_jpeg(self, rgb: Any, quality: int = 85) -> bytes:
+        jpeg = _encode_rgb_jpeg(rgb, quality=quality)
+        mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
+        if callable(mask_fn):
+            jpeg = mask_fn(jpeg, self.region)
+        return jpeg
+
+    def _needs_jpeg_for_target(self, label: str) -> bool:
+        """Return True if resolving `label` or checking chrome-guard requires an encoded JPEG."""
+        from .fast_actor import _resolve_xy_target
+
+        low = str(label or "").strip().lower()
+        hit = None
+        if low == "@cursor":
+            hit = self.actor._resolve_deictic_cursor(self.region)
+        elif low.startswith("@xy:"):
+            hit = _resolve_xy_target(label)
+        if hit is None or hit.point is None:
+            return True
+        if (
+            low.startswith("@xy:")
+            and hit.point[1] <= 95.0
+            and getattr(self.actor, "guard_session_chrome", False)
+        ):
+            return True
+        return False
 
     async def capture_rgb(self) -> tuple[Any, float, bool]:
         """Capture uint8 RGB array via zero-copy capture_raw() when available, else fallback to JPEG capture()."""
@@ -234,7 +284,9 @@ class ReactiveControl:
                     async with ctx:
                         raw = await raw_fn()
                     rgb = np.asarray(raw.rgb, dtype=np.uint8)
-                    if rgb.ndim == 3 and rgb.shape[2] >= 3 and rgb.size > 0:
+                    if rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.size == 0:
+                        self._raw_unavailable = True
+                    else:
                         if rgb.shape[2] > 3:
                             rgb = rgb[:, :, :3]
                         if self.region is not None:
@@ -246,17 +298,31 @@ class ReactiveControl:
                             x1 = max(x0 + 1, min(fw, int(round((rx + rw) * fw / max(1, dw)))))
                             y1 = max(y0 + 1, min(fh, int(round((ry + rh) * fh / max(1, dh)))))
                             rgb = rgb[y0:y1, x0:x1]
+                        if self._frame_shape is None:
+                            self._frame_shape = (rgb.shape[0], rgb.shape[1])
+                        elif (rgb.shape[0], rgb.shape[1]) != self._frame_shape:
+                            th, tw = self._frame_shape
+                            rgb = np.asarray(
+                                Image.fromarray(rgb, mode="RGB").resize((tw, th), Image.Resampling.BILINEAR),
+                                dtype=np.uint8,
+                            )
                         raw_mono = getattr(raw, "mono_ms", None)
                         ts = float(raw_mono) / 1000.0 if (raw_mono is not None and float(raw_mono) > 0.0) else time.monotonic()
-                        jpeg = _encode_rgb_jpeg(rgb) if need_jpeg else b""
+                        jpeg = self._encode_masked_jpeg(rgb) if need_jpeg else b""
                         return rgb, ts, True, jpeg
                 except Exception:
                     self._raw_unavailable = True
 
-        jpeg = await self.capture()
+        jpeg = await self.capture(scale=1.0 if self._frame_shape is not None else None)
         ts = time.monotonic()
         with Image.open(io.BytesIO(jpeg)) as im:
-            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            im_rgb = im.convert("RGB")
+            if self._frame_shape is not None and (im_rgb.height, im_rgb.width) != self._frame_shape:
+                th, tw = self._frame_shape
+                im_rgb = im_rgb.resize((tw, th), Image.Resampling.BILINEAR)
+            rgb = np.asarray(im_rgb, dtype=np.uint8)
+        if self._frame_shape is None:
+            self._frame_shape = (rgb.shape[0], rgb.shape[1])
         return rgb, ts, False, jpeg
 
     def _norm_to_screen_f(self, pt: tuple[float, float]) -> tuple[float, float]:
@@ -281,9 +347,18 @@ class ReactiveControl:
         reacquire_label: str = "",
     ) -> tuple[tuple[float, float], float] | None:
         """Attempt fast coarse-to-fine full-frame template search, then optional FastOCR re-acquisition."""
-        hit = tracker.reacquire(frame_rgb, min_score=0.62)
-        if hit is not None:
-            return hit
+        if hasattr(tracker, "_search_reacquire"):
+            pos, score, gray, rgb = await asyncio.to_thread(
+                tracker._search_reacquire, frame_rgb, min_score=0.62,
+            )
+            if pos is not None:
+                pt = tracker.reset_position_px(pos[0], pos[1], gray=gray, rgb=rgb, score=score)
+                return pt, score
+            tracker._prev_gray = gray
+        else:
+            hit = tracker.reacquire(frame_rgb, min_score=0.62)
+            if hit is not None:
+                return hit
         label = str(reacquire_label or "").strip()
         if not label:
             return None
@@ -295,8 +370,10 @@ class ReactiveControl:
         if ocr_inst is None or not getattr(ocr_inst, "available", False):
             return None
         try:
-            jpeg = _encode_rgb_jpeg(frame_rgb)
-            res_list = ocr_inst.locate_targets(jpeg, [label])
+            raw_jpeg = await asyncio.to_thread(_encode_rgb_jpeg, frame_rgb)
+            mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
+            jpeg = mask_fn(raw_jpeg, self.region) if callable(mask_fn) else raw_jpeg
+            res_list = await asyncio.to_thread(ocr_inst.locate_targets, jpeg, [label])
         except Exception:
             return None
         res = res_list[0] if res_list else None
@@ -305,13 +382,22 @@ class ReactiveControl:
         pt = tracker.reset_position_norm(*res.point, frame_or_jpeg=frame_rgb, score=1.0, refresh_template=True)
         return pt, 1.0
 
-    async def target(self, jpeg: bytes) -> Any:
+    async def target(self, jpeg: bytes, *, rgb: Any = None) -> Any:
+        if not jpeg and rgb is not None and self._needs_jpeg_for_target(self.step.target):
+            jpeg = self._encode_masked_jpeg(rgb)
         hits, ocr, vlm, kv = await self.actor._locate_batch(jpeg, [self.step.target], self.http, region=self.region)
         self.result.metrics.update(ocr=ocr, vlm=vlm, kv=kv)
         hit = hits[0]
         if not hit or hit.status != "found" or hit.point is None:
             self.result.status = "not_found"
             return None
+        if (
+            not jpeg
+            and rgb is not None
+            and hit.point[1] <= 95.0
+            and getattr(self.actor, "guard_session_chrome", False)
+        ):
+            jpeg = self._encode_masked_jpeg(rgb)
         if self.actor._check_chrome_guard(self.step.target, hit, jpeg):
             self.result.status = "blocked_chrome"
             return None
@@ -364,12 +450,15 @@ class ReactiveControl:
         from .tracking import LocalMotionTracker
 
         label = str(self.step.reacquire_label if reacquire_label is None else (reacquire_label or ""))
-        direct_target = self.step.target.strip().lower().startswith(("@xy:", "@cursor"))
-        init_rgb, _, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=not direct_target)
-        hit = await self.target(init_jpeg)
+        need_jpeg = self._needs_jpeg_for_target(self.step.target)
+        init_rgb, _, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=need_jpeg)
+        hit = await self.target(init_jpeg, rgb=init_rgb)
         if not hit or self.interrupted() or time.monotonic() >= self.deadline:
             return
-        tracker = LocalMotionTracker(init_rgb, *hit.point, radius=24, allow_in_place_handoff=False)
+        min_track_score = 0.4
+        tracker = LocalMotionTracker(
+            init_rgb, *hit.point, radius=24, min_score=min_track_score, allow_in_place_handoff=False,
+        )
         await self.move(self.actor._norm_to_screen(hit.point, self.region))
         frames = lost = reacquires = 0
         client = self.actor.client
@@ -391,7 +480,7 @@ class ReactiveControl:
                 frame_rgb, _, _ = await self.capture_rgb()
                 point, _, score = tracker.update(frame_rgb)
                 frames += 1
-                if score < 0.4:
+                if score < min_track_score:
                     lost += 1
                     if lost >= 2:
                         reacquired = await self._try_reacquire(tracker, frame_rgb, reacquire_label=label)
@@ -440,9 +529,14 @@ class ReactiveControl:
 
         s = self.step
         eff_timeout_ms = float(track_timeout_ms if track_timeout_ms is not None else s.track_timeout_ms)
+        if not math.isfinite(eff_timeout_ms):
+            raise ValueError("track_timeout_ms must be finite")
         deadline = self.start + max(0.01, min(60.0, eff_timeout_ms / 1000.0))
         eff_watch_box = watch_box if watch_box is not None else s.watch_box
-        eff_lead_ms = max(0.0, min(1000.0, float(lead_ms if lead_ms is not None else s.lead_ms)))
+        raw_lead_ms = float(lead_ms if lead_ms is not None else s.lead_ms)
+        if not math.isfinite(raw_lead_ms):
+            raise ValueError("lead_ms must be finite")
+        eff_lead_ms = max(0.0, min(1000.0, raw_lead_ms))
         eff_trigger_color = (
             trigger_color
             if trigger_color is not None
@@ -454,7 +548,10 @@ class ReactiveControl:
             if parse_key_spec(ks)[1] is None:
                 raise ValueError(f"invalid trigger key: {ks!r}")
         eff_repeat = max(1, min(256, int(repeat if repeat is not None else s.repeat)))
-        eff_cooldown_s = max(0.0, float(cooldown_ms if cooldown_ms is not None else s.cooldown_ms) / 1000.0)
+        raw_cooldown_ms = float(cooldown_ms if cooldown_ms is not None else s.cooldown_ms)
+        if not math.isfinite(raw_cooldown_ms):
+            raise ValueError("cooldown_ms must be finite")
+        eff_cooldown_s = max(0.0, raw_cooldown_ms / 1000.0)
         eff_min_ratio = float(min_ratio if min_ratio is not None else (s.min_ratio if s.min_ratio is not None else 0.06))
         eff_tolerance = int(tolerance if tolerance is not None else (s.tolerance if s.tolerance is not None else 65))
         eff_label = str(reacquire_label if reacquire_label is not None else s.reacquire_label)
@@ -477,9 +574,9 @@ class ReactiveControl:
             start_pt: tuple[float, float] = _coords(explicit_xy, 2)  # type: ignore[assignment]
             init_rgb, init_ts, used_raw, _ = await self._capture_rgb_opt_jpeg(need_jpeg=False)
         elif s.target:
-            direct = s.target.strip().lower().startswith(("@xy:", "@cursor"))
-            init_rgb, init_ts, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=not direct)
-            hit = await self.target(init_jpeg)
+            need_jpeg = self._needs_jpeg_for_target(s.target)
+            init_rgb, init_ts, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=need_jpeg)
+            hit = await self.target(init_jpeg, rgb=init_rgb)
             if not hit or self.interrupted() or time.monotonic() >= deadline:
                 return
             start_pt = hit.point
@@ -489,7 +586,10 @@ class ReactiveControl:
         if self.interrupted() or time.monotonic() >= deadline:
             return
 
-        tracker = LocalMotionTracker(init_rgb, *start_pt, radius=24, allow_in_place_handoff=False)
+        min_track_score = 0.4
+        tracker = LocalMotionTracker(
+            init_rgb, *start_pt, radius=24, min_score=min_track_score, allow_in_place_handoff=False,
+        )
         if cue is not None and eff_trigger_color is None:
             # Seed auto-baseline with initial quiet frame so first cue frame can fire immediately
             cue.update(init_rgb)
@@ -497,6 +597,10 @@ class ReactiveControl:
         prev_sx, prev_sy = self._norm_to_screen_f(start_pt)
         prev_ts = init_ts
         prev_now = time.monotonic()
+        vel_t = 0.0
+        vel_hist: deque[tuple[float, float, float]] = deque([(0.0, prev_sx, prev_sy)])
+        vel_window_s = 0.045
+        dup_grace_s = 0.05
         vx = vy = 0.0
         vel_samples = 0
         lead_s = eff_lead_ms / 1000.0
@@ -515,7 +619,7 @@ class ReactiveControl:
                 # Track target position & update EMA velocity
                 point, _, score = tracker.update(frame_rgb)
                 reacquired_jump = False
-                if score < 0.4:
+                if score < min_track_score:
                     lost += 1
                     if lost >= 2:
                         reacquired = await self._try_reacquire(tracker, frame_rgb, reacquire_label=eff_label)
@@ -530,27 +634,52 @@ class ReactiveControl:
                 else:
                     lost = 0
 
-                if score >= 0.4:
+                if score >= min_track_score:
                     cur_sx, cur_sy = self._norm_to_screen_f(point)
                     if reacquired_jump:
                         vx = vy = 0.0
                         vel_samples = 0
+                        prev_sx, prev_sy = cur_sx, cur_sy
+                        prev_ts, prev_now = frame_ts, now
+                        vel_t = 0.0
+                        vel_hist.clear()
+                        vel_hist.append((0.0, cur_sx, cur_sy))
                     else:
-                        dt = frame_ts - prev_ts
-                        if dt <= 0.0 or dt > 0.5:
-                            dt = now - prev_now
-                        if 0.001 <= dt <= 0.5:
-                            inst_vx = max(-6000.0, min(6000.0, (cur_sx - prev_sx) / dt))
-                            inst_vy = max(-6000.0, min(6000.0, (cur_sy - prev_sy) / dt))
-                            if vel_samples == 0:
-                                vx, vy = inst_vx, inst_vy
-                            else:
-                                vx = alpha * inst_vx + (1.0 - alpha) * vx
-                                vy = alpha * inst_vy + (1.0 - alpha) * vy
-                            vel_samples += 1
-                    prev_sx, prev_sy = cur_sx, cur_sy
-                    prev_ts = frame_ts
-                    prev_now = now
+                        raw_dt = frame_ts - prev_ts
+                        wall_dt = now - prev_now
+                        dt = raw_dt if 0.0 < raw_dt <= 0.5 else wall_dt
+                        if dt > 0.5:
+                            # Long pause: reset baseline without spiking velocity
+                            vx = vy = 0.0
+                            vel_samples = 0
+                            prev_sx, prev_sy = cur_sx, cur_sy
+                            prev_ts, prev_now = frame_ts, now
+                            vel_t = 0.0
+                            vel_hist.clear()
+                            vel_hist.append((0.0, cur_sx, cur_sy))
+                        elif dt >= 0.001:
+                            is_dup = (
+                                tracker.last_scene_motion == 0.0
+                                and math.hypot(cur_sx - prev_sx, cur_sy - prev_sy) < 0.5
+                            )
+                            if not (is_dup and dt < dup_grace_s):
+                                vel_t += dt
+                                vel_hist.append((vel_t, cur_sx, cur_sy))
+                                while len(vel_hist) > 2 and (vel_t - vel_hist[1][0]) >= vel_window_s:
+                                    vel_hist.popleft()
+                                base_t, base_x, base_y = vel_hist[0]
+                                span = vel_t - base_t
+                                if span >= 0.001:
+                                    inst_vx = max(-6000.0, min(6000.0, (cur_sx - base_x) / span))
+                                    inst_vy = max(-6000.0, min(6000.0, (cur_sy - base_y) / span))
+                                    if vel_samples == 0:
+                                        vx, vy = inst_vx, inst_vy
+                                    else:
+                                        vx = alpha * inst_vx + (1.0 - alpha) * vx
+                                        vy = alpha * inst_vy + (1.0 - alpha) * vy
+                                    vel_samples += 1
+                                prev_sx, prev_sy = cur_sx, cur_sy
+                                prev_ts, prev_now = frame_ts, now
 
                     aim_pt = self._clamp_screen(cur_sx + vx * lead_s, cur_sy + vy * lead_s)
                     if self.interrupted() or time.monotonic() >= deadline:
@@ -604,9 +733,9 @@ class ReactiveControl:
             (
                 VisualCue(
                     c["watch_box"],
-                    float(c.get("threshold", s.threshold)),
+                    float(s.threshold if c.get("threshold") is None else c["threshold"]),
                     c.get("color"),
-                    tolerance=int(c.get("tolerance", default_tol) or default_tol),
+                    tolerance=int(default_tol if c.get("tolerance") is None else c["tolerance"]),
                     baseline_mode=str(c.get("baseline_mode") or s.baseline_mode or "auto"),
                 ),
                 c.get("keys", s.keys),

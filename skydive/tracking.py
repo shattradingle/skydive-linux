@@ -691,12 +691,12 @@ class LocalMotionTracker:
         if 0 < rx < ow - 1:
             a, b, c = float(scores[ry, rx - 1]), raw_score, float(scores[ry, rx + 1])
             den = a - 2.0 * b + c
-            if abs(den) > 1e-6:
+            if den < -1e-6:
                 fx += max(-0.5, min(0.5, 0.5 * (a - c) / den))
         if 0 < ry < oh - 1:
             a, b, c = float(scores[ry - 1, rx]), raw_score, float(scores[ry + 1, rx])
             den = a - 2.0 * b + c
-            if abs(den) > 1e-6:
+            if den < -1e-6:
                 fy += max(-0.5, min(0.5, 0.5 * (a - c) / den))
 
         new_cx = float(x0) + fx + float(r)
@@ -789,14 +789,14 @@ class LocalMotionTracker:
         )
         return self.reset_position_px(cx, cy, gray=gray, rgb=rgb, score=score, refresh_template=refresh_template)
 
-    def reacquire(
+    def _search_reacquire(
         self,
         frame_or_jpeg: bytes | np.ndarray,
         *,
         region_px: tuple[int, int, int, int] | None = None,
         min_score: float = 0.62,
-    ) -> tuple[tuple[float, float], float] | None:
-        """Run fast coarse-to-fine full-frame/region template search to recover from abrupt jumps."""
+    ) -> tuple[tuple[float, float] | None, float, np.ndarray, np.ndarray | None]:
+        """Pure (non-mutating) coarse-to-fine re-acquisition search safe to run off the event loop."""
         rgb = _decode_rgb_u8(frame_or_jpeg, backend=self._backend)
         gray = _rgb_to_gray_u8(rgb) if rgb is not None else self._to_gray(frame_or_jpeg)
         if gray.shape[:2] != self._geometry:
@@ -805,15 +805,32 @@ class LocalMotionTracker:
             rgb if (rgb is not None and self._tmpl_rgb is not None) else gray,
             self._tmpl,
             template_rgb=self._tmpl_rgb,
+            frame_gray=gray,
             region_px=region_px,
             min_score=min_score,
             backend=self._backend,
         )
         if hit is None:
+            return None, 0.0, gray, rgb
+        return hit[0], hit[1], gray, rgb
+
+    def reacquire(
+        self,
+        frame_or_jpeg: bytes | np.ndarray,
+        *,
+        region_px: tuple[int, int, int, int] | None = None,
+        min_score: float = 0.62,
+    ) -> tuple[tuple[float, float], float] | None:
+        """Run fast coarse-to-fine full-frame/region template search to recover from abrupt jumps."""
+        pos, score, gray, rgb = self._search_reacquire(
+            frame_or_jpeg,
+            region_px=region_px,
+            min_score=min_score,
+        )
+        if pos is None:
             self._prev_gray = gray
             return None
-        (cx, cy), score = hit
-        pt = self.reset_position_px(cx, cy, gray=gray, rgb=rgb, score=score)
+        pt = self.reset_position_px(pos[0], pos[1], gray=gray, rgb=rgb, score=score)
         return pt, score
 
 
@@ -822,6 +839,7 @@ def coarse_to_fine_template_search(
     template_gray: np.ndarray,
     *,
     template_rgb: np.ndarray | None = None,
+    frame_gray: np.ndarray | None = None,
     region_px: tuple[int, int, int, int] | None = None,
     min_score: float = 0.62,
     coarse_step: int = 4,
@@ -838,7 +856,9 @@ def coarse_to_fine_template_search(
     if eff not in ("cv2", "numpy"):
         raise RuntimeError("No tracking backend available (install opencv-python-headless or pillow+numpy)")
     rgb = _decode_rgb_u8(frame_or_jpeg, backend=eff) if template_rgb is not None else None
-    if rgb is not None:
+    if frame_gray is not None:
+        gray = frame_gray.astype(np.uint8, copy=False)
+    elif rgb is not None:
         gray = _rgb_to_gray_u8(rgb)
     elif isinstance(frame_or_jpeg, np.ndarray):
         gray = (
@@ -1248,12 +1268,12 @@ class MultiObjectMotionTracker:
             if 0 < x2 < sw - 1:
                 a, b, c = float(scores[y2, x2 - 1]), val, float(scores[y2, x2 + 1])
                 den = a - 2.0 * b + c
-                if abs(den) > 1e-6:
+                if den < -1e-6:
                     fx2 += max(-0.5, min(0.5, 0.5 * (a - c) / den))
             if 0 < y2 < sh - 1:
                 a, b, c = float(scores[y2 - 1, x2]), val, float(scores[y2 + 1, x2])
                 den = a - 2.0 * b + c
-                if abs(den) > 1e-6:
+                if den < -1e-6:
                     fy2 += max(-0.5, min(0.5, 0.5 * (a - c) / den))
             cx = self._rx0 + (fx2 + tw2 * 0.5) * self._step
             cy = self._ry0 + (fy2 + th2 * 0.5) * self._step
