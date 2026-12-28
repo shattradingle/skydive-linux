@@ -1,10 +1,12 @@
 """Phase 3 Task 2 tests: unified monotonic clock, PCM tap, VAD, word-timestamped streaming ASR."""
 from __future__ import annotations
 
+import asyncio
 import math
+import sys
 import threading
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -114,12 +116,13 @@ def test_pcm_subscriber_receives_20ms_sample_clocked_chunks() -> None:
         if idx > 0:
             assert ts > burst_ts[idx - 1]
 
-    # Async/coroutine callback safely handled without crashing PCM ingest loop
+    # Async/coroutine callback with no running event loop is closed safely and counted
     async def _async_cb(c: bytes, ts: float) -> None:
         return None
 
     tr_burst.subscribe_pcm(_async_cb)
     assert tr_burst.ingest_pcm(chunk, recv_mono_s=base_t + 0.140) == 1
+    assert tr_burst.subscriber_errors == 1
 
 
 def test_vad_separates_silence_from_voice_and_emits_word_spans(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,3 +271,210 @@ def test_partial_speech_latency_under_150ms_with_fast_transcriber(monkeypatch: p
         assert (t_arrived - t_onset) < 0.150
     finally:
         tr.close()
+
+
+@pytest.mark.asyncio
+async def test_async_pcm_subscriber_receives_chunks_from_background_thread() -> None:
+    tr = SeatAudioTranscriber("async_pcm_tap")
+    received: list[tuple[int, float]] = []
+    done_ev = asyncio.Event()
+
+    async def _good_async(chunk: bytes, end_mono_s: float) -> None:
+        received.append((len(chunk), end_mono_s))
+        if len(received) >= 5:
+            done_ev.set()
+
+    async def _failing_async(chunk: bytes, end_mono_s: float) -> None:
+        raise RuntimeError("async subscriber failure")
+
+    # Auto-captures the currently running asyncio loop
+    tr.subscribe_pcm(_good_async)
+    tr.subscribe_pcm(_failing_async)
+
+    raw = _make_voiced_pcm16(0.10)
+    base_t = time.monotonic()
+
+    def _producer() -> None:
+        for i in range(5):
+            tr.ingest_pcm(raw[i * 640 : (i + 1) * 640], recv_mono_s=base_t + (i + 1) * 0.020)
+
+    worker = threading.Thread(target=_producer, daemon=True)
+    worker.start()
+    worker.join(timeout=2.0)
+
+    await asyncio.wait_for(done_ev.wait(), timeout=2.0)
+    # Yield briefly so failing coroutine done-callbacks complete
+    await asyncio.sleep(0.02)
+
+    assert len(received) == 5
+    assert all(n == 640 for n, _ in received)
+    for i in range(1, len(received)):
+        assert received[i][1] > received[i - 1][1]
+    assert tr.subscriber_errors == 5
+
+
+def test_onnx_vad_20ms_framing_and_error_fallback(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Explicit empty model_path forces spectral fallback even if env var is set
+    fake_model_file = tmp_path / "silero_vad.onnx"
+    fake_model_file.write_bytes(b"fake-onnx")
+    monkeypatch.setenv("SKYDIVE_VAD_ONNX", str(fake_model_file))
+    vad_forced_spectral = VoiceActivityDetector(model_path="")
+    assert vad_forced_spectral.backend == "spectral"
+
+    with pytest.raises(ValueError):
+        VoiceActivityDetector(sample_rate=0)
+
+    # Mock onnxruntime with a Silero-v5-shaped session
+    seen_frames: list[np.ndarray] = []
+    seen_sr: list[np.ndarray] = []
+    fail_next = {"flag": False}
+
+    class _FakeSessionOptions:
+        intra_op_num_threads = 1
+        inter_op_num_threads = 1
+
+    class _FakeInferenceSession:
+        def __init__(self, path: str, sess_options=None, providers=None) -> None:
+            self.path = path
+
+        def get_inputs(self):
+            return [
+                SimpleNamespace(name="input", shape=["batch", "sequence"]),
+                SimpleNamespace(name="state", shape=[2, 1, 128]),
+                SimpleNamespace(name="sr", shape=[1]),
+            ]
+
+        def run(self, _outputs, feed: dict):
+            if fail_next["flag"]:
+                raise RuntimeError("onnx runtime boom")
+            inp = np.asarray(feed["input"], dtype=np.float32)
+            state = np.asarray(feed["state"], dtype=np.float32)
+            seen_frames.append(inp.copy())
+            seen_sr.append(np.asarray(feed["sr"]))
+            # Increment state by 1.0 on each real frame so we can verify no premature mutation
+            return np.array([[0.88]], dtype=np.float32), state + 1.0
+
+    fake_ort = ModuleType("onnxruntime")
+    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _FakeInferenceSession  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    vad = VoiceActivityDetector(model_path=str(fake_model_file))
+    assert vad.backend == "onnx"
+    assert vad._state is not None and float(np.max(np.abs(vad._state))) == 0.0
+
+    # Feed 4 x 20 ms (320-sample) chunks with sequential values 0..1279
+    stream = np.arange(1280, dtype=np.float32) / 10000.0
+    c0, c1, c2, c3 = stream[0:320], stream[320:640], stream[640:960], stream[960:1280]
+
+    # Chunk 0 (320 < 512): must NOT invoke ONNX or mutate hidden state
+    p0 = vad.is_speech(c0)
+    assert 0.0 <= p0 <= 1.0
+    assert len(seen_frames) == 0
+    assert float(np.max(np.abs(vad._state))) == 0.0
+
+    # Chunk 1 (640 >= 512): invokes ONNX once with 64-sample zero context + samples 0..511
+    p1 = vad.is_speech(c1)
+    assert p1 == pytest.approx(0.88)
+    assert len(seen_frames) == 1
+    assert seen_frames[0].shape == (1, 576)
+    assert seen_sr[0].shape == (1,) and int(seen_sr[0][0]) == 16000
+    assert np.allclose(seen_frames[0][0, :64], 0.0)
+    assert np.allclose(seen_frames[0][0, 64:], stream[0:512])
+    assert vad._onnx_buf.size == 128
+
+    # Chunk 2 (128 + 320 = 448 < 512): must NOT invoke ONNX or mutate state; returns cached prob
+    p2 = vad.is_speech(c2)
+    assert p2 == pytest.approx(0.88)
+    assert len(seen_frames) == 1
+    assert vad._onnx_buf.size == 448
+
+    # Chunk 3 (448 + 320 = 768 >= 512): invokes ONNX once with context 448..511 + samples 512..1023
+    p3 = vad.is_speech(c3)
+    assert p3 == pytest.approx(0.88)
+    assert len(seen_frames) == 2
+    assert np.allclose(seen_frames[1][0, :64], stream[448:512])
+    assert np.allclose(seen_frames[1][0, 64:], stream[512:1024])
+    assert vad._onnx_buf.size == 256
+
+    # Verify ONNX VAD continuity in SeatAudioTranscriber during silence dips
+    vad_calls: list[int] = []
+    orig_is_speech = vad.is_speech
+
+    def _spy_is_speech(arr: np.ndarray) -> float:
+        vad_calls.append(arr.size)
+        return orig_is_speech(arr)
+
+    monkeypatch.setattr(vad, "is_speech", _spy_is_speech)
+    tr = SeatAudioTranscriber("vad_continuity", vad=vad, streaming_partial=False)
+    tr.ingest_pcm(_make_voiced_pcm16(0.04) + _make_silence_pcm16(0.06))
+    # All 5 chunks (2 voiced + 3 silence) must have been fed to ONNX VAD
+    assert len(vad_calls) == 5
+
+    # Runtime exception inside ONNX clears _onnx_buf and switches cleanly to spectral backend
+    fail_next["flag"] = True
+    voiced = np.frombuffer(_make_voiced_pcm16(0.04, amp=0.25), dtype=np.int16).astype(np.float32) / 32768.0
+    p_fallback = orig_is_speech(voiced)
+    assert vad.backend == "spectral"
+    assert vad._session is None
+    assert vad._onnx_buf.size == 0
+    assert p_fallback > 0.6
+
+
+def test_startup_burst_buffered_stall_and_irregular_read_clock_alignment() -> None:
+    chunk = _make_silence_pcm16(0.02)
+    t0 = time.monotonic()
+
+    # 1. Startup burst via repeated single-chunk reads at the same wall_end_s:
+    # must stay strictly monotonic and never overshoot wall_end_s by >20 ms.
+    tr_start = SeatAudioTranscriber("startup_burst")
+    ts_start: list[float] = []
+    tr_start.subscribe_pcm(lambda _c, ts: ts_start.append(ts))
+    for _ in range(10):
+        tr_start.ingest_pcm(chunk, recv_mono_s=t0)
+    assert len(ts_start) == 10
+    for idx, ts in enumerate(ts_start):
+        assert ts - t0 < 0.020
+        if idx > 0:
+            assert ts > ts_start[idx - 1]
+
+    # 2. Startup multi-chunk burst in a single ingest_pcm call:
+    # final chunk aligns at wall_end_s and earlier chunks step backward by 20 ms.
+    tr_multi = SeatAudioTranscriber("startup_multi")
+    ts_multi: list[float] = []
+    tr_multi.subscribe_pcm(lambda _c, ts: ts_multi.append(ts))
+    tr_multi.ingest_pcm(chunk * 10, recv_mono_s=t0)
+    assert len(ts_multi) == 10
+    assert ts_multi[-1] == pytest.approx(t0, abs=1e-6)
+    for idx, ts in enumerate(ts_multi):
+        assert ts == pytest.approx(t0 - (9 - idx) * 0.020, abs=1e-6)
+
+    # 3. 600 ms buffered stall drained as 30 single chunks at t0 + 0.620:
+    # chunk 0 must NOT re-anchor forward, and every chunk stays within ±20 ms of true time.
+    tr_stall = SeatAudioTranscriber("buffered_stall")
+    ts_stall: list[float] = []
+    tr_stall.subscribe_pcm(lambda _c, ts: ts_stall.append(ts))
+    tr_stall.ingest_pcm(chunk, recv_mono_s=t0 + 0.020)
+    for _ in range(30):
+        tr_stall.ingest_pcm(chunk, recv_mono_s=t0 + 0.620)
+    assert len(ts_stall) == 31
+    for idx, ts in enumerate(ts_stall):
+        true_end = t0 + (idx + 1) * 0.020
+        assert abs(ts - true_end) < 0.020
+        assert ts - (t0 + 0.620) < 0.020
+        if idx > 0:
+            assert ts > ts_stall[idx - 1]
+
+    # 4. Irregular non-640-byte reads (960 bytes = 30 ms every 30 ms -> 9 chunks):
+    # trailing remainder duration is subtracted so there is zero sawtooth bias.
+    tr_irreg = SeatAudioTranscriber("irregular_reads")
+    ts_irreg: list[float] = []
+    tr_irreg.subscribe_pcm(lambda _c, ts: ts_irreg.append(ts))
+    raw_180ms = _make_silence_pcm16(0.18)
+    assert len(raw_180ms) == 6 * 960
+    for i in range(6):
+        tr_irreg.ingest_pcm(raw_180ms[i * 960 : (i + 1) * 960], recv_mono_s=t0 + (i + 1) * 0.030)
+    assert len(ts_irreg) == 9
+    for idx, ts in enumerate(ts_irreg):
+        true_end = t0 + (idx + 1) * 0.020
+        assert abs(ts - true_end) < 0.002

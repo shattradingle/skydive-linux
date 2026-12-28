@@ -135,8 +135,10 @@ class SeatAudioTranscriber:
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._buf_lock = threading.Lock()
+        self._err_lock = threading.Lock()
         self._pcm_lock = threading.Lock()
-        self._pcm_subscribers: list[Callable[[bytes, float], Any]] = []
+        self._pcm_subscribers: dict[Callable[[bytes, float], Any], asyncio.AbstractEventLoop | None] = {}
+        self._pcm_tasks: set[asyncio.Task[Any]] = set()
         self._ingest_lock = threading.Lock()
         self._pcm_remainder = bytearray()
         self._clock_anchor_s: float | None = None
@@ -156,31 +158,81 @@ class SeatAudioTranscriber:
         self._started = False
         self.utterances_transcribed = 0
 
-    def subscribe_pcm(self, cb: Callable[[bytes, float], Any]) -> None:
+    def _record_subscriber_error(self) -> None:
+        with self._err_lock:
+            self.subscriber_errors += 1
+
+    def subscribe_pcm(
+        self,
+        cb: Callable[[bytes, float], Any],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         """Subscribe to exact 20 ms (640-byte, 320-sample @ 16 kHz) s16le PCM chunks."""
+        target_loop = loop
+        if target_loop is None:
+            try:
+                target_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                target_loop = None
         with self._pcm_lock:
-            if cb not in self._pcm_subscribers:
-                self._pcm_subscribers.append(cb)
+            self._pcm_subscribers[cb] = target_loop
 
     def unsubscribe_pcm(self, cb: Callable[[bytes, float], Any]) -> None:
         """Remove a previously registered PCM chunk callback."""
         with self._pcm_lock:
-            with contextlib.suppress(ValueError):
-                self._pcm_subscribers.remove(cb)
+            self._pcm_subscribers.pop(cb, None)
 
     def _dispatch_pcm(self, chunk: bytes, end_mono_s: float) -> None:
         with self._pcm_lock:
-            subs = tuple(self._pcm_subscribers)
-        for cb in subs:
+            subs = tuple(self._pcm_subscribers.items())
+        try:
+            current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        for cb, sub_loop in subs:
             try:
                 res = cb(chunk, end_mono_s)
                 if inspect.iscoroutine(res):
-                    try:
-                        asyncio.get_running_loop().create_task(res)
-                    except RuntimeError:
+                    target_loop = (
+                        sub_loop
+                        if (sub_loop is not None and not sub_loop.is_closed())
+                        else current_loop
+                    )
+                    if target_loop is not None and target_loop.is_running() and not target_loop.is_closed():
+                        if target_loop is current_loop:
+                            task = target_loop.create_task(res)
+                            with self._pcm_lock:
+                                self._pcm_tasks.add(task)
+
+                            def _on_task_done(t: asyncio.Task[Any]) -> None:
+                                with self._pcm_lock:
+                                    self._pcm_tasks.discard(t)
+                                if not t.cancelled() and t.exception() is not None:
+                                    self._record_subscriber_error()
+
+                            task.add_done_callback(_on_task_done)
+                        else:
+                            try:
+                                fut = asyncio.run_coroutine_threadsafe(res, target_loop)
+                            except Exception:
+                                res.close()
+                                self._record_subscriber_error()
+                                continue
+
+                            def _on_fut_done(f: Any) -> None:
+                                try:
+                                    f.result()
+                                except Exception:
+                                    self._record_subscriber_error()
+
+                            fut.add_done_callback(_on_fut_done)
+                    else:
                         res.close()
+                        self._record_subscriber_error()
             except Exception:
-                self.subscriber_errors += 1
+                self._record_subscriber_error()
 
     def _reset_ingest_state(self) -> None:
         with self._ingest_lock:
@@ -419,7 +471,13 @@ class SeatAudioTranscriber:
         joined = "\n".join(f"[+{ts - self._t0:.1f}s] {txt}" for ts, txt in recent)
         return joined[-max_chars:] if len(joined) > max_chars else joined
 
-    def _advance_sample_clock(self, chunk_wall_end_s: float) -> float:
+    def _advance_sample_clock(
+        self,
+        chunk_wall_end_s: float,
+        *,
+        batch_chunks: int = 1,
+    ) -> float:
+        max_future_s = 0.015
         if self._clock_anchor_s is None:
             self._clock_anchor_s = chunk_wall_end_s - _CHUNK_DUR_S
             self._clock_samples = _CHUNK_SAMPLES
@@ -430,19 +488,34 @@ class SeatAudioTranscriber:
             sample_end_s = self._clock_anchor_s + self._clock_samples / float(_SAMPLE_RATE)
             drift = chunk_wall_end_s - sample_end_s
             wall_gap = 0.0 if self._last_wall_s is None else (chunk_wall_end_s - self._last_wall_s)
-            if drift > 0.25 and wall_gap >= 0.015:
+
+            # Only count sustained real-time single-chunk drift toward forward re-anchoring;
+            # never re-anchor forward on chunk 0 of a multi-chunk buffered stall burst.
+            if batch_chunks == 1 and drift > 0.25 and wall_gap >= 0.015:
                 self._high_drift_chunks += 1
             else:
                 self._high_drift_chunks = 0
 
-            if (drift > 0.5 and wall_gap > 0.5) or self._high_drift_chunks >= 5:
+            if batch_chunks == 1 and self._high_drift_chunks >= 3:
                 self._clock_anchor_s = chunk_wall_end_s - self._clock_samples / float(_SAMPLE_RATE)
                 end_mono_s = chunk_wall_end_s
                 self._high_drift_chunks = 0
             else:
-                correction = max(-0.002, min(0.002, drift * 0.15))
+                # During rapid pipe-burst drains (wall_gap < 5ms with positive drift),
+                # keep pure sample spacing so burst chunks do not slew ahead of true time.
+                if drift > 0.0 and wall_gap < 0.005:
+                    correction = 0.0
+                else:
+                    correction = max(-0.002, min(0.002, drift * 0.15))
                 self._clock_anchor_s += correction
                 end_mono_s = sample_end_s + correction
+
+            # Clamp future overshoot so startup bursts or buffered stalls never push
+            # timestamps >20 ms ahead of monotonic wall time.
+            if end_mono_s > chunk_wall_end_s + max_future_s:
+                end_mono_s = chunk_wall_end_s + max_future_s
+                self._clock_anchor_s = end_mono_s - self._clock_samples / float(_SAMPLE_RATE)
+
             if self._last_chunk_mono_s is not None and end_mono_s <= self._last_chunk_mono_s:
                 end_mono_s = self._last_chunk_mono_s + 1e-6
                 self._clock_anchor_s = end_mono_s - self._clock_samples / float(_SAMPLE_RATE)
@@ -464,11 +537,14 @@ class SeatAudioTranscriber:
             total_bytes = n_chunks * _CHUNK_BYTES
             batch = bytes(self._pcm_remainder[:total_bytes])
             del self._pcm_remainder[:total_bytes]
+            # Subtract trailing unemitted remainder duration so non-640-byte reads have zero sawtooth bias
+            trailing_s = (len(self._pcm_remainder) / 2.0) / float(_SAMPLE_RATE)
+            batch_wall_end_s = wall_end_s - trailing_s
 
             for i in range(n_chunks):
                 chunk = batch[i * _CHUNK_BYTES : (i + 1) * _CHUNK_BYTES]
-                chunk_wall_end = wall_end_s - (n_chunks - 1 - i) * _CHUNK_DUR_S
-                end_mono_s = self._advance_sample_clock(chunk_wall_end)
+                chunk_wall_end = batch_wall_end_s - (n_chunks - 1 - i) * _CHUNK_DUR_S
+                end_mono_s = self._advance_sample_clock(chunk_wall_end, batch_chunks=n_chunks)
                 self.samples_captured += _CHUNK_SAMPLES
                 emitted.append((chunk, end_mono_s))
 
@@ -479,9 +555,16 @@ class SeatAudioTranscriber:
                     self.dsp.feed(arr, end_time=end_mono_s)
 
                 rms = float(np.sqrt(np.mean(arr * arr)))
-                is_voice = rms >= self.rms_threshold
-                if is_voice and self.vad is not None and self.use_vad:
-                    is_voice = self.vad.is_speech(arr) >= self.vad_threshold
+                above_rms = rms >= self.rms_threshold
+                if self.vad is not None and self.use_vad:
+                    vad_is_onnx = getattr(self.vad, "backend", None) == "onnx"
+                    if above_rms or self._speech_chunks or vad_is_onnx:
+                        vad_prob = self.vad.is_speech(arr)
+                    else:
+                        vad_prob = 0.0
+                    is_voice = above_rms and (vad_prob >= self.vad_threshold)
+                else:
+                    is_voice = above_rms
 
                 if is_voice:
                     if not self._speech_chunks:
