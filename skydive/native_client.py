@@ -11,6 +11,7 @@ import logging
 import mmap
 import os
 import shutil
+import stat
 import subprocess
 from collections import deque
 from collections.abc import Callable
@@ -40,6 +41,26 @@ DEFAULT_WL_BIN = Path(__file__).resolve().parent.parent / "native" / "skydive_wl
 _PACKAGED_WL_BIN = Path(__file__).resolve().parent / "bin" / "skydive_wl"
 _SYSTEM_WL_BINS = (Path("/usr/local/bin/skydive_wl"), Path("/usr/bin/skydive_wl"))
 _log = logging.getLogger(__name__)
+
+
+_CAP_RAW_UNSUPPORTED_TOKENS = (
+    "unknown_cmd",
+    "unknown",
+    "not_implemented",
+    "unrecognized",
+    "unsupported_cmd",
+)
+
+
+def _is_valid_raw_shm_name(name: str) -> bool:
+    return (
+        bool(name)
+        and name.startswith("skydive-raw-")
+        and "/" not in name
+        and ".." not in name
+        and "." not in name
+        and "\x00" not in name
+    )
 
 
 def find_wl_binary(binary_path: str | Path | None = None) -> tuple[Path, str]:
@@ -267,39 +288,45 @@ class NativeWaylandClient:
         if pid is not None and pid > 0:
             candidates.add(f"skydive-raw-{pid}")
         for name in candidates:
-            if not name or "/" in name or ".." in name:
+            if not _is_valid_raw_shm_name(name):
                 continue
             with contextlib.suppress(FileNotFoundError, OSError):
                 (Path("/dev/shm") / name).unlink()
 
     async def close(self) -> None:
         pid = self.proc.pid if self.proc is not None else None
-        if self.proc and self.proc.returncode is None:
-            try:
-                await self._cmd("QUIT")
-            except (OSError, RuntimeError, ValueError) as exc:
-                _log.debug("QUIT failed during close: %s", exc)
-            try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=1.0)
-            except (OSError, TimeoutError) as exc:
-                _log.debug("terminate/wait failed during close, killing: %s", exc)
-                self.proc.kill()
-        await self._stop_stderr_drain()
-        self.proc = None
-        self._unlink_raw_shm(pid)
+        try:
+            if self.proc and self.proc.returncode is None:
+                try:
+                    await self._cmd("QUIT")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    _log.debug("QUIT failed during close: %s", exc)
+                proc = self.proc
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except (OSError, TimeoutError) as exc:
+                        _log.debug("terminate/wait failed during close, killing: %s", exc)
+                        proc.kill()
+            await self._stop_stderr_drain()
+        finally:
+            self.proc = None
+            self._unlink_raw_shm(pid)
 
     async def _abort_proc(self) -> None:
         proc = self.proc
         pid = proc.pid if proc is not None else None
         self.proc = None
-        if proc and proc.returncode is None:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(OSError, TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
-        await self._stop_stderr_drain()
-        self._unlink_raw_shm(pid)
+        try:
+            if proc and proc.returncode is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+            await self._stop_stderr_drain()
+        finally:
+            self._unlink_raw_shm(pid)
 
     async def restart(self) -> dict[str, Any]:
         """Cleanly close and restart skydive_wl, notifying listeners to retire stale frames."""
@@ -517,41 +544,70 @@ class NativeWaylandClient:
                 await self._abort_proc()
                 raise RuntimeError(f"skydive_wl raw capture pipe error: {exc}") from exc
 
+            if not isinstance(hdr, dict):
+                await self._abort_proc()
+                raise RuntimeError(f"skydive_wl invalid CAP_RAW response type: {type(hdr).__name__}")
+
             if not hdr.get("ok"):
                 err = str(hdr.get("error") or "")
                 err_low = err.lower()
-                if any(tok in err_low for tok in ("unknown", "support", "not_implemented", "unrecognized", "disabled", "shm")):
+                if any(tok in err_low for tok in _CAP_RAW_UNSUPPORTED_TOKENS):
                     self._cap_raw_unsupported = True
                     use_fallback = True
                 else:
                     raise RuntimeError(f"skydive_wl raw capture error: {err}")
             else:
-                shm_raw = str(hdr.get("shm") or "")
-                shm_name = shm_raw.lstrip("/")
-                w = int(hdr.get("w") or 0)
-                h = int(hdr.get("h") or 0)
-                nbytes = int(hdr.get("bytes") or 0)
-                if not shm_name or "/" in shm_name or ".." in shm_name or w <= 0 or h <= 0 or nbytes != w * h * 3:
+                try:
+                    shm_raw = hdr["shm"]
+                    raw_w = hdr["w"]
+                    raw_h = hdr["h"]
+                    raw_bytes = hdr["bytes"]
+                    if not isinstance(shm_raw, str) or isinstance(raw_w, bool) or isinstance(raw_h, bool) or isinstance(raw_bytes, bool):
+                        raise TypeError("malformed CAP_RAW header field types")
+                    shm_name = shm_raw.lstrip("/")
+                    w = int(raw_w)
+                    h = int(raw_h)
+                    nbytes = int(raw_bytes)
+                except (TypeError, ValueError, KeyError) as exc:
+                    await self._abort_proc()
+                    raise RuntimeError(f"skydive_wl invalid CAP_RAW metadata: {hdr}") from exc
+
+                if not _is_valid_raw_shm_name(shm_name) or w <= 0 or h <= 0 or nbytes != w * h * 3:
                     await self._abort_proc()
                     raise RuntimeError(f"skydive_wl invalid CAP_RAW metadata: {hdr}")
+
                 self._last_raw_shm = shm_name
                 shm_path = Path("/dev/shm") / shm_name
                 fd = -1
                 mm: mmap.mmap | None = None
+                view: Any = None
+                rgb: np.ndarray | None = None
+                read_err: Exception | None = None
                 try:
-                    fd = os.open(shm_path, os.O_RDONLY)
+                    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(shm_path, open_flags)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size < nbytes:
+                        raise ValueError(
+                            f"invalid raw SHM file ({shm_path}): mode={oct(st.st_mode)} uid={st.st_uid} size={st.st_size} need={nbytes}"
+                        )
                     mm = mmap.mmap(fd, nbytes, access=mmap.ACCESS_READ)
-                    rgb = np.frombuffer(mm, dtype=np.uint8, count=nbytes).reshape((h, w, 3)).copy()
-                except OSError as exc:
-                    await self._abort_proc()
-                    raise RuntimeError(f"skydive_wl raw SHM read failed ({shm_path}): {exc}") from exc
+                    view = np.frombuffer(mm, dtype=np.uint8, count=nbytes).reshape((h, w, 3))
+                    rgb = view.copy()
+                except (OSError, ValueError, BufferError) as exc:
+                    read_err = exc
                 finally:
+                    if view is not None:
+                        del view
                     if mm is not None:
                         with contextlib.suppress(OSError, ValueError):
                             mm.close()
                     if fd >= 0:
                         with contextlib.suppress(OSError):
                             os.close(fd)
+                if read_err is not None or rgb is None:
+                    await self._abort_proc()
+                    raise RuntimeError(f"skydive_wl raw SHM read failed ({shm_path}): {read_err}") from read_err
                 if "logical_w" in hdr or "out_w" in hdr:
                     self._apply_geometry_header(hdr)
                 return RawFrame(rgb=rgb, mono_ms=t_mono, width=w, height=h)

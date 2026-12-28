@@ -923,7 +923,7 @@ static bool capture_shm_frame(AppState *st, int overlay_cursor, uint64_t *cap_ep
     zwlr_screencopy_frame_v1_destroy(frame);
     *t1_out = now_us();
 
-    if (st->cap_failed || !st->shm_data) {
+    if (st->cap_failed || !st->cap_done || !st->shm_data) {
         reply_error("capture_failed");
         return false;
     }
@@ -1044,6 +1044,19 @@ static void free_raw_shm(AppState *st) {
     g_raw_shm_name[0] = '\0';
 }
 
+static inline bool mul_overflow_size(size_t a, size_t b, size_t *out) {
+    return __builtin_mul_overflow(a, b, out);
+}
+
+static bool allocate_shm_fd(int fd, size_t need) {
+    int rc = posix_fallocate(fd, 0, (off_t)need);
+    if (rc == 0) return true;
+    if (rc == EOPNOTSUPP || rc == EINVAL) {
+        return ftruncate(fd, (off_t)need) == 0;
+    }
+    return false;
+}
+
 static bool ensure_raw_shm(AppState *st, size_t need) {
     if (need == 0 || need > (size_t)INT32_MAX) return false;
     if (st->raw_shm_data && st->raw_shm_data != MAP_FAILED && need <= st->raw_shm_cap) {
@@ -1055,7 +1068,7 @@ static bool ensure_raw_shm(AppState *st, size_t need) {
             st->raw_shm_data = NULL;
         }
         st->raw_shm_cap = 0;
-        if (ftruncate(st->raw_shm_fd, (off_t)need) < 0) {
+        if (!allocate_shm_fd(st->raw_shm_fd, need)) {
             free_raw_shm(st);
             return false;
         }
@@ -1070,14 +1083,15 @@ static bool ensure_raw_shm(AppState *st, size_t need) {
     }
 
     snprintf(st->raw_shm_name, sizeof(st->raw_shm_name), "/skydive-raw-%ld", (long)getpid());
-    int fd = shm_open(st->raw_shm_name, O_CREAT | O_RDWR, 0600);
+    (void)shm_unlink(st->raw_shm_name);
+    int fd = shm_open(st->raw_shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) {
         st->raw_shm_name[0] = '\0';
         return false;
     }
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     snprintf(g_raw_shm_name, sizeof(g_raw_shm_name), "%s", st->raw_shm_name);
-    if (ftruncate(fd, (off_t)need) < 0) {
+    if (!allocate_shm_fd(fd, need)) {
         close(fd);
         shm_unlink(st->raw_shm_name);
         st->raw_shm_name[0] = '\0';
@@ -1147,11 +1161,11 @@ static void handle_capture_raw(AppState *st, double scale, int overlay_cursor) {
     if (dw < 16) dw = 16;
     if (dh < 16) dh = 16;
 
-    if ((size_t)dh > SIZE_MAX / ((size_t)dw * 3)) {
+    size_t row_rgb = 0, rgb_bytes = 0;
+    if (mul_overflow_size((size_t)dw, 3, &row_rgb) || mul_overflow_size(row_rgb, (size_t)dh, &rgb_bytes)) {
         reply_error("oom");
         return;
     }
-    size_t rgb_bytes = (size_t)dw * (size_t)dh * 3;
     if (!ensure_raw_shm(st, rgb_bytes)) {
         reply_error("shm_alloc_failed");
         return;
@@ -1160,11 +1174,11 @@ static void handle_capture_raw(AppState *st, double scale, int overlay_cursor) {
     if (dw == sw && dh == sh) {
         pack_xrgb_to_rgb24(src, sh, stride, (uint8_t *)st->raw_shm_data, dw, dh, y_inv, is_bgrx);
     } else {
-        if ((size_t)dh > SIZE_MAX / ((size_t)dw * 4)) {
+        size_t row_rgba = 0, work_need = 0;
+        if (mul_overflow_size((size_t)dw, 4, &row_rgba) || mul_overflow_size(row_rgba, (size_t)dh, &work_need)) {
             reply_error("oom");
             return;
         }
-        size_t work_need = (size_t)dw * (size_t)dh * 4;
         if (!ensure_work_buf(st, work_need)) {
             reply_error("oom");
             return;

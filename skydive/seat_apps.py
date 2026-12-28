@@ -78,7 +78,7 @@ class SeatAppLauncher:
     @staticmethod
     def chromium_gpu_flags(render_node: str | None) -> list[str]:
         """Return GPU acceleration flags when a DRM render node is present, else SwiftShader fallback."""
-        if render_node:
+        if render_node and render_node.strip():
             return [
                 "--use-gl=angle",
                 "--use-angle=vulkan",

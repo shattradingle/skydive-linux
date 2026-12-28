@@ -172,8 +172,11 @@ async def test_capture_raw_reads_shm_rgb_and_returns_owned_array():
 @pytest.mark.asyncio
 async def test_capture_raw_cancel_aborts_without_desync_or_shm_leak():
     """Cancelling mid-CAP_RAW or receiving malformed JSON aborts proc and unlinks any /dev/shm/skydive-raw-* segment."""
-    fake_pid = 876543
+    base_pid = 800000 + (os.getpid() % 100000)
+    fake_pid = base_pid
+    bad_pid = base_pid + 1
     shm_path = Path("/dev/shm") / f"skydive-raw-{fake_pid}"
+    bad_shm = Path("/dev/shm") / f"skydive-raw-{bad_pid}"
     shm_path.write_bytes(b"\x01\x02\x03" * 16)
 
     client = NativeWaylandClient()
@@ -203,8 +206,6 @@ async def test_capture_raw_cancel_aborts_without_desync_or_shm_leak():
         assert not shm_path.exists(), f"SHM leaked after cancel: {shm_path}"
 
         # Also verify malformed JSON aborts cleanly so pipe never desyncs
-        bad_pid = 876544
-        bad_shm = Path("/dev/shm") / f"skydive-raw-{bad_pid}"
         bad_shm.write_bytes(b"\x00" * 16)
         bad_proc = _FakeProc([b"{not-valid-json\n"], pid=bad_pid)
         client.proc = bad_proc  # type: ignore[assignment]
@@ -217,13 +218,65 @@ async def test_capture_raw_cancel_aborts_without_desync_or_shm_leak():
         with contextlib.suppress(FileNotFoundError):
             shm_path.unlink()
         with contextlib.suppress(FileNotFoundError):
-            (Path("/dev/shm") / "skydive-raw-876544").unlink()
+            bad_shm.unlink()
+
+
+@pytest.mark.asyncio
+async def test_capture_raw_rejects_truncated_and_foreign_shm_and_aborts():
+    """Truncated SHM or foreign/non-prefixed SHM names trigger _abort_proc() and raise without unlinking foreign files."""
+    pid_tag = os.getpid()
+    trunc_name = f"skydive-raw-trunc-{pid_tag}"
+    trunc_path = Path("/dev/shm") / trunc_name
+    foreign_name = f"foreign-unrelated-{pid_tag}"
+    foreign_path = Path("/dev/shm") / foreign_name
+
+    try:
+        # 1. Truncated SHM (header claims 16x16x3=768 bytes, file only has 10 bytes)
+        trunc_path.write_bytes(b"\x00" * 10)
+        trunc_hdr = {"ok": True, "shm": f"/{trunc_name}", "w": 16, "h": 16, "bytes": 768, "ts_ms": 1}
+        client = NativeWaylandClient()
+        proc1 = _FakeProc([json.dumps(trunc_hdr).encode("utf-8") + b"\n"], pid=910000 + (pid_tag % 50000))
+        client.proc = proc1  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="raw SHM read failed"):
+            await client.capture_raw(scale=1.0)
+        assert proc1.killed is True
+        assert client.proc is None
+        assert not trunc_path.exists()
+
+        # 2. Foreign SHM name (not skydive-raw-*) must be rejected, abort proc, and NEVER unlink foreign file
+        foreign_path.write_bytes(b"\x01" * 768)
+        foreign_hdr = {"ok": True, "shm": f"/{foreign_name}", "w": 16, "h": 16, "bytes": 768, "ts_ms": 1}
+        proc2 = _FakeProc([json.dumps(foreign_hdr).encode("utf-8") + b"\n"], pid=910001 + (pid_tag % 50000))
+        client.proc = proc2  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="invalid CAP_RAW metadata"):
+            await client.capture_raw(scale=1.0)
+        assert proc2.killed is True
+        assert client.proc is None
+        assert foreign_path.exists(), "Foreign SHM file must never be unlinked"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            trunc_path.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            foreign_path.unlink()
+
+
+@pytest.mark.asyncio
+async def test_capture_raw_transient_or_format_errors_do_not_latch_unsupported():
+    """unsupported_shm_format and shm_alloc_failed must raise and NOT latch _cap_raw_unsupported."""
+    for err_code in ("unsupported_shm_format", "shm_alloc_failed"):
+        client = NativeWaylandClient()
+        client.proc = _FakeProc([
+            json.dumps({"ok": False, "error": err_code}).encode("utf-8") + b"\n",
+        ])  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match=err_code):
+            await client.capture_raw(scale=1.0)
+        assert client._cap_raw_unsupported is False
 
 
 def test_gpu_flags_use_render_node_when_present_and_fallback_to_swiftshader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """GPU flags use hardware Vulkan/EGL when render node is present, SwiftShader when absent; SeatManager env respects use_gpu."""
     gpu_flags = SeatAppLauncher.chromium_gpu_flags("/dev/dri/renderD128")
-    assert any("swiftshader" not in f.lower() for f in gpu_flags)
+    assert gpu_flags
     assert not any("swiftshader" in f.lower() for f in gpu_flags)
     assert any(
         tok in " ".join(gpu_flags).lower()
@@ -232,6 +285,7 @@ def test_gpu_flags_use_render_node_when_present_and_fallback_to_swiftshader(tmp_
 
     sw_flags = SeatAppLauncher.chromium_gpu_flags(None)
     assert "--use-angle=swiftshader" in sw_flags
+    assert SeatAppLauncher.chromium_gpu_flags("   ") == sw_flags
 
     # Verify SeatConfig defaults & DRM detection
     default_cfg = SeatConfig()
@@ -287,6 +341,71 @@ def test_gpu_flags_use_render_node_when_present_and_fallback_to_swiftshader(tmp_
         captured_envs.clear()
         mgr.create(SeatConfig(sway_bin=str(fake_sway), use_gpu=True, drm_render_node=missing_node, enable_atspi=False))
         assert captured_envs and "WLR_RENDER_DRM_DEVICE" not in captured_envs[-1]
+
+
+def test_launch_chromium_wires_gpu_flags_and_respects_disable_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """launch_chromium includes GPU flags with render node, SwiftShader without, and omits GPU flags when --disable-gpu is active."""
+    from skydive.seat import SeatHandle
+
+    runtime_dir = tmp_path / "rt"
+    runtime_dir.mkdir()
+    (runtime_dir / "wayland-1").write_text("", encoding="utf-8")
+
+    def _make_seat(render_node: str | None) -> SeatHandle:
+        env = {"XDG_RUNTIME_DIR": str(runtime_dir), "WAYLAND_DISPLAY": "wayland-1"}
+        if render_node:
+            env["WLR_RENDER_DRM_DEVICE"] = render_node
+        return SeatHandle(
+            seat_id="seat_test",
+            backend="sway_headless",
+            wayland_display="wayland-1",
+            dbus_address="",
+            atspi_address="",
+            swaysock="",
+            runtime_dir=runtime_dir,
+            owner_lock=runtime_dir / "owner.lock",
+            env=env,
+            output={"name": "HEADLESS-1", "w": 1280, "h": 720, "scale": 1.0, "transform": "normal"},
+            boot_ms=10.0,
+            drm_render_node=render_node,
+        )
+
+    launched_argvs: list[list[str]] = []
+
+    def _fake_popen(argv: list[str], **kwargs: Any) -> Any:
+        launched_argvs.append(list(argv))
+        proc = MagicMock()
+        proc.pid = 515151
+        proc.poll.return_value = None
+        return proc
+
+    launcher = SeatAppLauncher()
+    with (
+        patch("skydive.seat_apps.find_chromium_binary", return_value="/usr/bin/chromium"),
+        patch("skydive.seat_apps.subprocess.Popen", side_effect=_fake_popen),
+        patch("skydive.seat_apps._wait_cdp_version", return_value={"Browser": "Chromium/test"}),
+    ):
+        monkeypatch.delenv("SKYDIVE_CHROMIUM_NO_SANDBOX", raising=False)
+
+        # 1. With render node -> Vulkan GPU flags, no SwiftShader
+        r_gpu = launcher.launch_chromium(_make_seat("/dev/dri/renderD128"), profile_dir=tmp_path / "p1")
+        assert r_gpu["ok"] is True
+        assert "--use-angle=vulkan" in launched_argvs[-1]
+        assert "--use-angle=swiftshader" not in launched_argvs[-1]
+
+        # 2. Without render node -> SwiftShader fallback
+        r_sw = launcher.launch_chromium(_make_seat(None), profile_dir=tmp_path / "p2")
+        assert r_sw["ok"] is True
+        assert "--use-angle=swiftshader" in launched_argvs[-1]
+        assert "--use-angle=vulkan" not in launched_argvs[-1]
+
+        # 3. SKYDIVE_CHROMIUM_NO_SANDBOX=1 injects --disable-gpu -> suppress GPU flags
+        monkeypatch.setenv("SKYDIVE_CHROMIUM_NO_SANDBOX", "1")
+        r_ci = launcher.launch_chromium(_make_seat("/dev/dri/renderD128"), profile_dir=tmp_path / "p3")
+        assert r_ci["ok"] is True
+        assert "--disable-gpu" in launched_argvs[-1]
+        assert "--use-angle=vulkan" not in launched_argvs[-1]
+        assert "--enable-gpu-rasterization" not in launched_argvs[-1]
 
 
 @pytest.mark.integration

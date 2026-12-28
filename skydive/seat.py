@@ -60,7 +60,7 @@ def detect_drm_render_node(preferred: str | None = None, *, use_gpu: bool = True
     try:
         if os.path.exists(candidate) and os.access(candidate, os.R_OK | os.W_OK):
             return candidate
-    except OSError:
+    except (OSError, ValueError):
         return None
     return None
 
