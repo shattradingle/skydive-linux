@@ -2157,3 +2157,20 @@ def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
     assert len(m_timeout) == 2
     assert "Screen updated" in m_timeout[1]["realtimeInput"]["text"]
 
+    # NON_BLOCKING act declaration and SILENT scheduling for background reactive ack
+    setup = adapter.build_setup_messages("g", "sys", LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"))[0][
+        "setup"
+    ]
+    act_decl = next(d for d in setup["tools"][0]["functionDeclarations"] if d["name"] == "act")
+    assert act_decl.get("behavior") == "NON_BLOCKING"
+
+    silent_resp = adapter.encode_tool_response(
+        "c1",
+        "act",
+        {"ok": True, "status": "running_in_background", "silent": True},
+    )[0]["toolResponse"]["functionResponses"][0]
+    assert silent_resp.get("scheduling") == "SILENT"
+    assert "silent" not in silent_resp["response"]
+    assert adapter.response_in_flight is False
+
+

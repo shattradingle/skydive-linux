@@ -696,6 +696,18 @@ def _gemini_requires_audio_modality(model: str) -> bool:
     return bool(_GEMINI_AUDIO_LIVE_RE.search(bare))
 
 
+_REACTIVE_STEP_KINDS = frozenset(
+    {
+        "watch_and_track",
+        "hold_and_track",
+        "watch_trigger",
+        "servo_target",
+        "audio_trigger",
+        "speech_loop",
+    }
+)
+
+
 class GeminiLiveAdapter(LiveProtocolAdapter):
     """Google Gemini Live (BidiGenerateContent) WebSocket adapter."""
 
@@ -766,6 +778,12 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             modalities = ["AUDIO"]
         else:
             modalities = ["TEXT"]
+        decls: list[dict[str, Any]] = []
+        for decl in live_tool_declarations():
+            d = dict(decl)
+            if d.get("name") == "act":
+                d["behavior"] = "NON_BLOCKING"
+            decls.append(d)
         setup_payload: dict[str, Any] = {
             "model": api_model,
             "generationConfig": {
@@ -776,7 +794,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             },
             "tools": [
                 {
-                    "functionDeclarations": live_tool_declarations(),
+                    "functionDeclarations": decls,
                 }
             ],
         }
@@ -891,19 +909,25 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         response: dict[str, Any],
     ) -> list[dict[str, Any]]:
         now = monotonic_s()
-        self.response_in_flight = True
-        self._response_started_s = now
+        is_silent = bool(name == "act" and response.get("ok") and response.get("silent"))
+        clean_resp = {k: v for k, v in response.items() if k != "silent"}
+        fn_resp: dict[str, Any] = {
+            "id": call_id,
+            "name": name,
+            "response": clean_resp,
+        }
+        if is_silent:
+            fn_resp["scheduling"] = "SILENT"
+            self.response_in_flight = False
+            self._response_started_s = 0.0
+        else:
+            self.response_in_flight = True
+            self._response_started_s = now
         self._last_activity_s = now
         return [
             {
                 "toolResponse": {
-                    "functionResponses": [
-                        {
-                            "id": call_id,
-                            "name": name,
-                            "response": response,
-                        }
-                    ]
+                    "functionResponses": [fn_resp]
                 }
             }
         ]
@@ -1382,6 +1406,7 @@ class LiveOmniSession:
         self._summary = ""
         self._call_to_job: dict[str, str] = {}
         self._cancelled_call_ids: set[str] = set()
+        self._active_reactive_job: tuple[str, str] | None = None
         self._active_ws: Any = None
         self._ws_send_lock = asyncio.Lock()
         self._closed: bool = False
@@ -1543,66 +1568,111 @@ class LiveOmniSession:
                                 response = blocked
                             else:
                                 replace = bool(args.get("replace", True))
-                                st_before = self.motor.active_state()
-                                before_interrupts = int(st_before["interrupt_count"])
-                                reason = "live_barge_in" if (replace and st_before["running"]) else "live_act"
-                                job_id = await self.motor.submit(
-                                    parsed_steps,
-                                    replace=replace,
-                                    region=self.region,
-                                    reason=reason,
+                                step_kinds = [s.kind for s in parsed_steps]
+                                has_reactive = any(k in _REACTIVE_STEP_KINDS for k in step_kinds)
+                                only_wait = all(k == "wait_settle" for k in step_kinds)
+                                reactive_sig = (
+                                    json.dumps(raw_steps, sort_keys=True, default=str)
+                                    if (has_reactive and len(parsed_steps) == 1)
+                                    else ""
                                 )
-                                latency_ms = round(monotonic_ms() - t0, 3)
-                                st_after = self.motor.active_state()
-                                did_barge = int(st_after["interrupt_count"]) > before_interrupts
-                                if did_barge:
-                                    self._barge_ins += 1
-                                    self._trace(
-                                        "live_barge_in",
-                                        reason="act_replace",
-                                        job_id=job_id,
-                                        latency_ms=latency_ms,
-                                        released=True,
+                                st_before = self.motor.active_state()
+                                if (
+                                    replace
+                                    and st_before["running"]
+                                    and reactive_sig
+                                    and self._active_reactive_job == (st_before["job_id"], reactive_sig)
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": True,
+                                        "status": "already_running",
+                                        "job_id": st_before["job_id"],
+                                        "step_count": len(parsed_steps),
+                                        "step_kinds": step_kinds,
+                                        "barge_in": False,
+                                        "latency_ms": latency_ms,
+                                        "silent": True,
+                                        "note": (
+                                            "Controller is already running in background; let it complete "
+                                            "or call stop_current_action to cancel."
+                                        ),
+                                    }
+                                else:
+                                    before_interrupts = int(st_before["interrupt_count"])
+                                    reason = "live_barge_in" if (replace and st_before["running"]) else "live_act"
+                                    job_id = await self.motor.submit(
+                                        parsed_steps,
+                                        replace=replace,
+                                        region=self.region,
+                                        reason=reason,
                                     )
-                                if call_id:
-                                    self._call_to_job[call_id] = job_id
-                                    if len(self._call_to_job) > 128:
-                                        oldest = next(iter(self._call_to_job))
-                                        self._call_to_job.pop(oldest, None)
-                                # Handle race where toolCallCancellation arrived mid-submit
-                                if call_id and call_id in self._cancelled_call_ids:
-                                    receipt = await self.motor.interrupt("tool_call_cancellation")
-                                    if receipt.interrupted:
+                                    self._active_reactive_job = (job_id, reactive_sig) if reactive_sig else None
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    st_after = self.motor.active_state()
+                                    did_barge = int(st_after["interrupt_count"]) > before_interrupts
+                                    if did_barge:
                                         self._barge_ins += 1
                                         self._trace(
                                             "live_barge_in",
-                                            reason="tool_call_cancellation",
-                                            job_id=receipt.job_id,
-                                            latency_ms=receipt.latency_ms,
-                                            released=receipt.released,
+                                            reason="act_replace",
+                                            job_id=job_id,
+                                            latency_ms=latency_ms,
+                                            released=True,
                                         )
-                                    return
-                                step_kinds = [s.kind for s in parsed_steps]
-                                self._trace(
-                                    "plan",
-                                    ok=True,
-                                    latency_ms=latency_ms,
-                                    transport=self.config.protocol,
-                                    tool="act",
-                                    steps=step_kinds,
-                                )
-                                response = {
-                                    "ok": True,
-                                    "job_id": job_id,
-                                    "step_count": len(parsed_steps),
-                                    "step_kinds": step_kinds,
-                                    "barge_in": did_barge,
-                                    "latency_ms": latency_ms,
-                                }
+                                    if call_id:
+                                        self._call_to_job[call_id] = job_id
+                                        if len(self._call_to_job) > 128:
+                                            oldest = next(iter(self._call_to_job))
+                                            self._call_to_job.pop(oldest, None)
+                                    # Handle race where toolCallCancellation arrived mid-submit
+                                    if call_id and call_id in self._cancelled_call_ids:
+                                        receipt = await self.motor.interrupt("tool_call_cancellation")
+                                        self._active_reactive_job = None
+                                        if receipt.interrupted:
+                                            self._barge_ins += 1
+                                            self._trace(
+                                                "live_barge_in",
+                                                reason="tool_call_cancellation",
+                                                job_id=receipt.job_id,
+                                                latency_ms=receipt.latency_ms,
+                                                released=receipt.released,
+                                            )
+                                        return
+                                    self._trace(
+                                        "plan",
+                                        ok=True,
+                                        latency_ms=latency_ms,
+                                        transport=self.config.protocol,
+                                        tool="act",
+                                        steps=step_kinds,
+                                    )
+                                    response = {
+                                        "ok": True,
+                                        "job_id": job_id,
+                                        "step_count": len(parsed_steps),
+                                        "step_kinds": step_kinds,
+                                        "barge_in": did_barge,
+                                        "latency_ms": latency_ms,
+                                    }
+                                    if has_reactive:
+                                        response["status"] = "running_in_background"
+                                        response["silent"] = True
+                                        response["note"] = (
+                                            "Reactive controller is actively running in background; "
+                                            "do NOT re-call act for the same controller while running."
+                                        )
+                                    elif only_wait:
+                                        response["silent"] = True
+                                        response["note"] = (
+                                            "Video/audio already stream continuously; emit concrete actions "
+                                            "(click, draw_path, drag, fill_cells, etc.) instead of wait_settle."
+                                        )
 
             elif name == "stop_current_action":
                 reason = str(args.get("reason") or "model_stop")
                 receipt = await self.motor.interrupt(reason)
+                self._active_reactive_job = None
                 if receipt.interrupted:
                     self._barge_ins += 1
                     self._trace(
