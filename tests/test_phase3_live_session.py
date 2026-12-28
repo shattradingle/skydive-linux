@@ -2106,3 +2106,54 @@ async def test_overlay_client_self_masked_concurrent_refcounting_and_explicit_hi
     await oc.show()
     assert sent == [("HIDE", True), ("SHOW", True)]
     assert oc._hidden is False
+
+
+def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
+    """GeminiLiveAdapter nudges silent screens on visual delta/idle/motor completion without interrupting active motors."""
+    adapter = GeminiLiveAdapter(
+        visual_nudge_min_interval_s=1.0,
+        idle_heartbeat_s=3.0,
+        response_timeout_s=5.0,
+    )
+    jpeg = b"\xff\xd8\xff\xd9"
+
+    # Post-setup goal marks turn in flight
+    post = adapter.build_post_setup_messages("Play task")
+    assert len(post) == 1 and post[0]["clientContent"]["turnComplete"] is True
+    assert adapter.response_in_flight is True
+
+    # While turn is in flight, no visual nudge is emitted
+    m1 = adapter.build_video_messages(jpeg, is_first=False, significant_delta=True, now_s=100.5)
+    assert len(m1) == 1 and "video" in m1[0]["realtimeInput"]
+
+    # Server turnComplete clears response_in_flight
+    for ev in adapter.parse_inbound({"serverContent": {"turnComplete": True}}):
+        adapter.on_inbound_event(ev)
+    assert adapter.response_in_flight is False
+
+    # While a reactive motor job is actively running, visual delta does NOT interrupt it with a nudge
+    m_run = adapter.build_video_messages(
+        jpeg, is_first=False, significant_delta=True, now_s=101.0, motor_running=True
+    )
+    assert len(m_run) == 1
+
+    # Once motor finishes with a note, immediate nudge is emitted
+    m_done = adapter.build_video_messages(
+        jpeg,
+        is_first=False,
+        significant_delta=False,
+        now_s=101.2,
+        motor_running=False,
+        motor_note="Previous action completed.",
+    )
+    assert len(m_done) == 2
+    assert "Previous action completed." in m_done[1]["realtimeInput"]["text"]
+    assert adapter.response_in_flight is True
+
+    # Safety timeout clears stuck response_in_flight and triggers idle/delta nudge
+    m_timeout = adapter.build_video_messages(
+        jpeg, is_first=False, significant_delta=True, now_s=107.0, motor_running=False
+    )
+    assert len(m_timeout) == 2
+    assert "Screen updated" in m_timeout[1]["realtimeInput"]["text"]
+

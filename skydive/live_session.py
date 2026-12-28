@@ -67,15 +67,28 @@ DEFAULT_OPENAI_MODEL = "gpt-realtime"
 
 LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation agent receiving live screen video and live audio.
 Use the provided tools to control the desktop cleanly and efficiently:
-- `act(steps, replace=true)`: execute a multi-step local action chunk (click, click_many, fill_many, fill_cells, select_option, drag, drag_many, hotkey, type_text, scroll, wait_settle, draw_path, hold_and_track, watch_trigger, watch_and_track, servo_target, speech_loop, audio_trigger, hold_key). Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels. Runs non-blocking in the background; `replace=true` immediately interrupts and releases any running action in <50 ms.
+- `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
+  Key step kinds:
+  - `{"kind": "click", "target": "Start" | "@xy:500,500"}` / `click_many` (`targets: [...]`)
+  - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
+  - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
+  - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
+  - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — use whenever a task requires fast visual/audio tracking or timing):
+    - `{"kind": "watch_and_track", "click_after": true, "repeat": 10, "watch_box": [40, 340, 960, 920]}`: track a highlighted/moving object across swaps and click its final location.
+    - `{"kind": "hold_and_track", "target": "@xy:X,Y", "track_timeout_ms": 15000, "reacquire_label": "..."}`: hold mouse button while smoothly tracking a moving target.
+    - `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space"}`: track target velocity and trigger with lead compensation.
+    - `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20}`: react immediately to visual appearance/motion inside regions.
+    - `{"kind": "audio_trigger", "keys": "space", "sample_notes": 4, "on_beat": false, "repeat": 20}`: react in <25 ms to audio onsets, melodies, or beats.
+    - `{"kind": "speech_loop", "addressee": "name", "stop_keys": "space"}`: react immediately to addressed spoken commands.
 - `stop_current_action(reason)`: immediately stop the active background action and release all held buttons/keys.
 - `memory_set(key, value)` / `memory_delete(key)`: persist or remove key facts across view changes.
 - `memory_pin_crop(key, box, note)` / `memory_recall(keys)`: pin a 0..1000 `[x1, y1, x2, y2]` visual crop from the latest screen frame and recall pinned crops as a labeled contact sheet when needed.
-- `done(summary)`: call ONLY after visually confirming the user's goal is completely finished.
+- `done(summary)`: call ONLY after visually confirming a final completion/summary screen with no remaining interactive rounds, levels, or prompts.
 
 Rules:
 - Never click page/app header chrome controls (sound/mute, exit, help) unless explicitly requested.
-- Arm real-time local controllers (`watch_and_track`, `hold_and_track`, `watch_trigger`, `servo_target`, `draw_path`, `speech_loop`, `audio_trigger`) in the same `act` call as starting dynamic tasks when rapid reaction is needed.
+- Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
+- Arm real-time local controllers (`watch_and_track`, `hold_and_track`, `watch_trigger`, `servo_target`, `draw_path`, `speech_loop`, `audio_trigger`) in the same `act` call as clicking Start when rapid tracking/reaction begins immediately.
 - Act immediately on new spoken instructions heard in the live audio stream.
 """
 
@@ -608,6 +621,7 @@ class LiveProtocolAdapter(ABC):
 
     def build_post_setup_messages(self, goal: str) -> list[dict[str, Any]]:
         """Optional message(s) sent once setup completes (e.g. initial user goal turn)."""
+        _ = goal
         return []
 
     def reset_connection_state(self) -> None:
@@ -626,8 +640,11 @@ class LiveProtocolAdapter(ABC):
         is_first: bool = False,
         significant_delta: bool = False,
         now_s: float = 0.0,
+        motor_running: bool = False,
+        motor_note: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build outbound message(s) for a video frame (including context pruning or response triggers)."""
+        _ = (is_first, significant_delta, now_s, motor_running, motor_note)
         return [self.encode_video_frame(jpeg_bytes)]
 
     def build_recall_messages(
@@ -685,6 +702,39 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     protocol_name = "gemini_live"
     requires_setup_ack = True
 
+    def __init__(
+        self,
+        *,
+        visual_nudge_min_interval_s: float = 1.2,
+        idle_heartbeat_s: float = 3.5,
+        response_timeout_s: float = 6.0,
+    ) -> None:
+        self.visual_nudge_min_interval_s = max(0.0, float(visual_nudge_min_interval_s))
+        self.idle_heartbeat_s = max(0.5, float(idle_heartbeat_s))
+        self.response_timeout_s = max(1.0, float(response_timeout_s))
+        self.response_in_flight: bool = False
+        self._response_started_s: float = 0.0
+        self._last_activity_s: float = 0.0
+        self._last_nudge_s: float = 0.0
+
+    def reset_connection_state(self) -> None:
+        self.response_in_flight = False
+        self._response_started_s = 0.0
+        self._last_activity_s = 0.0
+        self._last_nudge_s = 0.0
+
+    def on_inbound_event(self, ev: _InboundEvent) -> None:
+        now = monotonic_s()
+        if isinstance(ev, _ResponseStateEvent):
+            self.response_in_flight = ev.in_flight
+            if ev.in_flight:
+                self._response_started_s = now
+            else:
+                self._response_started_s = 0.0
+            self._last_activity_s = now
+        elif isinstance(ev, (_ToolCallEvent, _ServerTextEvent)):
+            self._last_activity_s = now
+
     def build_connect_spec(self, config: LiveOmniConfig) -> ConnectSpec:
         model = (config.model or DEFAULT_GEMINI_MODEL).strip()
         raw_url = (config.url or "").strip()
@@ -737,6 +787,10 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     def build_post_setup_messages(self, goal: str) -> list[dict[str, Any]]:
         if not goal.strip():
             return []
+        now = monotonic_s()
+        self.response_in_flight = True
+        self._response_started_s = now
+        self._last_activity_s = now
         return [
             {
                 "clientContent": {
@@ -745,6 +799,46 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
                 }
             }
         ]
+
+    def build_video_messages(
+        self,
+        jpeg_bytes: bytes,
+        *,
+        is_first: bool = False,
+        significant_delta: bool = False,
+        now_s: float = 0.0,
+        motor_running: bool = False,
+        motor_note: str | None = None,
+    ) -> list[dict[str, Any]]:
+        msgs: list[dict[str, Any]] = [self.encode_video_frame(jpeg_bytes)]
+        ts = now_s if now_s > 0.0 else monotonic_s()
+        if (
+            self.response_in_flight
+            and self._response_started_s > 0.0
+            and (ts - self._response_started_s) >= self.response_timeout_s
+        ):
+            self.response_in_flight = False
+            self._response_started_s = 0.0
+        if is_first or motor_running or self.response_in_flight:
+            return msgs
+
+        nudge_text: str | None = None
+        if motor_note:
+            nudge_text = f"{motor_note} Inspect the latest frame and take the next action if needed."
+        elif significant_delta and (
+            self._last_nudge_s <= 0.0 or (ts - self._last_nudge_s) >= self.visual_nudge_min_interval_s
+        ):
+            nudge_text = "Screen updated. Inspect the latest frame and take the next action if needed."
+        elif self._last_activity_s > 0.0 and (ts - self._last_activity_s) >= self.idle_heartbeat_s:
+            nudge_text = "Check the current screen and audio, and take the next action if needed."
+
+        if nudge_text:
+            msgs.append({"realtimeInput": {"text": nudge_text}})
+            self.response_in_flight = True
+            self._response_started_s = ts
+            self._last_nudge_s = ts
+            self._last_activity_s = ts
+        return msgs
 
     def encode_video_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
         return {
@@ -796,6 +890,10 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         name: str,
         response: dict[str, Any],
     ) -> list[dict[str, Any]]:
+        now = monotonic_s()
+        self.response_in_flight = True
+        self._response_started_s = now
+        self._last_activity_s = now
         return [
             {
                 "toolResponse": {
@@ -815,6 +913,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         if "setupComplete" in msg:
             events.append(_SetupCompleteEvent())
         if "toolCall" in msg and isinstance(msg["toolCall"], dict):
+            has_calls = False
             for fc in msg["toolCall"].get("functionCalls") or []:
                 if not isinstance(fc, dict):
                     continue
@@ -823,6 +922,9 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
                 args = _parse_json_args(fc.get("args"))
                 if name:
                     events.append(_ToolCallEvent(call_id=cid, name=name, args=args))
+                    has_calls = True
+            if has_calls:
+                events.append(_ResponseStateEvent(in_flight=True))
         if "toolCallCancellation" in msg and isinstance(msg["toolCallCancellation"], dict):
             raw_ids = msg["toolCallCancellation"].get("ids") or []
             ids = tuple(str(i) for i in raw_ids if i is not None and str(i))
@@ -834,7 +936,10 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         if "serverContent" in msg and isinstance(msg["serverContent"], dict):
             sc = msg["serverContent"]
             turn = sc.get("modelTurn")
+            turn_done = bool(sc.get("turnComplete") or sc.get("interrupted") or sc.get("generationComplete"))
             if isinstance(turn, dict):
+                if not turn_done:
+                    events.append(_ResponseStateEvent(in_flight=True))
                 texts = [
                     str(p.get("text") or "")
                     for p in (turn.get("parts") or [])
@@ -845,6 +950,8 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             out_tx = sc.get("outputTranscription")
             if isinstance(out_tx, dict) and out_tx.get("text"):
                 events.append(_ServerTextEvent(text=str(out_tx["text"]).strip()))
+            if turn_done:
+                events.append(_ResponseStateEvent(in_flight=False))
         if "error" in msg and isinstance(msg["error"], dict):
             err = msg["error"]
             code = str(err.get("status") or err.get("code") or "")
@@ -980,6 +1087,8 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
         is_first: bool = False,
         significant_delta: bool = False,
         now_s: float = 0.0,
+        motor_running: bool = False,
+        motor_note: str | None = None,
     ) -> list[dict[str, Any]]:
         msgs: list[dict[str, Any]] = []
         while len(self._frame_item_ids) >= self.max_retained_frames:
@@ -989,7 +1098,8 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
         self._frame_item_ids.append(str(create_msg["item"]["id"]))
         msgs.append(create_msg)
         ts = now_s if now_s > 0.0 else monotonic_s()
-        if (is_first or significant_delta) and self._can_emit_response_create(force=is_first, now_s=ts):
+        trigger = is_first or (not motor_running and (significant_delta or bool(motor_note)))
+        if trigger and self._can_emit_response_create(force=is_first, now_s=ts):
             msgs.append({"type": "response.create"})
             self.response_in_flight = True
             self._last_response_create_s = ts
@@ -1834,24 +1944,64 @@ class LiveOmniSession:
                     )
                 return self._handle_ws_eof(ws, default_reason="Connection closed before setupComplete")
 
+        # Prime the live video buffer with Frame 1 before the post-setup goal prompt so Turn 1
+        # never answers blind (especially on silent screens where Gemini Live sees realtimeInput.video).
+        init_jpeg: bytes | None = None
+        init_small: Any | None = None
+        if self.adapter.requires_setup_ack and not self._done and not session_stop.is_set() and not conn_stop.is_set():
+            try:
+                init_jpeg, init_small = await self._capture_masked_frame()
+                if init_jpeg and not self._done and not session_stop.is_set() and not conn_stop.is_set():
+                    await self._send_json(ws, self.adapter.encode_video_frame(init_jpeg))
+                    self._frames_sent += 1
+                    host = (urlsplit(self.config.url).hostname or "").lower()
+                    if host not in ("127.0.0.1", "localhost", "::1"):
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(conn_stop.wait(), timeout=0.35)
+            except asyncio.CancelledError:
+                await _stop_early_tasks()
+                raise
+            except Exception as exc:
+                if self._done:
+                    await _stop_early_tasks()
+                    return ("done", None, 1000, False)
+                _log.warning("Initial live frame prime failed: %s", self._scrub(str(exc)))
+                init_jpeg, init_small = None, None
+
+        if self._done:
+            await _stop_early_tasks()
+            return ("done", None, 1000, False)
+        if self._abort_event.is_set():
+            await _stop_early_tasks()
+            return ("aborted", None, None, False)
+
         # Send post-setup goal prompt (e.g. Gemini clientContent)
         try:
             for post_msg in self.adapter.build_post_setup_messages(goal):
+                if self._done or session_stop.is_set() or conn_stop.is_set():
+                    break
                 await self._send_json(ws, post_msg)
         except asyncio.CancelledError:
             await _stop_early_tasks()
             raise
         except Exception as exc:
             await _stop_early_tasks()
+            if self._done:
+                return ("done", None, 1000, False)
             return self._handle_close_exception(exc)
+
+        if self._done:
+            await _stop_early_tasks()
+            return ("done", None, 1000, False)
 
         async def _video_pump() -> None:
             static_iv = 1.0 / max(0.1, float(self.config.fps_static))
             active_iv = 1.0 / max(0.1, float(self.config.fps_active))
             poll_iv = min(static_iv, active_iv)
-            prev_small: Any | None = None
-            last_send_s = 0.0
-            first_frame = True
+            prev_small: Any | None = init_small
+            last_send_s = monotonic_s() if init_jpeg else 0.0
+            first_frame = not bool(init_jpeg)
+            last_completed = int(self.motor.active_state().get("completed_count", 0))
 
             while not conn_stop.is_set() and not self._abort_event.is_set() and not session_stop.is_set():
                 try:
@@ -1868,11 +2018,26 @@ class LiveOmniSession:
                     return
 
                 now = monotonic_s()
+                mst = self.motor.active_state()
+                motor_running = bool(mst.get("running", False))
+                cur_completed = int(mst.get("completed_count", 0))
+                motor_note: str | None = None
+                if cur_completed > last_completed and not motor_running:
+                    last_completed = cur_completed
+                    last_err = mst.get("last_error")
+                    if last_err:
+                        motor_note = f"Previous action failed ({self._scrub(str(last_err))[:160]})."
+                    else:
+                        motor_note = "Previous action completed."
+
                 delta = _compute_motion_delta(prev_small, cur_small)
                 significant_delta = (not first_frame) and (delta > self.config.motion_threshold)
-                should_send = first_frame or (
-                    significant_delta and (now - last_send_s) >= active_iv * 0.9
-                ) or ((now - last_send_s) >= static_iv * 0.95)
+                should_send = (
+                    first_frame
+                    or bool(motor_note)
+                    or (significant_delta and (now - last_send_s) >= active_iv * 0.9)
+                    or ((now - last_send_s) >= static_iv * 0.95)
+                )
 
                 if should_send and jpeg:
                     try:
@@ -1881,6 +2046,8 @@ class LiveOmniSession:
                             is_first=first_frame,
                             significant_delta=significant_delta,
                             now_s=now,
+                            motor_running=motor_running,
+                            motor_note=motor_note,
                         )
                         for out_msg in out_msgs:
                             await self._send_json(ws, out_msg)
