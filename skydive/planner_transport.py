@@ -93,11 +93,20 @@ class VisionTransport:
                             data = await _read_stream(resp, first)
                         else:
                             await resp.aread()
-                            data = resp.json()
+                            try:
+                                data = resp.json()
+                            except (ValueError, json.JSONDecodeError) as exc:
+                                raise ValueError("invalid_json_response") from exc
                             stats["transport"] = "http"
                 else:
                     resp = await http.post(url, headers=headers, json=payload, timeout=self.timeout_s)
-                    data = {} if resp.is_error else resp.json()
+                    if resp.is_error:
+                        data = {}
+                    else:
+                        try:
+                            data = resp.json()
+                        except (ValueError, json.JSONDecodeError) as exc:
+                            raise ValueError("invalid_json_response") from exc
             conn = resp.extensions.get("network_stream")
             stats["connection_reused"] = conn is not None and conn is self._last_connection
             self._last_connection = conn

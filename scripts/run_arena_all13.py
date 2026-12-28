@@ -238,6 +238,7 @@ async def run_one(args, port, code):
             stage = "play"
             async with ChunkPlanner(
                 client, planner_url=args.planner_url, planner_cli="off", planner_model=args.planner_model,
+                planner_fallback_models=args.planner_fallbacks,
                 planner_api_key=os.environ.get(args.planner_key_env, "") if args.planner_key_env else "",
                 pointing_url=args.pointing_url, context_digest_fn=None, takeover_policy="off",
                 privacy_masking=False, enable_visual_stream=True, audio_source=audio, realtime=True,
@@ -294,7 +295,8 @@ def initialize(args):
                     arena_tree={str(p.relative_to(arena)): digest(p) for p in sorted(arena.rglob("*")) if p.is_file()},
                     reference_sha256=digest(arena / "README.md"), width=args.width, height=args.height,
                     chromium=subprocess.check_output([args.chromium, "--version"], text=True).strip(),
-                    timeout=args.task_timeout, model=args.planner_model, stream=args.stream,
+                    timeout=args.task_timeout, model=args.planner_model,
+                    fallback_models=list(args.planner_fallbacks), stream=args.stream,
                     planner_host=urlsplit(args.planner_url).hostname)
     target = folder / "manifest.json"
     if target.exists():
@@ -341,6 +343,7 @@ def main():
     ap.add_argument("--tasks", default=",".join(TASKS), help="comma-separated IDs or task names")
     ap.add_argument("--planner-url", required=True, help="OpenAI-compatible vision API")
     ap.add_argument("--planner-model", required=True)
+    ap.add_argument("--planner-fallbacks", default="", help="comma-separated fallback vision models on 429/502")
     ap.add_argument("--planner-key-env", default="SKYDIVE_API_KEY")
     ap.add_argument("--pointing-url", default="http://127.0.0.1:11480")
     ap.add_argument("--chromium", default=shutil.which("chromium"))
@@ -350,6 +353,7 @@ def main():
     ap.add_argument("--stream", action="store_true")
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
+    args.planner_fallbacks = [m.strip() for m in args.planner_fallbacks.split(",") if m.strip()]
     names = {v: k for k, v in TASKS.items()}
     args.tasks = [names.get(x.strip().lower(), x.strip().upper()) for x in args.tasks.split(",")]
     if len(set(args.tasks)) != len(args.tasks) or not all(c in TASKS for c in args.tasks):

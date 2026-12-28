@@ -71,10 +71,21 @@ class PrivateAudio:
             raise RuntimeError("Private audio server stopped")
 
         def query(kind: str) -> list[dict]:
-            return json.loads(subprocess.check_output(
-                ["pactl", "--server", self.env["PULSE_SERVER"], "--format=json", "list", kind],
-                timeout=2, stderr=subprocess.DEVNULL,
-            ))
+            for attempt in range(3):
+                raw = subprocess.check_output(
+                    ["pactl", "--server", self.env["PULSE_SERVER"], "--format=json", "list", kind],
+                    timeout=2, stderr=subprocess.DEVNULL,
+                )
+                if raw and raw.strip():
+                    try:
+                        return json.loads(raw)
+                    except json.JSONDecodeError:
+                        if attempt == 2:
+                            raise
+                elif attempt == 2:
+                    return []
+                time.sleep(0.05)
+            return []
 
         sinks = query("sinks")
         if len(sinks) != 1 or sinks[0]["name"] != sink:

@@ -463,6 +463,7 @@ class ChunkPlanner:
         audio_source: Any = None,
         reasoning_effort: str | None = None,
         json_mode: bool | None = None,
+        planner_fallback_models: tuple[str, ...] | list[str] = (),
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -471,16 +472,20 @@ class ChunkPlanner:
         self.planner_api_key = (planner_api_key if planner_api_key is not None else
                                 os.environ.get("SKYDIVE_API_KEY") or os.environ.get("OPENAI_API_KEY") or "")
         self.planner_model = planner_model or os.environ.get("SKYDIVE_MODEL") or ""
+        self.planner_fallback_models: tuple[str, ...] = tuple(
+            str(m).strip() for m in (planner_fallback_models or ()) if str(m).strip()
+        )
         self.planner_cli = planner_cli if planner_cli is not None else os.environ.get("SKYDIVE_PLANNER_CLI", "off")
         self.pointing_url = pointing_url
         self.pointing_model = pointing_model
         self._http_client = http_client
         self._session: httpx.AsyncClient | None = None
         self.realtime = realtime
-        self.reasoning_effort = ("none" if realtime else None) if reasoning_effort is None else reasoning_effort
+        self.reasoning_effort = ("adaptive" if realtime else None) if reasoning_effort is None else reasoning_effort
         self.json_mode = bool(realtime) if json_mode is None else bool(json_mode)
         self._supports_reasoning_effort = True
         self._supports_json_mode = True
+        self._model_cooldowns: dict[str, float] = {}
         self.transport = VisionTransport(stream=stream_http, timeout_s=request_timeout_s or (12 if realtime else 60))
         self.trace_fn = trace_fn
         self.audio_source = audio_source
@@ -1038,15 +1043,24 @@ class ChunkPlanner:
         total_ptoks = 0
         total_ctoks = 0
         recovered_400 = False
+        now_t = time.monotonic()
+        model_chain = [model] + [m for m in self.planner_fallback_models if m != model]
+        # Prefer models not currently in 429 cooldown, while keeping primary as final fallback
+        ready_models = [m for m in model_chain if self._model_cooldowns.get(m, 0.0) <= now_t]
+        ordered_models = ready_models + [m for m in model_chain if m not in ready_models]
+        eff_reasoning = self.reasoning_effort
+        if eff_reasoning == "adaptive":
+            eff_reasoning = "low" if round_num <= 1 else "none"
         for attempt in range(2):
+            model_idx = 0
             payload: dict[str, Any] = {
-                "model": model,
+                "model": ordered_models[0],
                 "temperature": 0.0,
                 "max_tokens": 512 if self.realtime else 4096,
                 "messages": outbound_messages,
             }
-            if self.reasoning_effort and self._supports_reasoning_effort:
-                payload["reasoning_effort"] = self.reasoning_effort
+            if eff_reasoning and self._supports_reasoning_effort:
+                payload["reasoning_effort"] = eff_reasoning
             if self.json_mode and self._supports_json_mode:
                 payload["response_format"] = {"type": "json_object"}
             try:
@@ -1057,6 +1071,12 @@ class ChunkPlanner:
                     finally:
                         self._trace("request", **self.transport.last)
                     if resp.status_code in (429, 502, 503, 504) and http_try < 4:
+                        if resp.status_code == 429:
+                            self._model_cooldowns[payload["model"]] = time.monotonic() + 20.0
+                        if model_idx + 1 < len(ordered_models):
+                            model_idx += 1
+                            payload["model"] = ordered_models[model_idx]
+                            continue
                         if self.realtime:
                             if resp.status_code == 429 or http_try >= 1:
                                 resp.raise_for_status()
@@ -1420,6 +1440,26 @@ class ChunkPlanner:
                         guide_boxes=g_boxes,
                         guide_arrows=g_arrows,
                     )
+
+                if not steps and self.realtime and not bool(plan_obj.get("done")):
+                    # Event-driven wait on no-op turns: avoid tight-loop API polling during slideshows/transitions.
+                    base_vis = self._visual_stream.events_recorded if self._visual_stream is not None else 0
+                    base_aud = (
+                        len(self.audio_source.speech_since(0))
+                        if self.audio_source is not None and hasattr(self.audio_source, "speech_since")
+                        else 0
+                    )
+                    wait_end = time.monotonic() + 1.6
+                    while time.monotonic() < wait_end and not self._cancel.is_set():
+                        if self._visual_stream is not None and self._visual_stream.events_recorded > base_vis:
+                            break
+                        if (
+                            self.audio_source is not None
+                            and hasattr(self.audio_source, "speech_since")
+                            and len(self.audio_source.speech_since(0)) > base_aud
+                        ):
+                            break
+                        await asyncio.sleep(0.05)
 
                 if self._visual_stream is not None:
                     self._visual_stream.pause()

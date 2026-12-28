@@ -101,7 +101,7 @@ async def test_realtime_payload_flags_and_400_fallback():
         res = await planner.execute("Inspect the current arrangement and confirm.", max_rounds=1)
         assert res.ok and res.reply == "ok"
         assert len(seen_payloads) == 2
-        assert seen_payloads[0]["reasoning_effort"] == "none"
+        assert seen_payloads[0]["reasoning_effort"] == "low"
         assert seen_payloads[0]["response_format"] == {"type": "json_object"}
         assert "reasoning_effort" not in seen_payloads[1]
         assert "response_format" not in seen_payloads[1]
@@ -109,6 +109,77 @@ async def test_realtime_payload_flags_and_400_fallback():
         res2 = await planner.execute("Inspect the current arrangement again.", max_rounds=1)
         assert res2.ok and len(seen_payloads) == 3
         assert "reasoning_effort" not in seen_payloads[2]
+
+
+async def test_adaptive_reasoning_and_429_model_failover():
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        m = body["model"]
+        seen.append((m, body.get("reasoning_effort")))
+        if m == "primary-model" and len(seen) == 2:
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        if len(seen) == 1:
+            return httpx.Response(
+                200,
+                json={"model": m, "choices": [{"message": {"content": '{"done":false,"steps":[{"kind":"hotkey","keys":"space"}],"reply":"r1"}'}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"model": m, "choices": [{"message": {"content": '{"done":true,"steps":[],"reply":"r2"}'}}]},
+        )
+
+    class Screen:
+        width, height = 320, 180
+        hypr = None
+
+        async def capture(self, *args, **kwargs):
+            return SimpleNamespace(jpeg_bytes=_solid_jpg((40, 45, 55)), frame_hash="f1")
+
+        async def key(self, k, down):
+            pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        planner = ChunkPlanner(
+            Screen(),
+            http_client=client,
+            planner_url="http://localhost/v1",
+            planner_model="primary-model",
+            planner_fallback_models=["backup-model"],
+            planner_api_key="",
+            realtime=True,
+        )
+        res = await planner.execute("Inspect and run the control sequence.", max_rounds=3)
+        assert res.ok and res.reply == "r2"
+        assert seen == [
+            ("primary-model", "low"),
+            ("primary-model", "none"),
+            ("backup-model", "none"),
+        ]
+
+
+async def test_empty_200_body_fails_cleanly_without_raw_json_decode_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"", headers={"content-type": "application/json"})
+
+    class Screen:
+        width, height = 320, 180
+        hypr = None
+
+        async def capture(self, *args, **kwargs):
+            return SimpleNamespace(jpeg_bytes=_solid_jpg((40, 45, 55)), frame_hash="f1")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        planner = ChunkPlanner(
+            Screen(),
+            http_client=client,
+            planner_url="http://localhost/v1",
+            planner_api_key="",
+            realtime=True,
+        )
+        res = await planner.execute("Inspect the current arrangement and report.", max_rounds=1)
+        assert not res.ok and "ValueError" in res.error
 
 
 async def test_audio_trigger_lookback_catches_sample_started_before_turn():
