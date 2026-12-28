@@ -67,6 +67,7 @@ def ensure_grounder_running(
     port: int = DEFAULT_PORT,
     image_max_tokens: int = 512,
     ctx_size: int = 4096,
+    parallel: int = 2,
     wait_timeout_s: float = 20.0,
 ) -> dict[str, Any]:
     """Start local Vulkan llama-server on :11480 if not already healthy."""
@@ -83,6 +84,7 @@ def ensure_grounder_running(
     pid_file = default_pid_file(port)
     pid_file.parent.mkdir(parents=True, exist_ok=True)
     log_path = pid_file.parent / f"skydive-grounder-{port}.log"
+    eff_parallel = max(1, int(parallel))
     cmd = [
         paths["llama_bin"],
         "--model", paths["model"],
@@ -93,7 +95,7 @@ def ensure_grounder_running(
         "--gpu-layers", "99",
         "--mmproj-offload",
         "--ctx-size", str(ctx_size),
-        "--parallel", "1",
+        "--parallel", str(eff_parallel),
         "--flash-attn", "on",
         "--image-max-tokens", str(image_max_tokens),
     ]

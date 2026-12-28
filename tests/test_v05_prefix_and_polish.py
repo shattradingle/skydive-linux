@@ -337,7 +337,9 @@ def test_normalize_date_input_value_locales_and_non_dates() -> None:
     assert normalize_date_input_value("DOB", "2000-01-09", locale_name="fr_FR.UTF-8") == ("09012000", True)
     # Non-date labels or non-ISO values must pass through untouched
     assert normalize_date_input_value("Full Name", "2027-03-18", locale_name="en_GB.UTF-8") == ("2027-03-18", False)
-    assert normalize_date_input_value("Start Date", "March 18, 2027", locale_name="en_GB.UTF-8") == ("March 18, 2027", False)
+    assert normalize_date_input_value("Start Date", "March 18, 2027", locale_name="en_GB.UTF-8") == ("18032027", True)
+    assert normalize_date_input_value("Earliest start date", "18 March 2027", locale_name="en_GB.UTF-8") == ("18032027", True)
+    assert normalize_date_input_value("Start Date", "ASAP", locale_name="en_GB.UTF-8") == ("ASAP", False)
 
 
 @pytest.mark.asyncio
@@ -509,3 +511,173 @@ async def test_chunk_planner_codex_cli_args_and_reply_history(monkeypatch: pytes
     # Round 2 prompt must include Round 1's reply snippet in history
     prompt2 = seen_cmds[1][9]
     assert "Remembered applicant email alice@example.com" in prompt2
+
+
+def test_prune_prefix_messages_sliding_window_and_alternation() -> None:
+    msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
+    for i in range(1, 16):
+        msgs.append({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,IMG{i}"}},
+                {"type": "text", "text": f"Round {i}"},
+            ],
+        })
+        if i == 3:
+            # Simulate a duplicate consecutive user message
+            msgs.append({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,IMG3B"}},
+                    {"type": "text", "text": "Round 3 retry"},
+                ],
+            })
+        if i < 15:
+            msgs.append({"role": "assistant", "content": json.dumps({"done": False, "reply": f"Note {i}", "steps": []})})
+
+    pruned = prune_prefix_messages(msgs, max_in_prefix_images=1, max_prefix_turns=5, flatten_text_only=True)
+    assert pruned[0]["role"] == "system"
+    roles = [m["role"] for m in pruned[1:]]
+    assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
+    assert roles[0] == "user" and roles[-1] == "user"
+    assert len(pruned) <= 1 + 5 * 2 + 1
+    assert isinstance(pruned[1]["content"], str)
+    assert "[Earlier turn notes:" in pruned[1]["content"]
+    # Only the latest user message retains an image_url
+    imgs = [
+        p for m in pruned if isinstance(m.get("content"), list) for p in m["content"]
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
+    assert len(imgs) == 1
+    assert imgs[0]["image_url"]["url"] == "data:image/jpeg;base64,IMG15"
+
+
+@pytest.mark.asyncio
+async def test_chunk_planner_http_400_compaction_and_audio_context() -> None:
+    seen_reqs: list[list[dict[str, Any]]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        msgs = body["messages"]
+        seen_reqs.append(msgs)
+        # Reject long non-flattened multi-turn payload on round 3 to trigger automatic 400 compaction recovery
+        if len(msgs) >= 6 and any(isinstance(m.get("content"), list) for m in msgs[1:-1]):
+            return httpx.Response(400, text="prefix too long or invalid multimodal list")
+        if len(seen_reqs) <= 2:
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": json.dumps({"done": False, "reply": f"Step {len(seen_reqs)}", "steps": [{"kind": "click", "target": "@xy:100,100"}]})}}],
+            })
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({"done": True, "reply": "Recovered after 400", "steps": []})}}],
+        })
+
+    client = _FakeClient(same_hash=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            planner_url="http://127.0.0.1:9999/v1",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            verify_effects=False,
+            privacy_masking=False,
+            max_in_prefix_images=1,
+            max_prefix_turns=10,
+            audio_context_fn=lambda: "[+2.1s] Update Summit views to 4500",
+        )
+        res = await planner.execute("Follow live instructions and finish", max_rounds=4)
+
+    assert res.ok is True
+    assert res.reply == "Recovered after 400"
+    # Verify audio transcript was injected into turn prompt
+    first_user_txt = " ".join(p["text"] for p in seen_reqs[0][1]["content"] if p.get("type") == "text")
+    assert "[Live Audio Transcript]:" in first_user_txt
+    assert "Update Summit views to 4500" in first_user_txt
+    # Verify 400 triggered compacted retry (4 requests for 3 rounds)
+    assert len(seen_reqs) == 4
+    assert isinstance(seen_reqs[-1][1]["content"], str)
+
+
+@pytest.mark.asyncio
+async def test_fast_actor_drag_many_and_track_object_decoy_crossing() -> None:
+    import math
+    from PIL import ImageDraw
+
+    def _cup_frame(positions: list[tuple[int, int]]) -> bytes:
+        im = Image.new("RGB", (320, 200), (15, 65, 45))
+        dr = ImageDraw.Draw(im)
+        for cx, cy in positions:
+            dr.polygon([(cx - 10, cy + 12), (cx + 10, cy + 12), (cx + 7, cy - 10), (cx - 7, cy - 10)], fill=(195, 35, 35), outline=(240, 200, 60))
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    seq_frames: list[bytes] = []
+    # Cup 0 starts at (80, 110), moves smoothly to (240, 110) while identical decoy moves (240->80), then settles for 6 frames
+    for i in range(13):
+        t = min(1.0, i / 8.0)
+        tx = int(80 + 160 * t)
+        ty = int(110 - 20 * math.sin(math.pi * t))
+        dx = int(240 - 160 * t)
+        dy = int(110 + 20 * math.sin(math.pi * t))
+        seq_frames.append(_cup_frame([(tx, ty), (160, 110), (dx, dy)]))
+
+    class _MovingClient(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__(same_hash=False)
+            self._idx = 0
+
+        async def capture(self, frame_id: int, generation: int, **kwargs: Any) -> _FakeFrame:
+            jpg = seq_frames[min(self._idx, len(seq_frames) - 1)]
+            self._idx += 1
+            return _FakeFrame(frame_id=frame_id, generation=generation, cap_ms=1.0, enc_ms=1.0, width=320, height=200, frame_hash=f"f{self._idx}", jpeg_bytes=jpg)
+
+    client = _MovingClient()
+    actor = FastActor(client, use_fast_ocr=False, verify_effects=False, privacy_masking=False)
+
+    # 1. drag_many batches multiple drags in a single chunk
+    res_drag = await actor.run_chunk([
+        ActorStep(kind="drag_many", drags=[("@xy:100,200", "@xy:300,400"), ("@xy:500,600", "@xy:700,800")], drag_steps=2, drag_duration_ms=5.0)
+    ])
+    assert res_drag.ok is True
+    assert res_drag.clicks_executed == 2
+    assert res_drag.steps[0].detail["drags"] == 2
+
+    # 2. track_object tracks moving cup past identical decoy and clicks final landed spot (~750, 550)
+    client._idx = 0
+    client.calls.clear()
+    res_track = await actor.run_chunk([
+        ActorStep(kind="track_object", target="@xy:250,550", click_after=True, settle_ms=50.0, track_timeout_ms=1500.0)
+    ])
+    assert res_track.ok is True
+    assert res_track.clicks_executed == 1
+    det = res_track.steps[0].detail
+    assert det["saw_motion"] is True
+    assert abs(det["final_point"][0] - 752.0) < 25.0
+
+
+def test_seat_audio_transcriber_ring_buffer_window() -> None:
+    from skydive.audio_stream import SeatAudioTranscriber
+
+    tr = SeatAudioTranscriber("unit_seat")
+    tr._record_line("First update: Summit views 4500")
+    tr._record_line("Second update: Sunrise likes 99")
+    assert tr.utterances_transcribed == 2
+    txt = tr.recent_transcript(max_chars=500, window_s=60.0)
+    assert "Summit views 4500" in txt
+    assert "Sunrise likes 99" in txt
+    assert len(tr.recent_transcript(max_chars=24, window_s=60.0)) <= 24
+    # Before start: empty overrides; once started: exports PULSE_SINK + host audio runtime dirs
+    assert tr.env_overrides == {}
+    tr._started = True
+    ov = tr.env_overrides
+    assert ov["PULSE_SINK"] == tr.sink_name
+    assert "PIPEWIRE_RUNTIME_DIR" in ov or "PULSE_SERVER" in ov
+
+
+def test_browser_cdp_snapshot_js_sanitizes_wrapped_labels_and_viewport() -> None:
+    from skydive.adapters.browser_cdp import _DOM_SNAPSHOT_JS
+
+    assert "cloneNode(true)" in _DOM_SNAPSHOT_JS
+    assert "input, select, textarea, button, option" in _DOM_SNAPSHOT_JS
+    assert "in_viewport: inViewport" in _DOM_SNAPSHOT_JS

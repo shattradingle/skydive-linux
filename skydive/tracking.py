@@ -459,3 +459,129 @@ class TrackedTarget:
         self.needs_reacquire = False
         self._last_hash = frame.frame_hash
         return {"type": "click", "x": point[0], "y": point[1]}
+
+
+class LocalMotionTracker:
+    """High-FPS local-window visual tracker with velocity prediction for moving UI objects.
+
+    Unlike full-frame template matching (which rejects visually identical twins like multiple
+    cups/cards/icons), this searches a small local neighborhood around the constant-velocity
+    predicted position, running in ~2-5 ms/frame in pure NumPy or OpenCV.
+    """
+
+    def __init__(
+        self,
+        jpeg: bytes,
+        x: float,
+        y: float,
+        *,
+        radius: int = 20,
+        search_radius: int = 58,
+        min_score: float = 0.45,
+        backend: str | None = None,
+    ) -> None:
+        eff_backend = backend or tracking_backend()
+        if eff_backend not in ("cv2", "numpy"):
+            raise RuntimeError("No tracking backend available (install opencv-python-headless or pillow+numpy)")
+        self._backend = eff_backend
+        frame = self._decode_gray(jpeg)
+        h, w = frame.shape[:2]
+        self._geometry = (h, w)
+        px = int(round(max(0.0, min(1000.0, float(x))) * (w - 1) / 1000.0))
+        py = int(round(max(0.0, min(1000.0, float(y))) * (h - 1) / 1000.0))
+        r = max(6, min(int(radius), px, py, w - 1 - px, h - 1 - py))
+        if r < 6:
+            raise ValueError("target too close to frame border for local motion tracking")
+        tmpl = frame[py - r : py + r + 1, px - r : px + r + 1].copy()
+        self._radius = r
+        self._search_radius = max(r + 8, int(search_radius))
+        self._min_score = float(min_score)
+        self._tmpl = tmpl
+        self._cx = float(px)
+        self._cy = float(py)
+        self._vx = 0.0
+        self._vy = 0.0
+        self._last_score = 1.0
+
+    def _decode_gray(self, jpeg: bytes) -> np.ndarray:
+        if not isinstance(jpeg, (bytes, bytearray)) or not jpeg:
+            raise ValueError("frame must be JPEG bytes")
+        if self._backend == "cv2":
+            arr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if arr is None or arr.size == 0:
+                raise ValueError("invalid JPEG frame")
+            return arr
+        assert Image is not None
+        with Image.open(io.BytesIO(jpeg)) as im:
+            return np.asarray(im.convert("L"), dtype=np.uint8)
+
+    @property
+    def point_norm(self) -> tuple[float, float]:
+        h, w = self._geometry
+        return (
+            round(self._cx * 1000.0 / max(1, w - 1), 2),
+            round(self._cy * 1000.0 / max(1, h - 1), 2),
+        )
+
+    @property
+    def last_score(self) -> float:
+        return self._last_score
+
+    def update(self, jpeg: bytes) -> tuple[tuple[float, float], float, float]:
+        """Track target into the next frame. Returns ((nx, ny), moved_px, match_score)."""
+        gray = self._decode_gray(jpeg)
+        h, w = gray.shape[:2]
+        if (h, w) != self._geometry:
+            raise ValueError("frame geometry changed")
+        r = self._radius
+        th, tw = self._tmpl.shape
+        pred_x = max(float(r), min(float(w - 1 - r), self._cx + self._vx))
+        pred_y = max(float(r), min(float(h - 1 - r), self._cy + self._vy))
+        sr = self._search_radius
+
+        x0 = max(0, int(round(pred_x)) - sr - r)
+        y0 = max(0, int(round(pred_y)) - sr - r)
+        x1 = min(w, int(round(pred_x)) + sr + r + 1)
+        y1 = min(h, int(round(pred_y)) + sr + r + 1)
+        crop = gray[y0:y1, x0:x1]
+        if crop.shape[0] < th or crop.shape[1] < tw:
+            return self.point_norm, 0.0, 0.0
+
+        if self._backend == "cv2":
+            scores = cv2.matchTemplate(crop, self._tmpl, cv2.TM_CCOEFF_NORMED)
+        else:
+            scores = _ncc_2d_numpy(crop, self._tmpl)
+        if scores.size == 0:
+            return self.point_norm, 0.0, 0.0
+
+        # Apply mild proximity prior around velocity-predicted center so crossing identical objects don't swap IDs
+        oh, ow = scores.shape
+        ys = (np.arange(oh, dtype=np.float32) + (y0 + r) - pred_y) / float(sr)
+        xs = (np.arange(ow, dtype=np.float32) + (x0 + r) - pred_x) / float(sr)
+        dist2 = ys[:, None] * ys[:, None] + xs[None, :] * xs[None, :]
+        weighted = scores - 0.14 * dist2
+        flat_idx = int(np.argmax(weighted))
+        ry, rx = divmod(flat_idx, ow)
+        raw_score = float(scores[ry, rx])
+        self._last_score = raw_score
+        if raw_score < self._min_score:
+            # Decay velocity gently on momentary occlusion without jumping away
+            self._vx *= 0.5
+            self._vy *= 0.5
+            return self.point_norm, 0.0, raw_score
+
+        new_cx = float(x0 + rx + r)
+        new_cy = float(y0 + ry + r)
+        dx = new_cx - self._cx
+        dy = new_cy - self._cy
+        moved_px = math.hypot(dx, dy)
+        self._vx = 0.45 * dx + 0.55 * self._vx
+        self._vy = 0.45 * dy + 0.55 * self._vy
+        self._cx = new_cx
+        self._cy = new_cy
+        # Slowly adapt template when match is strong and nearly stationary
+        if raw_score >= 0.85 and moved_px < 4.0:
+            patch = gray[int(round(new_cy)) - r : int(round(new_cy)) + r + 1, int(round(new_cx)) - r : int(round(new_cx)) + r + 1]
+            if patch.shape == self._tmpl.shape:
+                self._tmpl = (0.85 * self._tmpl.astype(np.float32) + 0.15 * patch.astype(np.float32)).astype(np.uint8)
+        return self.point_norm, moved_px, raw_score

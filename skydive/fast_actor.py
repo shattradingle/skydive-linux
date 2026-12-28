@@ -46,6 +46,22 @@ def is_non_visual_hotkey(keys: str | list[str]) -> bool:
 
 
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_DMY_MONTH_RE = re.compile(r"^(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})$")
+_MDY_MONTH_RE = re.compile(r"^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})$")
+_MONTH_MAP: dict[str, str] = {
+    "jan": "01", "january": "01",
+    "feb": "02", "february": "02",
+    "mar": "03", "march": "03",
+    "apr": "04", "april": "04",
+    "may": "05",
+    "jun": "06", "june": "06",
+    "jul": "07", "july": "07",
+    "aug": "08", "august": "08",
+    "sep": "09", "sept": "09", "september": "09",
+    "oct": "10", "october": "10",
+    "nov": "11", "november": "11",
+    "dec": "12", "december": "12",
+}
 _DATE_LABEL_RE = re.compile(r"\b(?:date|dob|birthday|birth\s*day)\b", re.IGNORECASE)
 _XY_TARGET_RE = re.compile(r"^@xy:\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
 
@@ -56,14 +72,28 @@ def normalize_date_input_value(
     *,
     locale_name: str | None = None,
 ) -> tuple[str, bool]:
-    """Convert ISO YYYY-MM-DD for HTML <input type='date'> into locale-ordered digits (DDMMYYYY/MMDDYYYY/YYYYMMDD)."""
+    """Convert ISO or natural-language dates for HTML <input type='date'> into locale-ordered digits."""
     raw = str(value or "").strip()
     if not _DATE_LABEL_RE.search(str(label or "")):
         return value, False
+    yyyy = mm = dd = ""
     m = _ISO_DATE_RE.match(raw)
-    if not m:
+    if m:
+        yyyy, mm, dd = m.group(1), m.group(2), m.group(3)
+    else:
+        m2 = _DMY_MONTH_RE.match(raw)
+        if m2 and m2.group(2).lower() in _MONTH_MAP:
+            dd = f"{int(m2.group(1)):02d}"
+            mm = _MONTH_MAP[m2.group(2).lower()]
+            yyyy = m2.group(3)
+        else:
+            m3 = _MDY_MONTH_RE.match(raw)
+            if m3 and m3.group(1).lower() in _MONTH_MAP:
+                mm = _MONTH_MAP[m3.group(1).lower()]
+                dd = f"{int(m3.group(2)):02d}"
+                yyyy = m3.group(3)
+    if not yyyy:
         return value, False
-    yyyy, mm, dd = m.group(1), m.group(2), m.group(3)
     loc = (
         locale_name
         if locale_name is not None
@@ -107,10 +137,11 @@ def default_abort_file() -> Path:
 class ActorStep:
     """Single declarative action inside a Fast Actor micro-plan chunk."""
 
-    kind: str  # "click" | "click_many" | "fill_many" | "type_text" | "hotkey" | "key" | "drag" | "scroll" | "wait_settle" | "annotate"
+    kind: str  # "click" | "click_many" | "fill_many" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "scroll" | "wait_settle" | "annotate"
     target: str = ""
     targets: list[str] = field(default_factory=list)
     fields: list[tuple[str, str]] = field(default_factory=list)
+    drags: list[tuple[str, str]] = field(default_factory=list)
     drag_to: str = ""
     drag_steps: int = 12
     drag_duration_ms: float = 110.0
@@ -130,6 +161,9 @@ class ActorStep:
     click_count: int = 1
     zoom_refine: bool = False  # 2-pass HiDPI zoom-crop grounding (DeskDive #342)
     verify_effect: bool | None = None  # None -> inherit FastActor.verify_effects
+    click_after: bool = True
+    track_timeout_ms: float = 9000.0
+    settle_ms: float = 650.0
 
 
 @dataclass
@@ -957,6 +991,221 @@ class FastActor:
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
                         detail={"from": [sx1, sy1], "to": [sx2, sy2], **verify_info},
+                    ))
+
+                elif step.kind == "drag_many":
+                    pairs = [(a, b) for a, b in step.drags if a and b]
+                    if not pairs:
+                        outcomes.append(StepOutcome(
+                            index=idx, kind=step.kind, status="ok",
+                            elapsed_ms=round(monotonic_ms() - t_step, 2),
+                            detail={"drags": 0},
+                        ))
+                        continue
+                    if self.overlay is not None:
+                        await self.overlay.status("working", f"Batch drag ({len(pairs)} items)")
+                    flat_labels: list[str] = []
+                    for src_lbl, dst_lbl in pairs:
+                        flat_labels.append(src_lbl)
+                        flat_labels.append(dst_lbl)
+                    jpeg = await self._capture_masked(region=eff_region)
+                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                        jpeg, flat_labels, http, region=eff_region, zoom_refine=step.zoom_refine,
+                    )
+                    ocr_hits += dh_ocr
+                    vlm_calls += dh_vlm
+                    kv_hits += dh_kv
+                    resolved_pairs: list[tuple[str, str, PointingResult, PointingResult]] = []
+                    for p_i, (src_lbl, dst_lbl) in enumerate(pairs):
+                        src_r = results[p_i * 2]
+                        dst_r = results[p_i * 2 + 1]
+                        if (
+                            src_r is None or src_r.status != "found" or src_r.point is None
+                            or dst_r is None or dst_r.status != "found" or dst_r.point is None
+                        ):
+                            missing = src_lbl if (src_r is None or src_r.status != "found") else dst_lbl
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="not_found",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"target": missing},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="escalate_planner", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        resolved_pairs.append((src_lbl, dst_lbl, src_r, dst_r))
+
+                    executed_drags = 0
+                    for src_lbl, dst_lbl, src_r, dst_r in resolved_pairs:
+                        if self._check_external_abort():
+                            return ActorRunResult(
+                                ok=False, status="aborted", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        verdict = self.safety.inspect(target_label=f"{src_lbl} {dst_lbl}", action_type="drag")
+                        allowed, final_v = await self.safety.gate(verdict, overlay=self.overlay, abort_event=self._abort_event)
+                        if not allowed:
+                            rp = final_v.to_review_prompt()
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="blocked_safety",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"reason": final_v.reason, "review_prompt": rp},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="blocked_safety", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                review_prompt=rp,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        sx1, sy1 = self._norm_to_screen(src_r.point, eff_region)
+                        sx2, sy2 = self._norm_to_screen(dst_r.point, eff_region)
+                        if self.overlay is not None:
+                            await self.overlay.cursor(sx1, sy1)
+                        self.takeover.note_agent_move(sx1, sy1)
+                        await self.client.move_abs(sx1, sy1)
+                        await asyncio.sleep(0.01)
+                        await self.client.button("left", True)
+                        await asyncio.sleep(0.012)
+                        n_steps = max(2, int(step.drag_steps))
+                        dt_s = max(0.002, (step.drag_duration_ms / 1000.0) / n_steps)
+                        drag_tk: TakeoverEvent | None = None
+                        try:
+                            for s_i in range(1, n_steps + 1):
+                                if self._check_external_abort():
+                                    break
+                                tk_d = self.takeover.check()
+                                if tk_d.detected:
+                                    drag_tk = tk_d
+                                    break
+                                t_frac = s_i / n_steps
+                                ix = int(round(sx1 + (sx2 - sx1) * t_frac))
+                                iy = int(round(sy1 + (sy2 - sy1) * t_frac))
+                                self.takeover.note_agent_move(ix, iy)
+                                await self.client.move_abs(ix, iy)
+                                await asyncio.sleep(dt_s)
+                        finally:
+                            await self.client.button("left", False)
+                        if drag_tk is not None:
+                            return _make_takeover_result(drag_tk)
+                        clicks += 1
+                        executed_drags += 1
+                        await asyncio.sleep(0.03)
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    outcomes.append(StepOutcome(
+                        index=idx, kind=step.kind, status="ok",
+                        elapsed_ms=round(monotonic_ms() - t_step, 2),
+                        detail={"drags": executed_drags, **verify_info},
+                    ))
+
+                elif step.kind == "track_object":
+                    from .tracking import LocalMotionTracker
+
+                    if self.overlay is not None:
+                        await self.overlay.status("working", f"Tracking motion: {step.target}")
+                    ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
+                    async with ctx:
+                        if eff_region is not None:
+                            rx, ry, rw, rh = eff_region
+                            f0 = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=78)
+                        else:
+                            f0 = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=78, overlay_cursor=False)
+                        j0 = self._apply_privacy_mask(f0.jpeg_bytes, eff_region)
+                        results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                            j0, [step.target], http, region=eff_region, zoom_refine=step.zoom_refine,
+                        )
+                        ocr_hits += dh_ocr
+                        vlm_calls += dh_vlm
+                        kv_hits += dh_kv
+                        t_res = results[0]
+                        if t_res is None or t_res.status != "found" or t_res.point is None:
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="not_found",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"target": step.target},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="escalate_planner", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        start_pt = t_res.point
+                        cur_pt = start_pt
+                        frames_tracked = 1
+                        saw_motion = False
+                        still_since: float | None = None
+                        t_track0 = monotonic_ms()
+                        max_ms = max(400.0, float(step.track_timeout_ms))
+                        settle_ms = max(150.0, float(step.settle_ms))
+                        try:
+                            tracker = LocalMotionTracker(j0, start_pt[0], start_pt[1])
+                        except Exception:
+                            tracker = None
+                        if tracker is not None:
+                            while (monotonic_ms() - t_track0) < max_ms:
+                                if self._check_external_abort():
+                                    break
+                                if eff_region is not None:
+                                    rx, ry, rw, rh = eff_region
+                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=72)
+                                else:
+                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=72, overlay_cursor=False)
+                                frames_tracked += 1
+                                try:
+                                    new_pt, moved_px, _sc = tracker.update(fi.jpeg_bytes)
+                                except Exception:
+                                    break
+                                cur_pt = new_pt
+                                total_disp = abs(cur_pt[0] - start_pt[0]) + abs(cur_pt[1] - start_pt[1])
+                                if moved_px >= 2.8 or total_disp >= 18.0:
+                                    saw_motion = True
+                                    still_since = None
+                                elif saw_motion:
+                                    now_ms = monotonic_ms()
+                                    if still_since is None:
+                                        still_since = now_ms
+                                    elif (now_ms - still_since) >= settle_ms:
+                                        break
+                                await asyncio.sleep(0.002)
+
+                    track_elapsed_ms = max(1.0, monotonic_ms() - t_track0)
+                    final_res = PointingResult(
+                        status="found",
+                        point=cur_pt,
+                        bbox=(max(0.0, cur_pt[0] - 18.0), max(0.0, cur_pt[1] - 18.0), min(1000.0, cur_pt[0] + 18.0), min(1000.0, cur_pt[1] + 18.0)),
+                        source="local_tracker",
+                        match_count=1,
+                        corroborated=True,
+                    )
+                    if step.click_after:
+                        ok_click, blocked_v = await self._execute_click(
+                            f"tracked:{step.target}", final_res, eff_region, color="green",
+                        )
+                        if not ok_click:
+                            rp = blocked_v.to_review_prompt() if blocked_v else None
+                            return ActorRunResult(
+                                ok=False, status="blocked_safety", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                review_prompt=rp,
+                            )
+                        clicks += 1
+                    outcomes.append(StepOutcome(
+                        index=idx, kind=step.kind, status="ok",
+                        elapsed_ms=round(monotonic_ms() - t_step, 2),
+                        detail={
+                            "start_point": list(start_pt),
+                            "final_point": list(cur_pt),
+                            "frames_tracked": frames_tracked,
+                            "fps": round(frames_tracked / (track_elapsed_ms / 1000.0), 1),
+                            "saw_motion": saw_motion,
+                            "clicked": step.click_after,
+                        },
                     ))
 
                 elif step.kind == "scroll":

@@ -36,19 +36,84 @@ def detect_cli_planner(preferred: str = "auto") -> tuple[str, str] | None:
     return None
 
 
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(p.get("text") or "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        ).strip()
+    return ""
+
+
 def prune_prefix_messages(
     messages: list[dict[str, Any]],
     *,
     max_in_prefix_images: int = 2,
+    max_prefix_turns: int = 12,
+    flatten_text_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build outbound multi-turn messages preserving the text prefix while keeping only the latest N images.
+    """Build outbound multi-turn messages preserving the text prefix while capping images and turns.
 
-    Replacing older `image_url` blocks with a stable text stub keeps prompt tokens bounded
-    while preserving 55-85% server KV-cache hit rates across 16-24 planning rounds.
+    - Keeps only the latest `max_in_prefix_images` screenshots (replacing older `image_url` blocks
+      with a stable text stub to preserve 55-90% server KV-cache hit rates).
+    - Caps total user/assistant pairs to `max_prefix_turns` by folding dropped middle turns into a
+      compact memory note attached to the first turn so long sessions never hit upstream context/400 limits.
     """
     keep = max(1, int(max_in_prefix_images))
+    max_turns = max(2, int(max_prefix_turns))
+
+    # Separate optional leading system prompt from conversation turns
+    sys_msgs: list[dict[str, Any]] = []
+    conv = list(messages)
+    if conv and conv[0].get("role") == "system":
+        sys_msgs.append(conv.pop(0))
+
+    # Enforce strict user/assistant alternation (drop dangling consecutive same-role duplicates)
+    clean_conv: list[dict[str, Any]] = []
+    for msg in conv:
+        role = msg.get("role")
+        if clean_conv and clean_conv[-1].get("role") == role:
+            clean_conv[-1] = msg
+        else:
+            clean_conv.append(msg)
+
+    # Fold middle turns if conversation exceeds max_prefix_turns pairs (+ current user turn)
+    max_conv_msgs = max_turns * 2 + 1
+    if len(clean_conv) > max_conv_msgs:
+        head = clean_conv[:2]  # initial user goal + first assistant reply
+        tail_len = max(3, (max_turns - 1) * 2 + 1)
+        if tail_len % 2 == 0:
+            tail_len += 1
+        tail = clean_conv[-tail_len:]
+        dropped = clean_conv[2 : len(clean_conv) - tail_len]
+        # Ensure tail starts with user after head ends with assistant
+        while tail and tail[0].get("role") != "user":
+            dropped.append(tail.pop(0))
+        notes: list[str] = []
+        for dm in dropped:
+            if dm.get("role") == "assistant":
+                raw_txt = _extract_text_from_content(dm.get("content"))
+                obj = _extract_json_object(raw_txt)
+                rep = str(obj.get("reply") or "").strip() if isinstance(obj, dict) else raw_txt[:120].strip()
+                if rep:
+                    notes.append(rep[:140])
+        if notes:
+            summary_line = "[Earlier turn notes: " + " | ".join(notes[-8:]) + "]"
+            first_u = dict(head[0])
+            c0 = first_u.get("content")
+            if isinstance(c0, list):
+                first_u["content"] = list(c0) + [{"type": "text", "text": summary_line}]
+            else:
+                first_u["content"] = f"{c0}\n{summary_line}"
+            head[0] = first_u
+        clean_conv = head + tail
+
+    combined = sys_msgs + clean_conv
     img_msg_indices: list[int] = []
-    for idx, msg in enumerate(messages):
+    for idx, msg in enumerate(combined):
         content = msg.get("content")
         if isinstance(content, list) and any(
             isinstance(part, dict) and part.get("type") == "image_url" for part in content
@@ -56,7 +121,7 @@ def prune_prefix_messages(
             img_msg_indices.append(idx)
     keep_set = set(img_msg_indices[-keep:])
     out: list[dict[str, Any]] = []
-    for idx, msg in enumerate(messages):
+    for idx, msg in enumerate(combined):
         content = msg.get("content")
         if idx in keep_set or not isinstance(content, list):
             out.append(msg)
@@ -67,7 +132,11 @@ def prune_prefix_messages(
                 new_parts.append({"type": "text", "text": "[earlier screenshot omitted to preserve KV prefix cache]"})
             else:
                 new_parts.append(part)
-        out.append({**msg, "content": new_parts})
+        if flatten_text_only:
+            flat_txt = "\n".join(str(p.get("text") or "") for p in new_parts if isinstance(p, dict))
+            out.append({**msg, "content": flat_txt})
+        else:
+            out.append({**msg, "content": new_parts})
     return out
 
 
@@ -98,18 +167,20 @@ def extract_prompt_cache_usage(data: dict[str, Any]) -> tuple[int, int]:
     return max(0, prompt_toks), max(0, cached_toks)
 
 CHUNK_SYSTEM_PROMPT = """You are Skydive's high-speed Linux desktop planner.
-Given a user goal, the current screen image, and optional visible UI labels, emit a compact JSON object with a multi-step action chunk that executes locally at 30+ actions/sec without waiting per click.
+Given a user goal, the current screen image, and optional visible UI labels or live audio transcript, emit a compact JSON object with a multi-step action chunk that executes locally at 30+ actions/sec without waiting per click.
 
 Return ONLY valid JSON:
 {
   "done": false,
-  "reply": "short 1-line summary or answer for the user",
+  "reply": "short 1-line summary or remembered facts (keep key facts here across turns!)",
   "steps": [
     {"kind": "click", "target": "Analytics"},
     {"kind": "wait_settle"},
     {"kind": "click_many", "targets": ["Views", "Likes", "Apply Filter"]},
     {"kind": "fill_many", "fields": [["Recipient", "a@b.com"], ["Subject", "Hi"]]},
     {"kind": "drag", "target": "Card A", "drag_to": "In Progress"},
+    {"kind": "drag_many", "drags": [["@xy:200,750", "@xy:300,320"], ["@xy:400,750", "@xy:500,320"]]},
+    {"kind": "track_object", "target": "@xy:500,560", "click_after": true, "track_timeout_ms": 9000, "settle_ms": 650},
     {"kind": "hotkey", "keys": "ctrl+l"},
     {"kind": "type_text", "text": "hello"},
     {"kind": "scroll", "scroll_dy": 120},
@@ -118,10 +189,16 @@ Return ONLY valid JSON:
 }
 
 Rules:
-- Batch consecutive clicks on the same screen into one "click_many" and consecutive form inputs into one "fill_many".
+- Batch consecutive clicks into "click_many", consecutive text/date form inputs into "fill_many", and multiple drag-and-drop pairs into one "drag_many".
+- For dropdown/select menus (e.g. "Choose one"), do NOT put them inside "fill_many" and do NOT click Save/Submit in the same round as opening a dropdown: click the dropdown to open it with "wait_settle", then click the desired option on the next round (or confirm it is selected before clicking Save/Submit).
+- ONLY target elements currently visible in the screenshot! If fields or buttons are below the viewport, interact with the visible ones first, then emit {"kind": "scroll", "scroll_dy": 450} with "done": false and finish the rest on the next round.
+- Use short exact visible labels as printed on screen (e.g. "Total years of full-time work", NOT concatenated help-text paragraphs).
 - Always emit {"kind": "wait_settle"} after clicking a tab/navigation link that changes the view.
-- For unlabeled canvas objects, icons, or spreadsheet cells, you may pass "@xy:X,Y" (0..1000 normalized screen coordinates) as "target" or "drag_to".
-- Set "done": true with "steps": [] once the goal is complete or if you are only answering a question.
+- For unlabeled canvas objects, icons, or spreadsheet cells, pass "@xy:X,Y" (0..1000 normalized screen coordinates) as "target" or "drag_to".
+- When an object is about to move/shuffle rapidly on screen and you must follow where it lands, emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true} right when you see the target before/as motion begins — FastActor tracks it locally at 30-60 FPS until motion stops and clicks it.
+- Before clicking a final Save/Submit button on a multi-field form, double-check computed numbers (e.g. full-time vs part-time years), dates, and optional fields that should stay blank.
+- Never set "done": true in the same round as clicking Save/Submit; confirm the saved/completed state on the next screenshot before setting "done": true with "steps": [].
+- Put important remembered facts from the current screen or audio in "reply" so they persist across turns. When switching tabs/views or scrolling away from source information, transcribe ALL key values you will need later verbatim into "reply" so they stay in text memory after earlier screenshots are pruned.
 - In GUIDE mode, emit only {"kind": "annotate", ...} or target clicks to highlight — the runtime will highlight targets without clicking.
 """
 
@@ -157,7 +234,7 @@ class DoResult:
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
-    text = raw.strip()
+    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
@@ -166,6 +243,7 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
         pass
+    # Scan from the last JSON object candidate backwards if reasoning prose contained stray braces
     m = re.search(r"\{.*\}", text, re.DOTALL)
     if not m:
         return None
@@ -191,12 +269,19 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
             for p in raw_fields
             if isinstance(p, (list, tuple)) and len(p) == 2
         ]
+        raw_drags = item.get("drags") or []
+        drags = [
+            (str(p[0]), str(p[1]))
+            for p in raw_drags
+            if isinstance(p, (list, tuple)) and len(p) == 2
+        ]
         out.append(
             ActorStep(
                 kind=str(item.get("kind") or "click"),
                 target=str(item.get("target") or ""),
                 targets=[str(t) for t in (item.get("targets") or [])],
                 fields=fields,
+                drags=drags,
                 drag_to=str(item.get("drag_to") or ""),
                 drag_steps=int(item.get("drag_steps", 12)),
                 drag_duration_ms=float(item.get("drag_duration_ms", 110.0)),
@@ -215,6 +300,9 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 click_count=int(item.get("click_count", 1)),
                 zoom_refine=bool(item.get("zoom_refine", False)),
                 verify_effect=item.get("verify_effect"),
+                click_after=bool(item.get("click_after", True)),
+                track_timeout_ms=float(item.get("track_timeout_ms", 9000.0)),
+                settle_ms=float(item.get("settle_ms", 650.0)),
             )
         )
     return out
@@ -248,8 +336,10 @@ class ChunkPlanner:
         privacy_masking: bool = True,
         conversation_mode: str = "prefix_cache",
         max_in_prefix_images: int = 2,
+        max_prefix_turns: int = 12,
         smart_reflect: bool = True,
         context_digest_fn: Any = None,
+        audio_context_fn: Any = None,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -264,8 +354,10 @@ class ChunkPlanner:
         self._use_fast_ocr = use_fast_ocr
         self.conversation_mode = conversation_mode if conversation_mode in ("prefix_cache", "single_turn") else "prefix_cache"
         self.max_in_prefix_images = max(1, int(max_in_prefix_images))
+        self.max_prefix_turns = max(2, int(max_prefix_turns))
         self.smart_reflect = bool(smart_reflect)
         self.context_digest_fn = context_digest_fn
+        self.audio_context_fn = audio_context_fn
         self.last_telemetry: dict[str, Any] = {}
         self.instant = InstantCommandRouter()
         self.actor = FastActor(
@@ -402,6 +494,20 @@ class ChunkPlanner:
         except Exception:
             return ""
 
+    async def _collect_audio_context(self) -> str:
+        """Optionally collect recent live desktop/seat audio transcript (capped to 1200 chars)."""
+        fn = self.audio_context_fn
+        if fn is None:
+            return ""
+        try:
+            res = fn()
+            if asyncio.iscoroutine(res):
+                res = await res
+            txt = str(res or "").strip()
+            return txt[:1200]
+        except Exception:
+            return ""
+
     async def _plan_chunk_with_cli(
         self,
         cli_name: str,
@@ -486,6 +592,9 @@ class ChunkPlanner:
         reflection_hint: str = "",
     ) -> tuple[dict[str, Any] | None, str, str, int, int]:
         digest = await self._collect_context_digest(region)
+        audio_txt = await self._collect_audio_context()
+        if audio_txt:
+            digest = f"{digest}\n[Live Audio Transcript]:\n{audio_txt}".strip() if digest else f"[Live Audio Transcript]:\n{audio_txt}"
         endpoint = normalize_pointing_url(self.planner_url) if self.planner_url else ""
         if not endpoint:
             cli_hit = detect_cli_planner(self.planner_cli)
@@ -505,6 +614,7 @@ class ChunkPlanner:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
 
         use_prefix = self.conversation_mode == "prefix_cache" and messages is not None
+        appended_user = False
         if use_prefix:
             assert messages is not None
             if not messages:
@@ -526,8 +636,11 @@ class ChunkPlanner:
                     {"type": "text", "text": "\n".join(turn_lines)},
                 ],
             })
+            appended_user = True
             outbound_messages = prune_prefix_messages(
-                messages, max_in_prefix_images=self.max_in_prefix_images,
+                messages,
+                max_in_prefix_images=self.max_in_prefix_images,
+                max_prefix_turns=self.max_prefix_turns,
             )
         else:
             hist_txt = "\n".join(f"- {h}" for h in history[-4:]) if history else "(none)"
@@ -548,21 +661,50 @@ class ChunkPlanner:
                 },
             ]
 
+        def _rollback_dangling_user() -> None:
+            nonlocal appended_user
+            if appended_user and messages is not None and messages and messages[-1].get("role") == "user":
+                messages.pop()
+                appended_user = False
+
         total_ptoks = 0
         total_ctoks = 0
+        recovered_400 = False
         for attempt in range(2):
             payload = {
                 "model": model,
                 "temperature": 0.0,
-                "max_tokens": 1024,
+                "max_tokens": 4096,
                 "messages": outbound_messages,
             }
             try:
                 resp: httpx.Response | None = None
-                for http_try in range(3):
-                    resp = await http.post(endpoint, headers=headers, json=payload, timeout=45.0)
-                    if resp.status_code in (429, 502, 503, 504) and http_try < 2:
-                        await asyncio.sleep(1.2 * (http_try + 1))
+                for http_try in range(5):
+                    resp = await http.post(endpoint, headers=headers, json=payload, timeout=60.0)
+                    if resp.status_code in (429, 502, 503, 504) and http_try < 4:
+                        ra = resp.headers.get("retry-after", "").strip()
+                        try:
+                            wait_s = min(15.0, max(1.0, float(ra))) if ra else min(10.0, 1.5 * (2 ** http_try))
+                        except ValueError:
+                            wait_s = min(10.0, 1.5 * (2 ** http_try))
+                        await asyncio.sleep(wait_s)
+                        continue
+                    if (
+                        resp.status_code == 400
+                        and not recovered_400
+                        and use_prefix
+                        and messages is not None
+                        and len(outbound_messages) > 2
+                    ):
+                        # Upstream rejected long/multimodal prefix -> compact aggressively and retry once
+                        recovered_400 = True
+                        outbound_messages = prune_prefix_messages(
+                            messages,
+                            max_in_prefix_images=1,
+                            max_prefix_turns=3,
+                            flatten_text_only=True,
+                        )
+                        payload["messages"] = outbound_messages
                         continue
                     resp.raise_for_status()
                     break
@@ -576,6 +718,7 @@ class ChunkPlanner:
                 if parsed is not None:
                     if use_prefix and messages is not None:
                         messages.append({"role": "assistant", "content": raw})
+                        appended_user = False
                     return parsed, "", "chunk_planner", total_ptoks, total_ctoks
                 # Resilient 1-retry repair on malformed JSON (MiniSkydive #95)
                 if attempt == 0:
@@ -588,9 +731,12 @@ class ChunkPlanner:
                     ]
                     outbound_messages = repair_msgs
                     continue
+                _rollback_dangling_user()
                 return None, f"planner_invalid_json:{raw[:120]}", "chunk_planner", total_ptoks, total_ctoks
             except Exception as exc:
+                _rollback_dangling_user()
                 return None, f"planner_error:{type(exc).__name__}:{exc}", "chunk_planner", total_ptoks, total_ctoks
+        _rollback_dangling_user()
         return None, "planner_invalid_json:empty", "chunk_planner", total_ptoks, total_ctoks
 
     async def execute(

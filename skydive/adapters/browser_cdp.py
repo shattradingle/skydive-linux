@@ -85,7 +85,13 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
       if (parts.length) return parts.join(' ');
     }
     if (el.labels && el.labels.length > 0) {
-      const lbl = Array.from(el.labels).map(l => (l.textContent || '').trim()).filter(Boolean).join(' ');
+      const lbl = Array.from(el.labels).map(l => {
+        const clone = l.cloneNode(true);
+        if (clone.querySelectorAll) {
+          clone.querySelectorAll('input, select, textarea, button, option').forEach(n => n.remove());
+        }
+        return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+      }).filter(Boolean).join(' ');
       if (lbl) return lbl;
     }
     const tag = el.tagName.toLowerCase();
@@ -115,6 +121,8 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
         const tag = el.tagName.toLowerCase();
         const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
         const isProtected = (tag === 'input' && inputType === 'password') || (el.getAttribute('autocomplete') || '').toLowerCase().includes('password');
+        const rect = el.getBoundingClientRect();
+        const inViewport = rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
         const entry = {
           dom_id: nextId++,
           tag,
@@ -125,6 +133,7 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
           disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
           protected: isProtected,
           in_shadow: !!inShadow,
+          in_viewport: inViewport,
         };
         if (isProtected) {
           entry.value = '<protected>';
