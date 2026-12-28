@@ -66,6 +66,10 @@ _MONTH_MAP: dict[str, str] = {
 }
 _DATE_LABEL_RE = re.compile(r"\b(?:date|dob|birthday|birth\s*day)\b", re.IGNORECASE)
 _XY_TARGET_RE = re.compile(r"^@xy:\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$", re.IGNORECASE)
+_EARLY_EXIT_RE = re.compile(
+    r"\b(?:finish|quit|exit|leave|end|terminate|stop)\s+(?:now|early|session|run|meeting|activity)\b",
+    re.IGNORECASE,
+)
 _PROTECTED_CHROME_RE = re.compile(
     r"\b(sound\s*(?:on|off)|muted?|unmute|exit|quit|leave\s+game|records|agent\s*guide)\b",
     re.IGNORECASE,
@@ -617,7 +621,18 @@ class FastActor:
             return ""
         goal_low = self._active_goal.lower()
 
-        def _is_protected_text(txt: str) -> str:
+        def _is_protected_text(txt: str, *, header: bool = True) -> str:
+            # Session-ending controls can also appear in modal dialogs anywhere
+            # on screen. A general request to finish work does not authorize exit.
+            early = _EARLY_EXIT_RE.search(str(txt))
+            if early:
+                term = early.group().lower()
+                if term not in goal_low or re.search(
+                    r"\b(?:never|avoid|do not|don't|must not)\b[^.?!\n]{0,60}" + re.escape(term), goal_low,
+                ):
+                    return early.group()
+            if not header:
+                return ""
             m = _PROTECTED_CHROME_RE.search(str(txt or "").strip())
             if not m:
                 return ""
@@ -632,11 +647,11 @@ class FastActor:
         if hit:
             return hit
 
-        # For coordinate clicks in the top header chrome band (y <= 95 / 1000), inspect local OCR crop
+        # Inspect just the neighborhood of a coordinate click, without sending
+        # the crop to an external service. Media controls only apply in headers.
         if (
             jpeg
             and res.point is not None
-            and res.point[1] <= 95.0
             and str(label).strip().lower().startswith("@xy:")
             and self._use_fast_ocr
         ):
@@ -654,7 +669,7 @@ class FastActor:
                         buf = _io.BytesIO()
                         crop.save(buf, format="JPEG", quality=85)
                         snippet = ocr_inst.extract_text(buf.getvalue())
-                        return _is_protected_text(snippet)
+                        return _is_protected_text(snippet, header=res.point[1] <= 95.0)
                 except Exception:
                     return ""
         return ""
@@ -852,7 +867,17 @@ class FastActor:
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                                 privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
                             )
-                        chrome_hit = self._check_chrome_guard(lbl, res, click_jpeg)
+                        guard_frame = click_jpeg
+                        if self.guard_session_chrome and self._active_goal and self._use_fast_ocr and (
+                            lbl.lower().startswith("@xy:") and len(labels) > 1
+                        ):
+                            guard_frame = await self._capture_masked(region=eff_region)
+                        chrome_hit = await asyncio.to_thread(self._check_chrome_guard, lbl, res, guard_frame)
+                        if self._check_external_abort():
+                            return ActorRunResult(
+                                ok=False, status="aborted", steps=outcomes, clicks_executed=clicks,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                            )
                         if chrome_hit:
                             outcomes.append(StepOutcome(
                                 index=idx, kind=step.kind, status="blocked_chrome",

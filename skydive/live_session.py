@@ -26,9 +26,11 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from .chunk_planner import _parse_steps_list
-from .fast_actor import FastActor
+from .fast_actor import ActorRunResult, FastActor
+from .keymap import parse_key_spec
 from .live_runtime import LiveMotorController, _ensure_client_ready
 from .safety_guard import ActionSafetyGuard
+from .reactive import KINDS as REACTIVE_KINDS
 from .timing import monotonic_ms, monotonic_s
 from .visual_memory import VisualMemoryBank, normalize_key
 
@@ -86,6 +88,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
 - `done(summary)`: call ONLY after visually confirming a final completion/summary screen with no remaining interactive rounds, levels, or prompts.
 
 Rules:
+- Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (sound/mute, exit, help) unless explicitly requested.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Arm real-time local controllers (`watch_and_track`, `hold_and_track`, `watch_trigger`, `servo_target`, `draw_path`, `speech_loop`, `audio_trigger`) in the same `act` call as clicking Start when rapid tracking/reaction begins immediately.
@@ -707,6 +710,50 @@ _REACTIVE_STEP_KINDS = frozenset(
         "speech_loop",
     }
 )
+
+
+_SUPPORTED_STEPS = REACTIVE_KINDS | {
+    "click", "click_many", "fill_many", "fill_cells", "select_option", "type_text", "key",
+    "hotkey", "drag", "drag_many", "watch_and_track", "track_object", "scroll", "wait_settle", "annotate",
+}
+
+
+def _validated_live_steps(raw_steps: list[Any], region: tuple[int, int, int, int] | None) -> list[Any]:
+    """Reject malformed batches atomically before they can interrupt good work."""
+    if any(not isinstance(item, dict) or not item.get("kind") for item in raw_steps):
+        raise ValueError("Every step must specify a kind")
+    steps = _parse_steps_list(raw_steps, region)
+    for step in steps:
+        if step.kind not in _SUPPORTED_STEPS:
+            raise ValueError("Unknown step kind")
+        if step.kind == "key" and step.keys and not step.key_code:
+            step.kind = "hotkey"
+        if step.kind == "key" and not 0 < step.key_code <= 767:
+            raise ValueError("Missing or invalid evdev key code")
+        if step.kind in ("hotkey", "hold_key"):
+            if not isinstance(step.keys, (str, list)) or parse_key_spec(step.keys)[1] is None:
+                raise ValueError("Provide a key name or chord in keys")
+        if step.kind == "click" and not step.target.strip():
+            raise ValueError("Provide a click target")
+    return steps
+
+
+def _motor_feedback(result: ActorRunResult | None) -> str:
+    """Summarize only status, never captured text, typed values or exception details."""
+    if result is None:
+        return "Motor execution failed. Check the current state before replanning."
+    if result.ok and result.status == "completed":
+        return "Previous inputs sent. Confirm their effect on screen."
+    status = result.steps[-1].status if result.steps else result.status
+    if status == "blocked_chrome":
+        return "Blocked a session control. Do not exit. Wait for automatic transitions."
+    if status == "blocked_safety":
+        return "Blocked by safety policy. Stop this action."
+    if status == "not_found":
+        return "Target not found. Recheck the current view and choose a different grounding."
+    if status == "timeout":
+        return "Controller timed out. Inspect the scene and replan."
+    return "Action did not complete. Check the current state before replanning."
 
 
 class GeminiLiveAdapter(LiveProtocolAdapter):
@@ -1382,7 +1429,8 @@ class LiveOmniSession:
         self.config = config or LiveOmniConfig()
         self.audio_transcriber = audio_transcriber
         self._owns_motor: bool = motor is None
-        self.motor = motor if motor is not None else LiveMotorController(actor)
+        self._latest_motor_receipt: tuple[str, str] | None = None
+        self.motor = motor if motor is not None else LiveMotorController(actor, on_complete=self._motor_finished)
         self.visual_memory = visual_memory if visual_memory is not None else VisualMemoryBank()
         actor_safety = getattr(actor, "safety", None)
         self.safety_guard: ActionSafetyGuard = (
@@ -1422,6 +1470,17 @@ class LiveOmniSession:
         if self._owns_motor:
             with contextlib.suppress(Exception):
                 await self.motor.close("session_close")
+
+    def _motor_finished(self, job_id: str, result: ActorRunResult | None) -> None:
+        self._latest_motor_receipt = (job_id, _motor_feedback(result))
+        self._trace(
+            "motor_finished", job_id=job_id, ok=bool(result and result.ok),
+            elapsed_ms=result.total_ms if result else None,
+            clicks=result.clicks_executed if result else 0,
+            status=result.status if result else "error",
+            steps=[{"kind": step.kind, "status": step.status, "elapsed_ms": step.elapsed_ms}
+                   for step in result.steps] if result else [],
+        )
 
     def _trace(self, event: str, **values: Any) -> None:
         if self.trace_fn is None:
@@ -1557,7 +1616,7 @@ class LiveOmniSession:
                     response = {"ok": False, "error": "missing_or_empty_steps"}
                 else:
                     try:
-                        parsed_steps = _parse_steps_list(raw_steps, self.region)
+                        parsed_steps = _validated_live_steps(raw_steps, self.region)
                     except Exception as exc:
                         response = {"ok": False, "error": f"invalid_steps:{self._scrub(str(exc))}"}
                     else:
@@ -2092,13 +2151,13 @@ class LiveOmniSession:
                 motor_running = bool(mst.get("running", False))
                 cur_completed = int(mst.get("completed_count", 0))
                 motor_note: str | None = None
-                if cur_completed > last_completed and not motor_running:
+                receipt = self._latest_motor_receipt
+                if not motor_running:
+                    if receipt is not None:
+                        motor_note = receipt[1]
+                    elif not self._owns_motor and cur_completed > last_completed:
+                        motor_note = _motor_feedback(mst.get("last_result"))
                     last_completed = cur_completed
-                    last_err = mst.get("last_error")
-                    if last_err:
-                        motor_note = f"Previous action failed ({self._scrub(str(last_err))[:160]})."
-                    else:
-                        motor_note = "Previous action completed."
 
                 delta = _compute_motion_delta(prev_small, cur_small)
                 significant_delta = (not first_frame) and (delta > self.config.motion_threshold)
@@ -2121,6 +2180,11 @@ class LiveOmniSession:
                         )
                         for out_msg in out_msgs:
                             await self._send_json(ws, out_msg)
+                        if receipt is not None and receipt == self._latest_motor_receipt and motor_note:
+                            # An in-flight model response can suppress a text nudge.
+                            # Keep the receipt pending until an actual update was sent.
+                            if len(out_msgs) > 1 or self.config.protocol != "gemini_live":
+                                self._latest_motor_receipt = None
                         self._frames_sent += 1
                         last_send_s = now
                         prev_small = cur_small
@@ -2273,6 +2337,7 @@ class LiveOmniSession:
         self._recall_sheets_sent = 0
         self._done = False
         self._summary = ""
+        self._latest_motor_receipt = None
         self._call_to_job.clear()
         self._cancelled_call_ids.clear()
 
