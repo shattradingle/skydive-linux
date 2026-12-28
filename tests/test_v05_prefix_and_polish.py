@@ -681,3 +681,147 @@ def test_browser_cdp_snapshot_js_sanitizes_wrapped_labels_and_viewport() -> None
     assert "cloneNode(true)" in _DOM_SNAPSHOT_JS
     assert "input, select, textarea, button, option" in _DOM_SNAPSHOT_JS
     assert "in_viewport: inViewport" in _DOM_SNAPSHOT_JS
+
+
+@pytest.mark.asyncio
+async def test_fast_actor_fill_cells_no_ctrl_a_and_select_option_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skydive.pointing import PointingResult
+
+    client = _FakeClient(same_hash=False)
+    actor = FastActor(client, use_fast_ocr=False, verify_effects=False, privacy_masking=False)
+    chords: list[Any] = []
+    typed: list[tuple[str, bool | None]] = []
+
+    async def _rec_chord(spec: Any, *, hold_ms: float = 4.0) -> None:
+        chords.append(spec)
+
+    async def _rec_type(text: str, *, instant_paste: bool | None = None, char_delay_ms: float = 1.5) -> None:
+        typed.append((text, instant_paste))
+
+    async def _fake_locate_batch(
+        jpeg: bytes, labels: list[str], http: Any, **kwargs: Any
+    ) -> tuple[list[PointingResult | None], int, int, int]:
+        return [PointingResult(status="found", point=(320.0, 280.0), source="direct_xy") for _ in labels], 0, 0, 0
+
+    monkeypatch.setattr(actor, "_press_chord", _rec_chord)
+    monkeypatch.setattr(actor, "_type_text", _rec_type)
+    monkeypatch.setattr(actor, "_locate_batch", _fake_locate_batch)
+
+    # 1. fill_cells must NEVER send Ctrl+A (which wipes spreadsheets) and MUST commit with Return
+    res_cells = await actor.run_chunk([
+        ActorStep(kind="fill_cells", fields=[("@xy:320,280", "4500"), ("@xy:420,280", "")])
+    ])
+    assert res_cells.ok is True
+    assert res_cells.clicks_executed == 2
+    assert ["ctrl", "a"] not in chords
+    assert chords == ["return", "backspace", "return"]
+    assert typed == [("4500", False)]
+
+    # 2. select_option fallback types first-word prefix (no space!) + Return
+    chords.clear()
+    typed.clear()
+    res_sel = await actor.run_chunk([
+        ActorStep(kind="select_option", target="Highest level of education", text="Master's degree")
+    ])
+    assert res_sel.ok is True
+    assert res_sel.steps[0].detail["method"] == "keyboard_typeahead"
+    assert typed == [("Master", False)]
+    assert chords == ["return"]
+
+
+def test_local_motion_tracker_in_place_reveal_handoff() -> None:
+    """Target changes appearance in-place (e.g. cup lowering over ball) then translates right."""
+    import io
+    from PIL import Image, ImageDraw
+    from skydive.tracking import LocalMotionTracker
+
+    def _frame(cx: int, cy: int, show_ball: bool) -> bytes:
+        im = Image.new("RGB", (320, 200), (20, 24, 30))
+        d = ImageDraw.Draw(im)
+        if show_ball:
+            # Lifted cup high + bright ball underneath at (cx, cy)
+            d.ellipse((cx - 10, cy - 10, cx + 10, cy + 10), fill=(255, 220, 40))
+            d.rectangle((cx - 16, cy - 42, cx + 16, cy - 16), fill=(190, 60, 60))
+        else:
+            # Closed cup covering (cx, cy)
+            d.rectangle((cx - 16, cy - 16, cx + 16, cy + 16), fill=(190, 60, 60), outline=(240, 200, 180))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    f0 = _frame(80, 110, show_ball=True)
+    tr = LocalMotionTracker(f0, 80 * 1000.0 / 319.0, 110 * 1000.0 / 199.0, radius=16, search_radius=45)
+    # 3 stationary frames after cup lowers onto ball -> in-place appearance handoff re-anchors template
+    for _ in range(3):
+        tr.update(_frame(80, 110, show_ball=False))
+    # Now closed cup translates smoothly from x=80 -> x=240
+    for step in range(1, 17):
+        nx, _ny = tr.update(_frame(80 + step * 10, 110, show_ball=False))[0]
+    assert abs(nx - (240 * 1000.0 / 319.0)) < 25.0
+
+
+@pytest.mark.asyncio
+async def test_coordinate_grid_and_audio_delta_banner() -> None:
+    from skydive.audio_stream import SeatAudioTranscriber
+    from skydive.chunk_planner import draw_coordinate_grid
+
+    # 1. draw_coordinate_grid returns a valid JPEG of identical dimensions with visual ticks drawn
+    import io
+    from PIL import Image
+
+    im = Image.new("RGB", (320, 200), (30, 30, 30))
+    b = io.BytesIO()
+    im.save(b, format="JPEG", quality=85)
+    raw_jpg = b.getvalue()
+    gridded = draw_coordinate_grid(raw_jpg)
+    assert gridded != raw_jpg
+    with Image.open(io.BytesIO(gridded)) as out_im:
+        assert out_im.size == (320, 200)
+
+    # 2. SeatAudioTranscriber.pop_new_utterances returns only unread lines
+    tr = SeatAudioTranscriber("delta_test")
+    tr._record_line("Put views into B2")
+    assert "Put views into B2" in tr.pop_new_utterances()
+    assert tr.pop_new_utterances() == ""
+    tr._record_line("Actually update budget column too")
+    delta = tr.pop_new_utterances()
+    assert "budget column" in delta
+    assert "B2" not in delta
+
+    # 3. ChunkPlanner highlights newly arrived utterances with [NEW SPOKEN INSTRUCTION]
+    seen_texts: list[str] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        last_msg = body["messages"][-1]["content"]
+        txt = "\n".join(p.get("text", "") for p in last_msg if isinstance(p, dict)) if isinstance(last_msg, list) else str(last_msg)
+        seen_texts.append(txt)
+        if len(seen_texts) == 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"done": False, "reply": "ok", "steps": [{"kind": "click", "target": "@xy:100,100"}]})}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"done": True, "reply": "done", "steps": []})}}]})
+
+    calls = 0
+
+    def _audio_fn() -> str:
+        nonlocal calls
+        calls += 1
+        return "[+2.0s] Fill views" if calls == 1 else "[+2.0s] Fill views\n[+6.0s] Change budget to 500"
+
+    client = _FakeClient(same_hash=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            planner_url="http://127.0.0.1:9999/v1",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            verify_effects=False,
+            privacy_masking=False,
+            audio_context_fn=_audio_fn,
+        )
+        res = await planner.execute("Complete spreadsheet report", max_rounds=3)
+
+    assert res.ok is True
+    assert "[NEW SPOKEN INSTRUCTION" in seen_texts[0]
+    assert "Change budget to 500" in seen_texts[1]
+    assert "[NEW SPOKEN INSTRUCTION" in seen_texts[1]

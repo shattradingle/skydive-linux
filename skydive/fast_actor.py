@@ -137,7 +137,7 @@ def default_abort_file() -> Path:
 class ActorStep:
     """Single declarative action inside a Fast Actor micro-plan chunk."""
 
-    kind: str  # "click" | "click_many" | "fill_many" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "scroll" | "wait_settle" | "annotate"
+    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "scroll" | "wait_settle" | "annotate"
     target: str = ""
     targets: list[str] = field(default_factory=list)
     fields: list[tuple[str, str]] = field(default_factory=list)
@@ -151,6 +151,7 @@ class ActorStep:
     keys: str | list[str] = ""
     key_code: int = 0
     clear_first: bool = True
+    commit_enter: bool = False
     instant_paste: bool | None = None
     click_offset: tuple[int, int] = (0, 0)
     region: tuple[int, int, int, int] | None = None  # optional (rx, ry, rw, rh) crop
@@ -829,6 +830,8 @@ class FastActor:
                                 await self._press_chord(["ctrl", "a"], hold_ms=4.0)
                                 await self._press_chord("backspace", hold_ms=4.0)
                             await self._type_text(typed_val, instant_paste=step.instant_paste)
+                            if step.commit_enter:
+                                await self._press_chord("return", hold_ms=4.0)
                         if step.click_delay_ms > 0:
                             await asyncio.sleep(step.click_delay_ms / 1000.0)
 
@@ -839,6 +842,150 @@ class FastActor:
                         index=idx, kind=step.kind, status="ok",
                         elapsed_ms=round(monotonic_ms() - t_step, 2),
                         detail={"fields": field_labels, **verify_info},
+                    ))
+
+                elif step.kind == "fill_cells":
+                    # Spreadsheet/grid batch fill: click cell -> type directly (NO Ctrl+A sheet wipe!) -> Return
+                    cell_labels = [lbl for lbl, _ in step.fields]
+                    if self.overlay is not None:
+                        await self.overlay.status("working", f"Fill {len(cell_labels)} cells")
+                    jpeg = await self._capture_masked(region=eff_region)
+                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                        jpeg, cell_labels, http, region=eff_region, zoom_refine=step.zoom_refine,
+                    )
+                    ocr_hits += dh_ocr
+                    vlm_calls += dh_vlm
+                    kv_hits += dh_kv
+
+                    for (lbl, val), res in zip(step.fields, results, strict=True):
+                        if self._check_external_abort():
+                            return ActorRunResult(
+                                ok=False, status="aborted", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            )
+                        if res is None or res.status != "found" or res.point is None:
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="not_found",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"target": lbl, "reason": res.reason if res else "not_found"},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="escalate_planner", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            )
+                        ok_click, blocked_v = await self._execute_click(
+                            lbl, res, eff_region, color="green", offset=step.click_offset,
+                        )
+                        if not ok_click:
+                            rp = blocked_v.to_review_prompt() if blocked_v else None
+                            outcomes.append(StepOutcome(
+                                index=idx, kind=step.kind, status="blocked_safety",
+                                elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked", "review_prompt": rp},
+                            ))
+                            return ActorRunResult(
+                                ok=False, status="blocked_safety", steps=outcomes,
+                                total_ms=round(monotonic_ms() - t_start, 2),
+                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                review_prompt=rp,
+                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            )
+                        clicks += 1
+                        await asyncio.sleep(0.025)
+                        if str(val) == "":
+                            await self._press_chord("backspace", hold_ms=4.0)
+                        else:
+                            await self._type_text(str(val), instant_paste=False)
+                        await self._press_chord("return", hold_ms=5.0)
+                        await asyncio.sleep(max(0.025, step.click_delay_ms / 1000.0))
+
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    if verify_info.get("post_action_warning"):
+                        effect_warnings.append({"step": idx, "kind": step.kind, "fields": cell_labels, **verify_info})
+                    outcomes.append(StepOutcome(
+                        index=idx, kind=step.kind, status="ok",
+                        elapsed_ms=round(monotonic_ms() - t_step, 2),
+                        detail={"cells": cell_labels, **verify_info},
+                    ))
+
+                elif step.kind == "select_option":
+                    # Native dropdown selection: open target -> click option via FastOCR, else keyboard prefix + Return
+                    option_text = str(step.text or "").strip()
+                    if not step.target or not option_text:
+                        outcomes.append(StepOutcome(
+                            index=idx, kind=step.kind, status="error",
+                            elapsed_ms=round(monotonic_ms() - t_step, 2),
+                            detail={"error": "missing_target_or_option"},
+                        ))
+                        continue
+                    if self.overlay is not None:
+                        await self.overlay.status("working", f"Select '{option_text}' in {step.target}")
+                    jpeg = await self._capture_masked(region=eff_region)
+                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                        jpeg, [step.target], http, region=eff_region, zoom_refine=step.zoom_refine,
+                    )
+                    ocr_hits += dh_ocr
+                    vlm_calls += dh_vlm
+                    kv_hits += dh_kv
+                    dd_res = results[0]
+                    if dd_res is None or dd_res.status != "found" or dd_res.point is None:
+                        outcomes.append(StepOutcome(
+                            index=idx, kind=step.kind, status="not_found",
+                            elapsed_ms=round(monotonic_ms() - t_step, 2),
+                            detail={"target": step.target},
+                        ))
+                        return ActorRunResult(
+                            ok=False, status="escalate_planner", steps=outcomes,
+                            total_ms=round(monotonic_ms() - t_start, 2),
+                            clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                        )
+                    ok_click, blocked_v = await self._execute_click(
+                        step.target, dd_res, eff_region, color="cyan", offset=step.click_offset,
+                    )
+                    if not ok_click:
+                        rp = blocked_v.to_review_prompt() if blocked_v else None
+                        return ActorRunResult(
+                            ok=False, status="blocked_safety", steps=outcomes,
+                            total_ms=round(monotonic_ms() - t_start, 2),
+                            clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            review_prompt=rp,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                        )
+                    clicks += 1
+                    await asyncio.sleep(0.14)
+                    # Try locating the rendered option directly via FastOCR on the open dropdown popup
+                    jpeg_open = await self._capture_masked(region=eff_region)
+                    opt_hit: PointingResult | None = None
+                    if self._use_fast_ocr:
+                        ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+                        if ocr_inst.available:
+                            opt_hit = ocr_inst.locate_targets(jpeg_open, [option_text])[0]
+                            if opt_hit is not None:
+                                ocr_hits += 1
+                    method = "ocr_click"
+                    if opt_hit is not None and opt_hit.status == "found" and opt_hit.point is not None:
+                        ok_opt, _ = await self._execute_click(
+                            option_text, opt_hit, eff_region, color="green",
+                        )
+                        if ok_opt:
+                            clicks += 1
+                    else:
+                        # Keyboard type-ahead without spaces (spaces toggle/close native <select>!) + Return to commit
+                        method = "keyboard_typeahead"
+                        prefix = re.split(r"[\s'\"/]+", option_text)[0][:6]
+                        if prefix:
+                            await self._type_text(prefix, instant_paste=False, char_delay_ms=12.0)
+                            await asyncio.sleep(0.04)
+                        await self._press_chord("return", hold_ms=6.0)
+                    await asyncio.sleep(0.04)
+                    verify_info = await self._verify_post_action_effect(should_verify=want_verify)
+                    outcomes.append(StepOutcome(
+                        index=idx, kind=step.kind, status="ok",
+                        elapsed_ms=round(monotonic_ms() - t_step, 2),
+                        detail={"target": step.target, "option": option_text, "method": method, **verify_info},
                     ))
 
                 elif step.kind == "type_text":
@@ -1152,9 +1299,9 @@ class FastActor:
                                     break
                                 if eff_region is not None:
                                     rx, ry, rw, rh = eff_region
-                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=72)
+                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
                                 else:
-                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=72, overlay_cursor=False)
+                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 frames_tracked += 1
                                 try:
                                     new_pt, moved_px, _sc = tracker.update(fi.jpeg_bytes)
@@ -1162,16 +1309,20 @@ class FastActor:
                                     break
                                 cur_pt = new_pt
                                 total_disp = abs(cur_pt[0] - start_pt[0]) + abs(cur_pt[1] - start_pt[1])
+                                scene_active = tracker.last_scene_motion >= 1.2
                                 if moved_px >= 2.8 or total_disp >= 18.0:
                                     saw_motion = True
                                     still_since = None
                                 elif saw_motion:
-                                    now_ms = monotonic_ms()
-                                    if still_since is None:
-                                        still_since = now_ms
-                                    elif (now_ms - still_since) >= settle_ms:
-                                        break
-                                await asyncio.sleep(0.002)
+                                    if scene_active:
+                                        still_since = None
+                                    else:
+                                        now_ms = monotonic_ms()
+                                        if still_since is None:
+                                            still_since = now_ms
+                                        elif (now_ms - still_since) >= settle_ms:
+                                            break
+                                await asyncio.sleep(0.001)
 
                     track_elapsed_ms = max(1.0, monotonic_ms() - t_track0)
                     final_res = PointingResult(

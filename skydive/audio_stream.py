@@ -93,6 +93,7 @@ class SeatAudioTranscriber:
         self._thread: threading.Thread | None = None
         self._buf_lock = threading.Lock()
         self._lines: deque[tuple[float, str]] = deque(maxlen=64)
+        self._last_read_seq = 0
         self._t0 = time.monotonic()
         self._started = False
         self.utterances_transcribed = 0
@@ -184,8 +185,21 @@ class SeatAudioTranscriber:
             return
         now = time.monotonic()
         with self._buf_lock:
-            self._lines.append((now, cleaned))
             self.utterances_transcribed += 1
+            self._lines.append((now, cleaned))
+
+    def pop_new_utterances(self, *, max_chars: int = 800) -> str:
+        """Return only utterances transcribed since the last call to pop_new_utterances()."""
+        with self._buf_lock:
+            total = self.utterances_transcribed
+            unread = total - self._last_read_seq
+            if unread <= 0 or not self._lines:
+                return ""
+            take = min(unread, len(self._lines))
+            recent = list(self._lines)[-take:]
+            self._last_read_seq = total
+        joined = "\n".join(f"[+{ts - self._t0:.1f}s] {txt}" for ts, txt in recent)
+        return joined[-max_chars:] if len(joined) > max_chars else joined
 
     def _capture_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None and np is not None

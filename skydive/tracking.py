@@ -499,9 +499,15 @@ class LocalMotionTracker:
         self._tmpl = tmpl
         self._cx = float(px)
         self._cy = float(py)
+        self._start_cx = float(px)
+        self._start_cy = float(py)
         self._vx = 0.0
         self._vy = 0.0
         self._last_score = 1.0
+        self._prev_gray: np.ndarray | None = frame
+        self._pre_motion = True
+        self._in_place_stable_frames = 0
+        self._last_scene_motion = 0.0
 
     def _decode_gray(self, jpeg: bytes) -> np.ndarray:
         if not isinstance(jpeg, (bytes, bytearray)) or not jpeg:
@@ -527,17 +533,30 @@ class LocalMotionTracker:
     def last_score(self) -> float:
         return self._last_score
 
+    @property
+    def last_scene_motion(self) -> float:
+        """Mean absolute pixel delta (0..255) across the frame on the most recent update."""
+        return self._last_scene_motion
+
     def update(self, jpeg: bytes) -> tuple[tuple[float, float], float, float]:
         """Track target into the next frame. Returns ((nx, ny), moved_px, match_score)."""
         gray = self._decode_gray(jpeg)
         h, w = gray.shape[:2]
         if (h, w) != self._geometry:
             raise ValueError("frame geometry changed")
+        if self._prev_gray is not None and self._prev_gray.shape == gray.shape:
+            diff_full = np.abs(gray.astype(np.int16) - self._prev_gray.astype(np.int16))
+            self._last_scene_motion = float(np.mean(diff_full))
+        else:
+            diff_full = None
+            self._last_scene_motion = 0.0
+
         r = self._radius
         th, tw = self._tmpl.shape
+        speed = math.hypot(self._vx, self._vy)
+        sr = max(self._search_radius, int(round(1.9 * speed + 44)))
         pred_x = max(float(r), min(float(w - 1 - r), self._cx + self._vx))
         pred_y = max(float(r), min(float(h - 1 - r), self._cy + self._vy))
-        sr = self._search_radius
 
         x0 = max(0, int(round(pred_x)) - sr - r)
         y0 = max(0, int(round(pred_y)) - sr - r)
@@ -545,6 +564,7 @@ class LocalMotionTracker:
         y1 = min(h, int(round(pred_y)) + sr + r + 1)
         crop = gray[y0:y1, x0:x1]
         if crop.shape[0] < th or crop.shape[1] < tw:
+            self._prev_gray = gray
             return self.point_norm, 0.0, 0.0
 
         if self._backend == "cv2":
@@ -552,6 +572,7 @@ class LocalMotionTracker:
         else:
             scores = _ncc_2d_numpy(crop, self._tmpl)
         if scores.size == 0:
+            self._prev_gray = gray
             return self.point_norm, 0.0, 0.0
 
         # Apply mild proximity prior around velocity-predicted center so crossing identical objects don't swap IDs
@@ -564,10 +585,35 @@ class LocalMotionTracker:
         ry, rx = divmod(flat_idx, ow)
         raw_score = float(scores[ry, rx])
         self._last_score = raw_score
+
+        # Pre-motion in-place appearance handoff (e.g. cup lowering onto ball or card flipping face-down)
+        if self._pre_motion and raw_score < 0.72:
+            cxi = max(r, min(w - 1 - r, int(round(self._cx))))
+            cyi = max(r, min(h - 1 - r, int(round(self._cy))))
+            local_diff = (
+                float(np.mean(diff_full[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]))
+                if diff_full is not None
+                else 0.0
+            )
+            if local_diff < 4.5:
+                self._in_place_stable_frames += 1
+            else:
+                self._in_place_stable_frames = 0
+            # Re-anchor template once in-place cover/flip animation settles (or if match dropped sharply in place)
+            if self._in_place_stable_frames >= 2 or (raw_score < self._min_score and local_diff < 12.0):
+                fresh = gray[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]
+                if fresh.shape == self._tmpl.shape:
+                    self._tmpl = fresh.copy()
+                    self._last_score = 1.0
+                    self._in_place_stable_frames = 0
+                    self._prev_gray = gray
+                    return self.point_norm, 0.0, 1.0
+
         if raw_score < self._min_score:
             # Decay velocity gently on momentary occlusion without jumping away
             self._vx *= 0.5
             self._vy *= 0.5
+            self._prev_gray = gray
             return self.point_norm, 0.0, raw_score
 
         new_cx = float(x0 + rx + r)
@@ -575,13 +621,20 @@ class LocalMotionTracker:
         dx = new_cx - self._cx
         dy = new_cy - self._cy
         moved_px = math.hypot(dx, dy)
-        self._vx = 0.45 * dx + 0.55 * self._vx
-        self._vy = 0.45 * dy + 0.55 * self._vy
+        total_disp = math.hypot(new_cx - self._start_cx, new_cy - self._start_cy)
+        if moved_px >= 3.2 or total_disp >= 12.0:
+            self._pre_motion = False
+            self._in_place_stable_frames = 0
+        self._vx = 0.50 * dx + 0.50 * self._vx
+        self._vy = 0.50 * dy + 0.50 * self._vy
         self._cx = new_cx
         self._cy = new_cy
         # Slowly adapt template when match is strong and nearly stationary
         if raw_score >= 0.85 and moved_px < 4.0:
-            patch = gray[int(round(new_cy)) - r : int(round(new_cy)) + r + 1, int(round(new_cx)) - r : int(round(new_cx)) + r + 1]
+            cxi = max(r, min(w - 1 - r, int(round(new_cx))))
+            cyi = max(r, min(h - 1 - r, int(round(new_cy))))
+            patch = gray[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]
             if patch.shape == self._tmpl.shape:
                 self._tmpl = (0.85 * self._tmpl.astype(np.float32) + 0.15 * patch.astype(np.float32)).astype(np.uint8)
+        self._prev_gray = gray
         return self.point_norm, moved_px, raw_score

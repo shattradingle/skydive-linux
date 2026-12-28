@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import os
 import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -166,6 +168,43 @@ def extract_prompt_cache_usage(data: dict[str, Any]) -> tuple[int, int]:
             prompt_toks = cache_n + prompt_n
     return max(0, prompt_toks), max(0, cached_toks)
 
+def draw_coordinate_grid(jpeg: bytes, *, step: int = 100) -> bytes:
+    """Draw a subtle 0..1000 normalized ruler grid on outbound planner JPEGs for accurate @xy:X,Y targeting."""
+    if not jpeg:
+        return jpeg
+    try:
+        from PIL import Image, ImageDraw  # type: ignore[import-not-found]
+    except ImportError:
+        return jpeg
+    try:
+        with Image.open(io.BytesIO(jpeg)) as im:
+            rgb = im.convert("RGBA")
+        w, h = rgb.size
+        if w < 120 or h < 120:
+            return jpeg
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        line_col = (0, 230, 255, 58)
+        badge_bg = (0, 0, 0, 150)
+        text_col = (0, 245, 255, 230)
+        for v in range(step, 1000, step):
+            x = int(round(v * (w - 1) / 1000.0))
+            y = int(round(v * (h - 1) / 1000.0))
+            draw.line([(x, 0), (x, h)], fill=line_col, width=1)
+            draw.line([(0, y), (w, y)], fill=line_col, width=1)
+            lbl = str(v)
+            draw.rectangle([(max(0, x - 14), 1), (min(w - 1, x + 16), 14)], fill=badge_bg)
+            draw.text((max(1, x - 11), 2), lbl, fill=text_col)
+            draw.rectangle([(1, max(0, y - 7)), (28, min(h - 1, y + 7))], fill=badge_bg)
+            draw.text((3, max(0, y - 6)), lbl, fill=text_col)
+        merged = Image.alpha_composite(rgb, overlay).convert("RGB")
+        buf = io.BytesIO()
+        merged.save(buf, format="JPEG", quality=82)
+        return buf.getvalue()
+    except Exception:
+        return jpeg
+
+
 CHUNK_SYSTEM_PROMPT = """You are Skydive's high-speed Linux desktop planner.
 Given a user goal, the current screen image, and optional visible UI labels or live audio transcript, emit a compact JSON object with a multi-step action chunk that executes locally at 30+ actions/sec without waiting per click.
 
@@ -178,6 +217,8 @@ Return ONLY valid JSON:
     {"kind": "wait_settle"},
     {"kind": "click_many", "targets": ["Views", "Likes", "Apply Filter"]},
     {"kind": "fill_many", "fields": [["Recipient", "a@b.com"], ["Subject", "Hi"]]},
+    {"kind": "fill_cells", "fields": [["@xy:320,280", "4500"], ["@xy:420,280", "120"]]},
+    {"kind": "select_option", "target": "Highest level of education", "text": "Master's degree"},
     {"kind": "drag", "target": "Card A", "drag_to": "In Progress"},
     {"kind": "drag_many", "drags": [["@xy:200,750", "@xy:300,320"], ["@xy:400,750", "@xy:500,320"]]},
     {"kind": "track_object", "target": "@xy:500,560", "click_after": true, "track_timeout_ms": 9000, "settle_ms": 650},
@@ -189,13 +230,14 @@ Return ONLY valid JSON:
 }
 
 Rules:
-- Batch consecutive clicks into "click_many", consecutive text/date form inputs into "fill_many", and multiple drag-and-drop pairs into one "drag_many".
-- For dropdown/select menus (e.g. "Choose one"), do NOT put them inside "fill_many" and do NOT click Save/Submit in the same round as opening a dropdown: click the dropdown to open it with "wait_settle", then click the desired option on the next round (or confirm it is selected before clicking Save/Submit).
+- Batch consecutive clicks into "click_many", consecutive text/date form inputs into "fill_many", spreadsheet/grid cell edits into "fill_cells" (types directly and presses Return without Ctrl+A sheet-wipe), and multiple drag-and-drop pairs into one "drag_many".
+- For dropdown/select menus (e.g. "Choose one"), ALWAYS use {"kind": "select_option", "target": "<dropdown label>", "text": "<option text>"} (never put dropdowns inside "fill_many"). Confirm all visible fields are populated before clicking Save/Submit.
 - ONLY target elements currently visible in the screenshot! If fields or buttons are below the viewport, interact with the visible ones first, then emit {"kind": "scroll", "scroll_dy": 450} with "done": false and finish the rest on the next round.
 - Use short exact visible labels as printed on screen (e.g. "Total years of full-time work", NOT concatenated help-text paragraphs).
 - Always emit {"kind": "wait_settle"} after clicking a tab/navigation link that changes the view.
-- For unlabeled canvas objects, icons, or spreadsheet cells, pass "@xy:X,Y" (0..1000 normalized screen coordinates) as "target" or "drag_to".
+- For unlabeled canvas objects, icons, or spreadsheet cells, pass "@xy:X,Y" (0..1000 normalized screen coordinates — read the cyan 100..900 ruler ticks when shown) as "target" or "drag_to".
 - When an object is about to move/shuffle rapidly on screen and you must follow where it lands, emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true} right when you see the target before/as motion begins — FastActor tracks it locally at 30-60 FPS until motion stops and clicks it.
+- If [NEW SPOKEN INSTRUCTION] appears in the audio transcript, prioritize acting on that new spoken instruction immediately!
 - Before clicking a final Save/Submit button on a multi-field form, double-check computed numbers (e.g. full-time vs part-time years), dates, and optional fields that should stay blank.
 - Never set "done": true in the same round as clicking Save/Submit; confirm the saved/completed state on the next screenshot before setting "done": true with "steps": [].
 - Put important remembered facts from the current screen or audio in "reply" so they persist across turns. When switching tabs/views or scrolling away from source information, transcribe ALL key values you will need later verbatim into "reply" so they stay in text memory after earlier screenshots are pruned.
@@ -291,6 +333,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 keys=item.get("keys") if item.get("keys") is not None else "",
                 key_code=int(item.get("key_code", 0)),
                 clear_first=bool(item.get("clear_first", True)),
+                commit_enter=bool(item.get("commit_enter", False)),
                 instant_paste=item.get("instant_paste"),
                 region=step_reg,  # type: ignore[arg-type]
                 card_rect=card_rect,  # type: ignore[arg-type]
@@ -340,6 +383,7 @@ class ChunkPlanner:
         smart_reflect: bool = True,
         context_digest_fn: Any = None,
         audio_context_fn: Any = None,
+        coordinate_grid: bool | str = "auto",
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -358,6 +402,8 @@ class ChunkPlanner:
         self.smart_reflect = bool(smart_reflect)
         self.context_digest_fn = context_digest_fn
         self.audio_context_fn = audio_context_fn
+        self.coordinate_grid = coordinate_grid
+        self._seen_audio_lines: set[str] = set()
         self.last_telemetry: dict[str, Any] = {}
         self.instant = InstantCommandRouter()
         self.actor = FastActor(
@@ -392,17 +438,20 @@ class ChunkPlanner:
         """Locate targets and draw Glass HUD highlights/arrows/cards with ZERO mouse/keyboard mutations."""
         targets: list[str] = []
         for st in steps:
-            if st.kind == "click" and st.target:
+            if st.kind in ("click", "select_option", "track_object") and st.target:
                 targets.append(st.target)
             elif st.kind == "click_many":
                 targets.extend(st.targets)
-            elif st.kind == "fill_many":
+            elif st.kind in ("fill_many", "fill_cells"):
                 targets.extend(lbl for lbl, _ in st.fields)
             elif st.kind == "drag":
                 if st.target:
                     targets.append(st.target)
                 if st.drag_to:
                     targets.append(st.drag_to)
+            elif st.kind == "drag_many":
+                for src_lbl, dst_lbl in st.drags:
+                    targets.extend([src_lbl, dst_lbl])
             elif st.kind == "annotate" and self.overlay is not None and st.card_rect is not None:
                 await self.overlay.card(*st.card_rect, st.text)
 
@@ -522,6 +571,12 @@ class ChunkPlanner:
     ) -> tuple[dict[str, Any] | None, str]:
         """Zero-API-key planner delegating to local authenticated claude/codex/opencode/agy CLI (DeskDive #307)."""
         jpeg = await self.actor._capture_masked(region=region)
+        use_grid = (
+            self.coordinate_grid is True
+            or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
+        )
+        if use_grid:
+            jpeg = draw_coordinate_grid(jpeg)
         hist_txt = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none)"
         with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
             tf.write(jpeg)
@@ -554,7 +609,18 @@ class ChunkPlanner:
                 prompt,
             ]
         elif cli_name == "agy":
-            cmd = [cli_path, "-p", prompt, "--output-format", "text"]
+            cmd = [
+                cli_path,
+                "-p",
+                prompt,
+                "--output-format",
+                "text",
+                "--effort",
+                "low",
+                "--disable-slash-commands",
+                "--add-dir",
+                str(Path(img_path).parent),
+            ]
         else:
             cmd = [cli_path, "run", prompt]
         try:
@@ -594,7 +660,21 @@ class ChunkPlanner:
         digest = await self._collect_context_digest(region)
         audio_txt = await self._collect_audio_context()
         if audio_txt:
-            digest = f"{digest}\n[Live Audio Transcript]:\n{audio_txt}".strip() if digest else f"[Live Audio Transcript]:\n{audio_txt}"
+            all_lines = [ln.strip() for ln in audio_txt.splitlines() if ln.strip()]
+            new_lines = [ln for ln in all_lines if ln not in self._seen_audio_lines]
+            self._seen_audio_lines.update(all_lines)
+            if len(self._seen_audio_lines) > 256:
+                self._seen_audio_lines = set(all_lines)
+            if new_lines:
+                audio_block = (
+                    "[NEW SPOKEN INSTRUCTION — ACT IMMEDIATELY]:\n"
+                    + "\n".join(new_lines)
+                    + "\n[Live Audio Transcript]:\n"
+                    + audio_txt
+                )
+            else:
+                audio_block = f"[Live Audio Transcript]:\n{audio_txt}"
+            digest = f"{digest}\n{audio_block}".strip() if digest else audio_block
         endpoint = normalize_pointing_url(self.planner_url) if self.planner_url else ""
         if not endpoint:
             cli_hit = detect_cli_planner(self.planner_cli)
@@ -608,6 +688,12 @@ class ChunkPlanner:
             return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL or SKYDIVE_PLANNER_CLI=auto", "chunk_planner", 0, 0
         model = self.planner_model or "qwen3-vl:2b-instruct"
         jpeg = await self.actor._capture_masked(region=region)
+        use_grid = (
+            self.coordinate_grid is True
+            or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
+        )
+        if use_grid:
+            jpeg = draw_coordinate_grid(jpeg)
         img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.planner_api_key:
