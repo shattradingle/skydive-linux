@@ -328,3 +328,118 @@ async def test_audio_trigger_on_beat_alignment_and_cancellation():
     # No stuck key pressed before cancellation
     assert seat2.keys == []
     assert math.isfinite(far_beat)
+
+
+def test_solo_bass_with_strong_second_harmonic_stays_in_bass_octave():
+    rate = 16000
+    f0 = _midi_to_hz(48)  # C3 = 130.81 Hz
+    n = int(round(0.65 * rate))
+    sig = np.zeros(n, dtype=np.float64)
+    i0 = int(round(0.10 * rate))
+    i1 = int(round(0.50 * rate))
+    local_t = np.arange(i1 - i0, dtype=np.float64) / rate
+    env = np.ones_like(local_t)
+    atk = max(1, int(0.008 * rate))
+    rel = max(1, int(0.015 * rate))
+    env[:atk] = np.linspace(0.0, 1.0, atk)
+    env[-rel:] = np.linspace(1.0, 0.0, rel)
+    # Strong 2nd harmonic (C4 = 261.63 Hz) that easily passes the 235 Hz HPF with high conf_hp
+    tone = 1.00 * np.sin(2 * np.pi * f0 * local_t) + 1.20 * np.sin(2 * np.pi * 2 * f0 * local_t)
+    sig[i0:i1] = 0.45 * env * (tone / 2.2)
+    pcm = sig.astype(np.float32)
+
+    dsp = AudioDSP(rate)
+    chunk = 320
+    for i in range(0, len(pcm), chunk):
+        end = min(len(pcm), i + chunk)
+        dsp.feed(pcm[i:end], end_time=end / rate)
+
+    events = [e for e in dsp.since() if e.midi is not None]
+    assert [e.midi for e in events] == [48]
+    sustain = [round(f.midi) for f in dsp.pitch_contour(window_s=2.0) if 0.13 <= f.time_s <= 0.47 and f.confidence >= 0.7]
+    assert sustain and all(m == 48 for m in sustain)
+
+
+async def test_audio_trigger_on_beat_low_confidence_timeout_and_null_parse():
+    # JSON null for reset_on_pause_ms must not raise TypeError
+    parsed = _parse_steps_list(
+        [{"kind": "audio_trigger", "keys": "space", "reset_on_pause_ms": None, "on_beat": True}],
+        None,
+    )
+    assert len(parsed) == 1
+    assert parsed[0].reset_on_pause_ms == 0
+    assert parsed[0].on_beat is True
+
+    # 1. Low-confidence (< 0.45) beat estimate must NOT delay onto a phantom future beat
+    class LowConfBeatDSP:
+        def since(self, seq: int = 0):
+            return [SimpleNamespace(seq=1, timestamp=time.monotonic(), midi=69)] if seq == 0 else []
+
+        def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
+            return BeatEstimate(bpm=60.0, next_beat_s=time.monotonic() + 2.0, confidence=0.30)
+
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=LowConfBeatDSP()))
+    step = ActorStep("audio_trigger", keys="space", on_beat=True, repeat=1, track_timeout_ms=400)
+    t_start = time.monotonic()
+    res = await actor.run_chunk([step])
+    elapsed = time.monotonic() - t_start
+    assert res.ok
+    assert seat.keys == [(57, True), (57, False)]
+    assert elapsed < 0.20
+    assert "beat_bpm" not in res.steps[0].detail
+
+    # 2. Deadline expiry during beat wait with 0 hits must report status == "timeout"
+    class DeadlineBeatDSP:
+        def since(self, seq: int = 0):
+            return [SimpleNamespace(seq=1, timestamp=time.monotonic(), midi=69)] if seq == 0 else []
+
+        def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
+            return BeatEstimate(bpm=60.0, next_beat_s=time.monotonic() + 2.0, confidence=0.92)
+
+    seat2 = _DummySeat()
+    actor2 = FastActor(seat2, audio_source=SimpleNamespace(dsp=DeadlineBeatDSP()))
+    step2 = ActorStep("audio_trigger", keys="space", on_beat=True, repeat=1, track_timeout_ms=60)
+    res2 = await actor2.run_chunk([step2])
+    assert not res2.ok
+    assert res2.steps[0].status == "timeout"
+    assert seat2.keys == []
+
+
+async def test_audio_trigger_on_beat_batched_events_do_not_cascade():
+    t0 = time.monotonic()
+    first_beat = t0 + 0.08
+    events = [
+        SimpleNamespace(seq=1, timestamp=t0 + 0.00, midi=69),
+        SimpleNamespace(seq=2, timestamp=t0 + 0.01, midi=69),
+        SimpleNamespace(seq=3, timestamp=t0 + 0.02, midi=69),
+    ]
+
+    class BatchedBeatDSP:
+        def __init__(self) -> None:
+            self.next_beat = first_beat
+
+        def since(self, seq: int = 0):
+            return [e for e in events if e.seq > seq]
+
+        def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
+            return BeatEstimate(bpm=120.0, next_beat_s=self.next_beat, confidence=0.92)
+
+    dsp = BatchedBeatDSP()
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=dsp))
+    step = ActorStep("audio_trigger", keys="space", on_beat=True, repeat=2, track_timeout_ms=500)
+    task = asyncio.create_task(actor.run_chunk([step]))
+
+    # Wait past the first beat; batched events #2 and #3 must NOT cascade into a second fire
+    await asyncio.sleep(0.14)
+    assert seat.keys == [(57, True), (57, False)]
+    assert not task.done()
+
+    # Now a genuinely new event arrives after the first fire and aligns to the next beat
+    now = time.monotonic()
+    dsp.next_beat = now + 0.06
+    events.append(SimpleNamespace(seq=4, timestamp=now, midi=69))
+    res = await asyncio.wait_for(task, timeout=0.5)
+    assert res.ok
+    assert seat.keys == [(57, True), (57, False), (57, True), (57, False)]

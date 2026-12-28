@@ -277,7 +277,7 @@ Choose the right local real-time control for fast tasks (arm it in the SAME chun
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:10) (NEVER for slideshows, grids, drawing, or audio).
 - Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
 - Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
-- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, repeat, track_timeout_ms).
+- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, reset_on_pause_ms, on_beat, repeat, track_timeout_ms).
 - Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, threshold, repeat, track_timeout_ms).
 - Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, track_timeout_ms).
 Pin facts, rules, and corrections in memory_set before they vanish. Use memory_delete for stale keys. Act on the latest request.
@@ -423,7 +423,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 stop_keys=str(item.get("stop_keys") or ""),
                 sample_notes=int(item.get("sample_notes", 0)),
                 transpose=bool(item.get("transpose", False)),
-                reset_on_pause_ms=int(item.get("reset_on_pause_ms", 0)),
+                reset_on_pause_ms=int(item.get("reset_on_pause_ms") or 0),
                 on_beat=bool(item.get("on_beat", False)),
             )
         )

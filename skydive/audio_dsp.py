@@ -157,6 +157,7 @@ class AudioDSP:
         self._pending: tuple[float, float, float] | None = None
         self._last_level = 0.0
         self._last_hp_level = 0.0
+        self._writer_last_end: float | None = None
         self._last_end: float | None = None
 
     def _highpass(self, x: np.ndarray) -> np.ndarray:
@@ -227,7 +228,7 @@ class AudioDSP:
         return hz, conf
 
     def _has_fundamental_support(self, mag: np.ndarray, hz: float, *, f_low: float = 65.0) -> bool:
-        """Require spectral energy near the estimated f0 to reject phantom chord subharmonics."""
+        """Require a genuine spectral peak near the estimated f0 to reject phantom chord subharmonics."""
         if hz <= 0.0:
             return False
         idx = int(round(hz * self._nfft / self.rate))
@@ -240,8 +241,13 @@ class AudioDSP:
         peak_band = float(np.max(mag[low_bin : high_bin + 1]))
         if peak_band <= 1e-12:
             return False
-        local_peak = float(np.max(mag[max(1, idx - 2) : min(len(mag), idx + 3)]))
-        return local_peak >= 0.15 * peak_band
+        lo = max(1, idx - 2)
+        hi = min(len(mag) - 2, idx + 2)
+        best = 0.0
+        for k in range(lo, hi + 1):
+            if mag[k] >= mag[k - 1] and mag[k] >= mag[k + 1] and mag[k] > best:
+                best = float(mag[k])
+        return best >= 0.15 * peak_band
 
     def _estimate_pitch(
         self,
@@ -254,7 +260,8 @@ class AudioDSP:
     ) -> tuple[float, float, bool]:
         """Extract dominant lead-melody pitch, suppressing low chord accompaniment when upper lead is present."""
         hz_full, conf_full = self._yin_pitch(x, f_min=65.0, f_max=2200.0)
-        if not self._has_fundamental_support(mag_full, hz_full, f_low=65.0):
+        has_full_support = self._has_fundamental_support(mag_full, hz_full, f_low=65.0)
+        if not has_full_support:
             conf_full *= 0.2
 
         hz, conf = hz_full, conf_full
@@ -265,12 +272,14 @@ class AudioDSP:
             if conf_hp >= 0.65:
                 # Preserve a solo low-register note whose upper harmonics happen to be periodic.
                 ratio = (hz_hp / hz_full) if hz_full > 0.0 else 0.0
+                harm_k = round(ratio)
                 is_harmonic_of_clean_bass = (
-                    0.0 < hz_full < 220.0
+                    has_full_support
+                    and 0.0 < hz_full < 235.0
                     and conf_full >= 0.88
-                    and conf_full >= conf_hp + 0.02
-                    and ratio >= 1.5
-                    and abs(ratio - round(ratio)) < 0.03
+                    and conf_full >= conf_hp - 0.05
+                    and harm_k >= 2
+                    and abs(ratio - harm_k) <= 0.04 * harm_k
                 )
                 if not is_harmonic_of_clean_bass:
                     hz, conf = hz_hp, conf_hp
@@ -286,7 +295,7 @@ class AudioDSP:
             return []
         end = time.monotonic() if end_time is None else float(end_time)
         start = end - len(chunk) / self.rate
-        if self._last_end is not None and abs(start - self._last_end) > 0.15:
+        if self._writer_last_end is not None and abs(start - self._writer_last_end) > 0.15:
             self._buffer = np.empty(0, dtype=np.float32)
             self._prev = None
             self._prev_hp = None
@@ -295,7 +304,7 @@ class AudioDSP:
             self._pending = None
             self._last_level = 0.0
             self._last_hp_level = 0.0
-        self._last_end = end
+        self._writer_last_end = end
         buf = np.concatenate((self._buffer, chunk))
         events: list[AudioEvent] = []
         contour_frames: list[PitchFrame] = []
@@ -386,6 +395,7 @@ class AudioDSP:
             self._events.extend(events)
             self._contour.extend(contour_frames)
             self._onsets.extend(new_onsets)
+            self._last_end = end
         return events
 
     def since(self, seq: int = 0) -> list[AudioEvent]:
@@ -402,19 +412,6 @@ class AudioDSP:
             ref = self._last_end if self._last_end is not None else self._contour[-1].time_s
             cutoff = ref - float(window_s)
             return [f for f in self._contour if f.time_s >= cutoff]
-
-    def detect_reference_change(
-        self,
-        *,
-        silence_gap_s: float = 1.0,
-        min_notes: int = 3,
-        since_seq: int = 0,
-    ) -> list[int] | None:
-        return detect_reference_change(
-            self.since(since_seq),
-            silence_gap_s=silence_gap_s,
-            min_notes=min_notes,
-        )
 
     def beat_phase(self, now_s: float | None = None) -> BeatEstimate:
         """Estimate live tempo (60-180 BPM) and project the next beat onto ``now_s``.
@@ -462,6 +459,7 @@ class AudioDSP:
 
         # Extract the trailing cluster of onsets consistent with coarse_period (handles tempo shifts cleanly)
         cluster = [float(t_arr[-1])]
+        skipped = 0
         for i in range(m - 2, -1, -1):
             dt = cluster[-1] - float(t_arr[i])
             if dt <= 0.0:
@@ -469,6 +467,11 @@ class AudioDSP:
             mult = round(dt / coarse_period)
             if 1 <= mult <= 2 and abs(dt - mult * coarse_period) <= 0.16 * mult * coarse_period:
                 cluster.append(float(t_arr[i]))
+                skipped = 0
+            elif dt < 0.84 * coarse_period and skipped == 0:
+                # Skip an isolated offbeat subdivision without breaking the trailing beat cluster
+                skipped += 1
+                continue
             else:
                 break
         cluster.reverse()

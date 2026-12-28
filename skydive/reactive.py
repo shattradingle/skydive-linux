@@ -369,19 +369,20 @@ class ReactiveControl:
                     if length:
                         if event.midi is None:
                             continue
-                        if pause_s > 0.0 and phrase_events:
-                            gap_s = float(event.timestamp) - float(phrase_events[-1].timestamp)
-                            if gap_s >= pause_s:
-                                notes.clear()
-                                if len(reference) < length:
-                                    reference.clear()
-                                    phrase_events.clear()
-                                else:
-                                    relearning = True
+                        if pause_s > 0.0:
+                            if phrase_events:
+                                gap_s = float(event.timestamp) - float(phrase_events[-1].timestamp)
+                                if gap_s >= pause_s:
+                                    notes.clear()
+                                    if len(reference) < length:
+                                        reference.clear()
+                                        phrase_events.clear()
+                                    else:
+                                        relearning = True
+                                        phrase_events = [phrase_events[-1]]
+                                elif not relearning:
                                     phrase_events = [phrase_events[-1]]
-                            elif not relearning:
-                                phrase_events = [phrase_events[-1]]
-                        phrase_events.append(event)
+                            phrase_events.append(event)
                         if len(reference) < length:
                             reference.append(int(event.midi))
                             continue
@@ -403,11 +404,13 @@ class ReactiveControl:
                         if not matches_phrase(notes, reference, transpose=step.transpose):
                             continue
                         notes.clear()
+                    beat_aligned = False
                     if on_beat:
                         beat_fn = getattr(dsp, "beat_phase", None)
                         if callable(beat_fn):
                             est = beat_fn(now_s=time.monotonic())
-                            if est is not None and est.confidence > 0.0 and est.bpm > 0.0:
+                            if est is not None and est.confidence >= 0.45 and est.bpm > 0.0:
+                                beat_aligned = True
                                 wait_s = est.next_beat_s - time.monotonic()
                                 if wait_s > 0.0:
                                     remaining = self.deadline - time.monotonic()
@@ -421,16 +424,29 @@ class ReactiveControl:
                                     beat_bpm=est.bpm,
                                     beat_confidence=round(est.confidence, 3),
                                 )
-                    if self.interrupted() or time.monotonic() >= self.deadline:
+                    if self.interrupted():
                         return
+                    if time.monotonic() >= self.deadline:
+                        break
                     await self.actor._press_chord(step.keys)
+                    fired_at = time.monotonic()
                     hits += 1
                     self.result.metrics.update(
                         fired=hits,
-                        latency_ms=round((time.monotonic() - event.timestamp) * 1000, 2),
+                        latency_ms=round((fired_at - event.timestamp) * 1000, 2),
                     )
                     if hits >= max(1, min(step.repeat, 128)):
                         return
+                    if beat_aligned:
+                        if not length:
+                            for stale in dsp.since(seq):
+                                if stale.timestamp <= fired_at:
+                                    seq = stale.seq
+                                else:
+                                    break
+                        break
+                if time.monotonic() >= self.deadline:
+                    break
                 await asyncio.sleep(0.004)
             if self.result.status == "ok" and not hits:
                 self.result.status = "timeout"
