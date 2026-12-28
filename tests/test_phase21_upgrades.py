@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import io
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from PIL import Image
+
+from skydive.chunk_planner import ChunkPlanner
+from skydive.fast_actor import ActorStep, FastActor
+from skydive.speech_control import addressed_stop
+from skydive.visual_stream import VisualEventStream, compose_keyframe_strip
+
+
+def _solid_jpg(rgb: tuple[int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 180), rgb).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_visual_stream_pins_voice_onset_and_builds_multiframe_grid():
+    stream = VisualEventStream(client=None, min_event_gap_ms=100.0, change_threshold=0.01)
+    colors = [
+        (20, 20, 20),
+        (220, 30, 30),
+        (30, 220, 30),
+        (30, 30, 220),
+        (220, 220, 30),
+        (220, 30, 220),
+        (30, 220, 220),
+    ]
+    stream.push_frame(_solid_jpg(colors[0]), mono_ms=1000.0)
+    for idx, col in enumerate(colors[1:], start=1):
+        assert stream.push_frame(_solid_jpg(col), mono_ms=1000.0 + idx * 500.0)
+
+    # Voice onset at 2050ms corresponds to frame at 2000ms (colors[2], green)
+    frames = stream.pop_transient_keyframes(
+        _solid_jpg((250, 250, 250)),
+        max_frames=4,
+        pinned_mono_ms=[2050.0],
+    )
+    assert len(frames) == 4
+    tagged = [f for f in frames if f.tag == "VOICE ONSET"]
+    assert len(tagged) == 1
+    assert tagged[0].mono_ms == 2000.0
+
+    strip = compose_keyframe_strip(frames, now_mono_ms=4500.0, max_frames=6, tile_width=440)
+    assert strip
+    with Image.open(io.BytesIO(strip)) as im:
+        # 4 frames render as a 2-row x 3-col compact grid
+        assert im.height > 300
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Stop!", True),
+    ("Stop now!", True),
+    ("Stop printing!", True),
+    ("Nova, stop!", True),
+    ("Please stop, Nova.", True),
+    ("Sam, stop!", False),
+    ("Stop, Sam!", False),
+    ("Stop printing, Sam.", False),
+    ("Don't stop!", False),
+    ('He said "stop"', False),
+])
+def test_addressed_stop_accepts_direct_and_rejects_other_names(text, expected):
+    assert addressed_stop(text, "Nova", require_name=False) is expected
+
+
+async def test_realtime_payload_flags_and_400_fallback():
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        seen_payloads.append(body)
+        if "reasoning_effort" in body or "response_format" in body:
+            return httpx.Response(400, json={"error": {"message": "unsupported parameter"}})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"done":true,"steps":[],"reply":"ok"}'}}]},
+        )
+
+    class Screen:
+        width, height = 320, 180
+        hypr = None
+
+        async def capture(self, *args, **kwargs):
+            return SimpleNamespace(jpeg_bytes=_solid_jpg((40, 45, 55)), frame_hash="f1")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        planner = ChunkPlanner(
+            Screen(),
+            http_client=client,
+            planner_url="http://localhost/v1",
+            planner_api_key="",
+            realtime=True,
+        )
+        res = await planner.execute("Inspect the current arrangement and confirm.", max_rounds=1)
+        assert res.ok and res.reply == "ok"
+        assert len(seen_payloads) == 2
+        assert seen_payloads[0]["reasoning_effort"] == "none"
+        assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+        assert "reasoning_effort" not in seen_payloads[1]
+        assert "response_format" not in seen_payloads[1]
+        # Second call remembers unsupported params and skips them immediately
+        res2 = await planner.execute("Inspect the current arrangement again.", max_rounds=1)
+        assert res2.ok and len(seen_payloads) == 3
+        assert "reasoning_effort" not in seen_payloads[2]
+
+
+async def test_audio_trigger_lookback_catches_sample_started_before_turn():
+    now = time.monotonic()
+    # Sample of 3 notes [60, 62, 64] began 1.0s BEFORE step start, then repeats after start
+    sample_events = [
+        SimpleNamespace(seq=1, timestamp=now - 1.0, midi=60),
+        SimpleNamespace(seq=2, timestamp=now - 0.8, midi=62),
+        SimpleNamespace(seq=3, timestamp=now - 0.6, midi=64),
+        SimpleNamespace(seq=4, timestamp=now + 0.01, midi=60),
+        SimpleNamespace(seq=5, timestamp=now + 0.02, midi=62),
+        SimpleNamespace(seq=6, timestamp=now + 0.03, midi=64),
+    ]
+
+    class DSP:
+        def since(self, seq=0):
+            return [e for e in sample_events if e.seq > seq]
+
+    class Seat:
+        width, height = 240, 140
+        hypr = None
+
+        def __init__(self):
+            self.keys = []
+
+        async def key(self, k, down):
+            self.keys.append((k, down))
+
+    seat = Seat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=DSP()))
+    step = ActorStep("audio_trigger", keys="space", sample_notes=3, repeat=1, track_timeout_ms=200)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    assert seat.keys == [(57, True), (57, False)]

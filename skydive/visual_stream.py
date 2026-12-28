@@ -37,6 +37,7 @@ class VisualKeyframe:
     change_score: float
     frame_hash: str = ""
     gray_thumb: Any = None
+    tag: str = ""
 
 
 def decode_gray_thumb(jpeg: bytes, size: tuple[int, int] = (160, 90)) -> Any:
@@ -67,24 +68,25 @@ def compose_keyframe_strip(
     keyframes: list[VisualKeyframe],
     *,
     now_mono_ms: float | None = None,
-    max_frames: int = 3,
-    tile_width: int = 480,
+    max_frames: int = 6,
+    tile_width: int = 440,
 ) -> bytes:
-    """Compose up to `max_frames` transient keyframes into a crisp timestamped horizontal strip JPEG."""
+    """Compose up to `max_frames` transient keyframes into a crisp timestamped strip or 2-row grid JPEG."""
     if not keyframes or Image is None:
         return b""
     now_ms = monotonic_ms() if now_mono_ms is None else float(now_mono_ms)
     chosen = keyframes[-max(1, int(max_frames)) :]
+    eff_tw = min(int(tile_width), 360) if len(chosen) > 3 else int(tile_width)
     tiles: list[Any] = []
     banner_h = 22
-    for kf in chosen:
+    for idx, kf in enumerate(chosen, start=1):
         try:
             with Image.open(io.BytesIO(kf.jpeg_bytes)) as im:
                 rgb = im.convert("RGB")
                 w, h = rgb.size
                 if w <= 0 or h <= 0:
                     continue
-                tw = max(160, int(tile_width))
+                tw = max(160, eff_tw)
                 th = max(90, int(round(h * (tw / float(w)))))
                 resized = rgb.resize((tw, th), Image.Resampling.BILINEAR)
                 tile = Image.new("RGB", (tw, th + banner_h), (14, 18, 24))
@@ -92,22 +94,28 @@ def compose_keyframe_strip(
                 if ImageDraw is not None:
                     draw = ImageDraw.Draw(tile)
                     age_s = max(0.0, (now_ms - kf.mono_ms) / 1000.0)
-                    label = f"T-{age_s:.1f}s (transient delta {kf.change_score:.2f})"
-                    draw.rectangle([(0, 0), (tw - 1, banner_h - 1)], fill=(12, 22, 32))
-                    draw.text((8, 5), label, fill=(0, 245, 255))
+                    tag_str = f" [{kf.tag}]" if kf.tag else ""
+                    label = f"#{idx} T-{age_s:.1f}s{tag_str}"
+                    bg = (48, 28, 8) if kf.tag else (12, 22, 32)
+                    fg = (255, 210, 60) if kf.tag else (0, 245, 255)
+                    draw.rectangle([(0, 0), (tw - 1, banner_h - 1)], fill=bg)
+                    draw.text((8, 5), label, fill=fg)
                 tiles.append(tile)
         except Exception:
             continue
     if not tiles:
         return b""
     gap = 4
-    total_w = sum(t.size[0] for t in tiles) + gap * (len(tiles) - 1)
-    max_h = max(t.size[1] for t in tiles)
-    canvas = Image.new("RGB", (total_w, max_h), (0, 200, 220))
-    x = 0
-    for t in tiles:
-        canvas.paste(t, (x, 0))
-        x += t.size[0] + gap
+    cols = 3 if len(tiles) > 3 else len(tiles)
+    rows = (len(tiles) + cols - 1) // cols
+    cell_w = max(t.size[0] for t in tiles)
+    cell_h = max(t.size[1] for t in tiles)
+    total_w = cols * cell_w + gap * (cols - 1)
+    total_h = rows * cell_h + gap * (rows - 1)
+    canvas = Image.new("RGB", (total_w, total_h), (0, 200, 220))
+    for idx, t in enumerate(tiles):
+        r, c = divmod(idx, cols)
+        canvas.paste(t, (c * (cell_w + gap), r * (cell_h + gap)))
     buf = io.BytesIO()
     canvas.save(buf, format="JPEG", quality=78)
     return buf.getvalue()
@@ -214,8 +222,14 @@ class VisualEventStream:
         max_frames: int = 3,
         min_diff_from_current: float = 0.022,
         dedupe_diff: float = 0.018,
+        pinned_mono_ms: list[float] | None = None,
+        pin_tag: str = "VOICE ONSET",
     ) -> list[VisualKeyframe]:
-        """Drain buffered keyframes and return only transient frames materially different from `current_jpeg`."""
+        """Drain buffered keyframes and return transient frames materially different from `current_jpeg`.
+
+        When `pinned_mono_ms` timestamps (e.g. speech onsets) are supplied, the keyframe visible at or
+        nearest each timestamp is preserved and tagged even under frame-budget pruning.
+        """
         raw = list(self._keyframes)
         self._keyframes.clear()
         if not raw:
@@ -234,12 +248,30 @@ class VisualEventStream:
                         continue
             distinct.append(kf)
 
+        pinned_indices: set[int] = set()
+        if pinned_mono_ms and distinct:
+            for ts_ms in pinned_mono_ms:
+                # Prefer the latest keyframe at or before onset (+150ms jitter), else nearest overall
+                before = [i for i, kf in enumerate(distinct) if kf.mono_ms <= ts_ms + 150.0]
+                if before:
+                    best_i = max(before, key=lambda i: distinct[i].mono_ms)
+                else:
+                    best_i = min(range(len(distinct)), key=lambda i: abs(distinct[i].mono_ms - ts_ms))
+                if abs(distinct[best_i].mono_ms - ts_ms) <= 4500.0:
+                    distinct[best_i].tag = pin_tag
+                    pinned_indices.add(best_i)
+
         limit = max(1, int(max_frames))
         if len(distinct) <= limit:
             return distinct
-        # Keep the top-`limit` highest-novelty frames in chronological order
-        ranked = sorted(range(len(distinct)), key=lambda i: distinct[i].change_score, reverse=True)[:limit]
-        return [distinct[i] for i in sorted(ranked)]
+        # Keep pinned frames first, then fill remaining slots by highest novelty in chronological order
+        keep = set(sorted(pinned_indices)[-limit:])
+        remaining = limit - len(keep)
+        if remaining > 0:
+            others = [i for i in range(len(distinct)) if i not in keep]
+            ranked = sorted(others, key=lambda i: distinct[i].change_score, reverse=True)[:remaining]
+            keep.update(ranked)
+        return [distinct[i] for i in sorted(keep)]
 
     async def start(self) -> None:
         if self._running:

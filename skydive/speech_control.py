@@ -50,6 +50,16 @@ def addressed_stop(text: str, addressee: str = "", *, require_name: bool = False
         hit = _STOP.match(words)
         if hit:
             tail = words[hit.end():].strip()
-            if not tail or re.match(r"(?:now|please|immediately|right|the|that|this|everything|it|all|for|there|[a-z]+ing)\b", tail):
+            if not tail:
+                return True
+            tail_words = tail.split()
+            allowed_words = {
+                "now", "please", "immediately", "right", "the", "that", "this",
+                "everything", "it", "all", "for", "there", "here", "already", "yet",
+                "a", "second", "moment", "sec", "minute", "work", "action", "job",
+            }
+            if all(w in allowed_words or w.endswith("ing") for w in tail_words):
+                return True
+            if not name and re.match(r"(?:now|please|immediately|right|the|that|this|everything|it|all|for|there|[a-z]+ing)\b", tail):
                 return True
     return False

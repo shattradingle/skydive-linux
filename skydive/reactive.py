@@ -43,7 +43,7 @@ def _box(value: Any) -> tuple[float, ...]:
 class VisualCue:
     """Edge-triggered ROI watcher. Rearm only after a quiet frame."""
 
-    def __init__(self, box: Any, threshold: float, color: Any = None, tolerance: int = 42) -> None:
+    def __init__(self, box: Any, threshold: float, color: Any = None, tolerance: int = 54) -> None:
         self.box = _box(box)
         if not 0 < threshold <= 1:
             raise ValueError("invalid changed-pixel fraction")
@@ -51,7 +51,7 @@ class VisualCue:
         self.color = _coords(color, 3) if color is not None else None
         if self.color and max(self.color) > 255:
             raise ValueError("invalid RGB")
-        self.tolerance = max(1, min(100, tolerance))
+        self.tolerance = max(1, min(120, tolerance))
         self.prev = None
         self.armed = True
 
@@ -216,8 +216,14 @@ class ReactiveControl:
                 return
             await client.button("left", True)
             while time.monotonic() < self.deadline and not self.interrupted():
-                if any((self.step.release_on and self.step.release_on.casefold() in e.text.casefold())
-                       or addressed_stop(e.text, self.step.addressee) for e in self.speech()):
+                release_terms = [t.strip().casefold() for t in (self.step.release_on or "").split("|") if t.strip()]
+                events = self.speech()
+                if any(
+                    any(term in e.text.casefold() for term in release_terms)
+                    or addressed_stop(e.text, self.step.addressee)
+                    or (not release_terms and not e.partial and time.monotonic() - self.start >= 1.2 and e.text.strip())
+                    for e in events
+                ):
                     self.result.status = "interrupted"
                     break
                 frame = await self.capture()
@@ -317,7 +323,7 @@ class ReactiveControl:
                 # Avoid committing to unfinished negations or quotes.
                 if event.partial and not step.addressee:
                     continue
-                if addressed_stop(event.text, step.addressee, require_name=bool(step.addressee)):
+                if addressed_stop(event.text, step.addressee, require_name=False):
                     delay = (time.monotonic() - event.received) * 1000
                     if step.stop_keys:
                         await self.actor._press_chord(step.stop_keys)
@@ -344,10 +350,12 @@ class ReactiveControl:
         notes: list[int] = []
         seq = hits = 0
         reference: list[int] = []
+        # Include notes from up to 2.5s before step start when learning a sample phrase so we don't miss its attack.
+        cutoff = self.start - 2.5 if length else self.start
         while time.monotonic() < self.deadline and not self.interrupted():
             for event in dsp.since(seq):
                 seq = event.seq
-                if event.timestamp < self.start:
+                if event.timestamp < cutoff:
                     continue
                 if length:
                     if event.midi is None:
