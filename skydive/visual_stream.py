@@ -128,6 +128,7 @@ class VisualEventStream:
         maxlen: int = 24,
         scale: float = 0.5,
         quality: int = 65,
+        mask_fn: Any = None,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -137,6 +138,7 @@ class VisualEventStream:
         self.min_event_gap_ms = max(100.0, float(min_event_gap_ms))
         self.scale = float(scale)
         self.quality = int(quality)
+        self.mask_fn = mask_fn
         self._keyframes: deque[VisualKeyframe] = deque(maxlen=max(4, int(maxlen)))
         self._task: asyncio.Task[None] | None = None
         self._running = False
@@ -277,8 +279,9 @@ class VisualEventStream:
                         overlay_cursor=False,
                     )
                 if not self._paused:
+                    jpeg = getattr(frame, "jpeg_bytes", b"")
                     self.push_frame(
-                        getattr(frame, "jpeg_bytes", b""),
+                        self.mask_fn(jpeg, self.region) if self.mask_fn else jpeg,
                         mono_ms=monotonic_ms(),
                         frame_hash=str(getattr(frame, "frame_hash", "") or ""),
                     )
