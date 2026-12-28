@@ -24,6 +24,7 @@ from .planner_transport import VisionTransport, pooled_client
 from .pointing import normalize_pointing_url
 from .safety_guard import ActionSafetyGuard
 from .timing import monotonic_ms
+from .visual_memory import VisualMemoryBank
 from .visual_stream import VisualEventStream, compose_keyframe_strip
 
 _SUPPORTED_CLI_BRAINS: tuple[str, ...] = ("claude", "codex", "opencode", "agy")
@@ -218,6 +219,8 @@ Return ONLY valid JSON:
   "reply": "short 1-line summary or remembered facts (keep key facts here across turns!)",
   "memory_set": {"key": "fact to persist across turns"},
   "memory_delete": ["obsolete_key"],
+  "memory_pin_crop": [{"key": "crop_id", "box": [100, 200, 300, 400], "note": "short visual label"}],
+  "memory_recall": ["crop_id"],
   "steps": [
     {"kind": "click", "target": "Analytics"},
     {"kind": "wait_settle"},
@@ -250,6 +253,7 @@ Rules:
 - If [NEW SPOKEN INSTRUCTION] appears in the audio transcript, prioritize acting on that new spoken instruction immediately!
 - NEVER click page/app header chrome controls (like Sound on/Muted, Exit, Records, Agent Guide, Help) unless the user goal explicitly asks you to.
 - Use optional "memory_set" (key-value JSON) to store important rules, constraints, route/schedule facts, source data, or explicit arithmetic steps (e.g. summing individual date spans/durations before entering totals) across turns; it stays pinned in [Pinned Working Memory] and is never pruned.
+- Use optional "memory_pin_crop" (list of {"key", "box":[x1,y1,x2,y2], "note"} in 0..1000 coords) to pin visual crops from the current screen into [Pinned Visual Memory] so icons, symbols, or visual details remain visible on a labeled contact sheet across view changes; use "memory_recall": ["key1", ...] to focus the next turn's recall sheet on specific keys, and "memory_delete" to remove stale text or visual keys.
 - Before clicking a final Save/Submit button on a multi-field form, inspect EVERY visible field, checkbox (checked=true/false), dropdown, and date input in the UI digest/screenshot to confirm none are accidentally blank, unchecked, or extra-checked, and double-check computed numbers (e.g. full-time vs part-time years) and optional fields that should stay blank.
 - Never set "done": true in the same round as clicking Save/Submit; confirm the saved/completed state on the next screenshot before setting "done": true with "steps": [].
 - Put important remembered facts from the current screen or audio in "reply" (and "memory_set") so they persist across turns. When switching tabs/views or scrolling away from source information, transcribe ALL key values you will need later verbatim into "memory_set"/"reply" so they stay in text memory after earlier screenshots are pruned.
@@ -286,7 +290,7 @@ Choose the right local real-time control for fast tasks (arm it in the SAME chun
 - Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
 - Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, reacquire_label, track_timeout_ms).
 - Velocity-lead tracking & timed firing on moving target -> servo_target(target or start_xy, lead_ms, watch_box, trigger_color, trigger_keys, reacquire_label, repeat, track_timeout_ms).
-Pin facts, rules, and corrections in memory_set before they vanish. Use memory_delete for stale keys. Act on the latest request.
+Pin facts, rules, and corrections in memory_set before they vanish. Pin visual regions across view changes with memory_pin_crop:[{"key","box":[x1,y1,x2,y2],"note"}] and focus them with memory_recall:["key"]. Use memory_delete for stale text or visual keys. Act on the latest request.
 Never operate page header controls, mute, exit or navigate away, unless explicitly asked. Do not keep clicking Start. Only return done:true at the final result with no actions.
 """
 
@@ -538,6 +542,7 @@ class ChunkPlanner:
         reasoning_effort: str | None = None,
         json_mode: bool | None = None,
         planner_fallback_models: tuple[str, ...] | list[str] = (),
+        visual_memory_max_items: int = 12,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -576,6 +581,9 @@ class ChunkPlanner:
         self.guard_session_chrome = bool(guard_session_chrome)
         self._visual_stream: VisualEventStream | None = None
         self.working_memory: dict[str, Any] = {}
+        self.visual_memory: VisualMemoryBank = VisualMemoryBank(max_items=visual_memory_max_items)
+        self._pending_visual_recall: list[str] | None = None
+        self._last_ungridded_jpeg: bytes = b""
         self._memory_goal: str = ""
         self._seen_audio_lines: set[str] = set()
         self.last_telemetry: dict[str, Any] = {}
@@ -614,19 +622,35 @@ class ChunkPlanner:
             self.trace_fn({"event": event, "at_ms": round(monotonic_ms(), 2), **values})
 
     def reset_memory(self) -> None:
-        """Clear pinned structured working memory."""
+        """Clear pinned structured working memory and pinned visual episodic memory."""
         self.working_memory.clear()
+        self.visual_memory.clear()
+        self._pending_visual_recall = None
+        self._last_ungridded_jpeg = b""
         self._memory_goal = ""
         self._seen_audio_lines.clear()
 
-    def _apply_memory_updates(self, plan_obj: dict[str, Any]) -> None:
-        """Apply optional memory_set / memory_delete updates emitted by the planner."""
+    def _apply_memory_updates(
+        self,
+        plan_obj: dict[str, Any],
+        *,
+        source_jpeg: bytes | None = None,
+    ) -> None:
+        """Apply optional memory_set / memory_delete / memory_pin_crop / memory_recall updates."""
         mem_del = plan_obj.get("memory_delete")
         if isinstance(mem_del, list):
             for k in mem_del:
+                if isinstance(k, bool) or k is None or isinstance(k, (dict, list)):
+                    continue
                 ks = str(k).strip()
                 if ks:
                     self.working_memory.pop(ks, None)
+                    self.visual_memory.delete(ks)
+        mem_unpin = plan_obj.get("memory_unpin")
+        if isinstance(mem_unpin, list):
+            for k in mem_unpin:
+                if isinstance(k, str) and k.strip():
+                    self.visual_memory.delete(k)
         mem_set = plan_obj.get("memory_set")
         if isinstance(mem_set, dict):
             for k, v in mem_set.items():
@@ -643,10 +667,47 @@ class ChunkPlanner:
                 oldest = next(iter(self.working_memory))
                 self.working_memory.pop(oldest, None)
 
+        crop_src = self._last_ungridded_jpeg if source_jpeg is None else source_jpeg
+        pin_crops = plan_obj.get("memory_pin_crop")
+        if isinstance(pin_crops, list) and crop_src:
+            for entry in pin_crops:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("key")
+                box = entry.get("box")
+                note = entry.get("note", "")
+                if not isinstance(key, str):
+                    continue
+                note_s = note if isinstance(note, str) else ("" if note is None else str(note))
+                self.visual_memory.pin_crop(key, crop_src, box, note=note_s)
+
+        raw_recall = plan_obj.get("memory_recall")
+        if isinstance(raw_recall, list):
+            req_keys = [k.strip() for k in raw_recall if isinstance(k, str) and k.strip()]
+            self._pending_visual_recall = req_keys or None
+        else:
+            self._pending_visual_recall = None
+
     def _format_working_memory(self) -> str:
         if not self.working_memory:
             return ""
         return "[Pinned Working Memory]:\n" + json.dumps(self.working_memory, ensure_ascii=False)
+
+    def _prepare_visual_memory_payload(self) -> tuple[bytes, str]:
+        """Return (recall_sheet_jpeg, description_lines) for active/requested pinned visual crops."""
+        if not self.visual_memory:
+            return b"", ""
+        recall_keys = self._pending_visual_recall
+        sheet_jpeg = self.visual_memory.compose_recall_sheet(keys=recall_keys)
+        all_desc = self.visual_memory.describe_items()
+        if recall_keys:
+            matched_keys = [it.key for it in self.visual_memory.select_items(recall_keys)]
+            if matched_keys:
+                header = f"Showing recalled crops: {', '.join(matched_keys)}"
+            else:
+                header = f"Requested recall keys not found ({', '.join(recall_keys)}); available crops:"
+            return sheet_jpeg, f"{header}\n{all_desc}"
+        return sheet_jpeg, all_desc
 
     def _recent_speech_onsets(self) -> list[tuple[float, float, str]]:
         """Return recent (perf_mono_ms, age_s, text) tuples from audio_source for audio-visual alignment."""
@@ -847,14 +908,15 @@ class ChunkPlanner:
         reflection_hint: str = "",
     ) -> tuple[dict[str, Any] | None, str, bool]:
         """Zero-API-key planner delegating to local authenticated claude/codex/opencode/agy CLI (DeskDive #307)."""
-        jpeg = await self.actor._capture_masked(region=region)
-        strip_jpeg, _strip_meta = self._pop_transient_strip(jpeg, speech_onsets=self._recent_speech_onsets())
+        raw_jpeg = await self.actor._capture_masked(region=region)
+        self._last_ungridded_jpeg = raw_jpeg
+        strip_jpeg, _strip_meta = self._pop_transient_strip(raw_jpeg, speech_onsets=self._recent_speech_onsets())
+        recall_jpeg, visual_mem_txt = self._prepare_visual_memory_payload()
         use_grid = (
             self.coordinate_grid is True
             or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
         )
-        if use_grid:
-            jpeg = draw_coordinate_grid(jpeg)
+        jpeg = draw_coordinate_grid(raw_jpeg) if use_grid else raw_jpeg
         hist_txt = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none)"
         with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
             tf.write(jpeg)
@@ -864,6 +926,11 @@ class ChunkPlanner:
             with tempfile.NamedTemporaryFile(prefix="skydive-strip-", suffix=".jpg", delete=False) as sf:
                 sf.write(strip_jpeg)
                 strip_path = sf.name
+        recall_path = ""
+        if recall_jpeg:
+            with tempfile.NamedTemporaryFile(prefix="skydive-recall-", suffix=".jpg", delete=False) as rf:
+                rf.write(recall_jpeg)
+                recall_path = rf.name
         mem_txt = self._format_working_memory()
         parts = [
             (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT,
@@ -873,6 +940,11 @@ class ChunkPlanner:
         ]
         if mem_txt:
             parts.append(mem_txt)
+        if visual_mem_txt:
+            if recall_path:
+                parts.append(f"[Pinned Visual Memory] (contact sheet path: {recall_path}):\n{visual_mem_txt}")
+            else:
+                parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
         if strip_path:
             parts.append(
                 f"Recent transient screen changes strip path: {strip_path}\n"
@@ -891,6 +963,8 @@ class ChunkPlanner:
             img_args = ["-i", img_path]
             if strip_path:
                 img_args += ["-i", strip_path]
+            if recall_path:
+                img_args += ["-i", recall_path]
             fallback_cmd = [
                 cli_path,
                 "exec",
@@ -973,6 +1047,9 @@ class ChunkPlanner:
             if strip_path:
                 with contextlib.suppress(OSError):
                     os.unlink(strip_path)
+            if recall_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(recall_path)
 
     async def _plan_chunk_with_llm(
         self,
@@ -1020,10 +1097,12 @@ class ChunkPlanner:
                 return obj, err, "cli_planner", 0, 0, had_strip
             return None, "no_planner_configured: set SKYDIVE_API_BASE + SKYDIVE_MODEL or SKYDIVE_PLANNER_CLI=auto", "chunk_planner", 0, 0, False
         model = self.planner_model or "qwen3-vl:2b-instruct"
-        jpeg = await self.actor._capture_masked(region=region)
+        raw_jpeg = await self.actor._capture_masked(region=region)
+        self._last_ungridded_jpeg = raw_jpeg
         speech_onsets = self._recent_speech_onsets()
-        strip_jpeg, strip_meta = self._pop_transient_strip(jpeg, speech_onsets=speech_onsets)
-        self._trace("observation", jpeg=jpeg, strip=strip_jpeg)
+        strip_jpeg, strip_meta = self._pop_transient_strip(raw_jpeg, speech_onsets=speech_onsets)
+        recall_jpeg, visual_mem_txt = self._prepare_visual_memory_payload()
+        self._trace("observation", jpeg=raw_jpeg, strip=strip_jpeg)
         if strip_meta and speech_onsets:
             # Align each recent utterance with the nearest numbered tile in the attached strip
             align_lines: list[str] = []
@@ -1038,14 +1117,19 @@ class ChunkPlanner:
             self.coordinate_grid is True
             or (self.coordinate_grid == "auto" and self.context_digest_fn is None)
         )
-        if use_grid:
-            jpeg = draw_coordinate_grid(jpeg)
+        jpeg = draw_coordinate_grid(raw_jpeg) if use_grid else raw_jpeg
         img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
         strip_uri = (
             "data:image/jpeg;base64," + base64.b64encode(strip_jpeg).decode("ascii")
             if strip_jpeg
             else ""
         )
+        recall_uri = (
+            "data:image/jpeg;base64," + base64.b64encode(recall_jpeg).decode("ascii")
+            if recall_jpeg
+            else ""
+        )
+        recall_img_num = 3 if strip_uri else 2
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.planner_api_key:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
@@ -1063,6 +1147,13 @@ class ChunkPlanner:
                 turn_lines.append(f"Goal: {goal}")
             if mem_txt:
                 turn_lines.append(mem_txt)
+            if visual_mem_txt:
+                if recall_uri:
+                    turn_lines.append(
+                        f"[Pinned Visual Memory] (contact sheet attached as image {recall_img_num}):\n{visual_mem_txt}"
+                    )
+                else:
+                    turn_lines.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
             if last_feedback:
                 turn_lines.append(f"Previous round outcome: {last_feedback}")
             if strip_uri:
@@ -1077,6 +1168,8 @@ class ChunkPlanner:
             user_content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": img_uri}}]
             if strip_uri:
                 user_content.append({"type": "image_url", "image_url": {"url": strip_uri}})
+            if recall_uri:
+                user_content.append({"type": "image_url", "image_url": {"url": recall_uri}})
             user_content.append({"type": "text", "text": "\n".join(turn_lines)})
             messages.append({"role": "user", "content": user_content})
             appended_user = True
@@ -1090,6 +1183,13 @@ class ChunkPlanner:
             parts = [f"Mode: {mode}", f"Goal: {goal}", f"Previous rounds:\n{hist_txt}"]
             if mem_txt:
                 parts.append(mem_txt)
+            if visual_mem_txt:
+                if recall_uri:
+                    parts.append(
+                        f"[Pinned Visual Memory] (contact sheet attached as image {recall_img_num}):\n{visual_mem_txt}"
+                    )
+                else:
+                    parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
             if strip_uri:
                 parts.append(
                     "[Transient screen changes strip attached as image 2: shows brief flash reveals/overlays captured T-X.Xs before the current screen.]"
@@ -1102,6 +1202,8 @@ class ChunkPlanner:
             st_content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": img_uri}}]
             if strip_uri:
                 st_content.append({"type": "image_url", "image_url": {"url": strip_uri}})
+            if recall_uri:
+                st_content.append({"type": "image_url", "image_url": {"url": recall_uri}})
             st_content.append({"type": "text", "text": "\n".join(parts)})
             outbound_messages = [
                 {"role": "system", "content": system},
@@ -1385,6 +1487,7 @@ class ChunkPlanner:
                     "reflection_triggers": reflect_triggers,
                     "transient_strips_attached": transient_strips,
                     "working_memory_keys": len(self.working_memory),
+                    "visual_memory_keys": len(self.visual_memory),
                     "conversation_mode": self.conversation_mode,
                     "planned_steps_count": len(all_planned),
                 }
@@ -1445,7 +1548,8 @@ class ChunkPlanner:
                         error=err,
                     )
 
-                self._apply_memory_updates(plan_obj)
+                self._apply_memory_updates(plan_obj, source_jpeg=self._last_ungridded_jpeg)
+                _sync_telemetry()
                 last_reply = str(plan_obj.get("reply") or "")
                 raw_steps = plan_obj.get("steps") if isinstance(plan_obj.get("steps"), list) else []
                 try:
@@ -1515,7 +1619,7 @@ class ChunkPlanner:
                         guide_arrows=g_arrows,
                     )
 
-                if not steps and self.realtime and not bool(plan_obj.get("done")):
+                if not steps and self.realtime and not bool(plan_obj.get("done")) and not self._pending_visual_recall:
                     # Event-driven wait on no-op turns: avoid tight-loop API polling during slideshows/transitions.
                     base_vis = self._visual_stream.events_recorded if self._visual_stream is not None else 0
                     base_aud = (
