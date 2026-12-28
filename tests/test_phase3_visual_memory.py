@@ -5,6 +5,7 @@ import base64
 import io
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,9 +13,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.chunk_planner import ChunkPlanner
+import skydive.chunk_planner as cp_mod
+from skydive.chunk_planner import ChunkPlanner, prune_prefix_messages
 from skydive.safety_guard import ActionSafetyGuard
-from skydive.visual_memory import VisualMemoryBank, VisualMemoryItem
+from skydive.visual_memory import VisualMemoryBank, VisualMemoryItem, normalize_key
 
 
 def _make_quadrant_jpeg(width: int = 400, height: int = 200) -> bytes:
@@ -518,4 +520,465 @@ async def test_chunk_planner_attaches_transient_strip_and_recall_sheet_together(
         assert len(r2_imgs) == 3
         assert "attached as image 2" in r2_text
         assert "attached as image 3" in r2_text
+
+
+@pytest.mark.asyncio
+async def test_prefix_cache_strips_stale_recall_sheets_emits_single_stub_and_compacts_conv_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quad_jpg = _make_quadrant_jpeg(400, 200)
+    plain_a = _make_solid_jpeg((30, 34, 40), 400, 200)
+    plain_b = _make_solid_jpeg((50, 54, 62), 400, 200)
+    plain_c = _make_solid_jpeg((70, 74, 82), 400, 200)
+    client = _FakeClient([quad_jpg, plain_a, plain_b, plain_c])
+
+    captured_payloads: list[dict[str, Any]] = []
+    conv_ref: dict[str, list[dict[str, Any]]] = {}
+    orig_prune = cp_mod.prune_prefix_messages
+
+    def _spy_prune(messages: list[dict[str, Any]], **kwargs: Any) -> list[dict[str, Any]]:
+        conv_ref["messages"] = messages
+        return orig_prune(messages, **kwargs)
+
+    monkeypatch.setattr(cp_mod, "prune_prefix_messages", _spy_prune)
+
+    turn = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        turn["n"] += 1
+        if turn["n"] == 1:
+            content = json.dumps({
+                "done": False,
+                "reply": "pin two crops",
+                "memory_pin_crop": [
+                    {"key": "crop_a", "box": [0, 0, 500, 500], "note": "red"},
+                    {"key": "crop_b", "box": [500, 0, 1000, 500], "note": "green"},
+                ],
+                "steps": [{"kind": "click", "target": "@xy:100,100"}],
+            })
+        elif turn["n"] == 2:
+            content = json.dumps({
+                "done": False,
+                "reply": "focus crop_a",
+                "memory_recall": ["crop_a"],
+                "steps": [{"kind": "click", "target": "@xy:200,200"}],
+            })
+        elif turn["n"] == 3:
+            content = json.dumps({
+                "done": False,
+                "reply": "delete all crops",
+                "memory_delete": ["crop_a", "crop_b"],
+                "steps": [{"kind": "click", "target": "@xy:300,300"}],
+            })
+        else:
+            content = json.dumps({"done": True, "reply": "done", "steps": []})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    def _all_image_urls(msgs: list[dict[str, Any]]) -> list[str]:
+        return [
+            p["image_url"]["url"]
+            for m in msgs
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") == "image_url"
+        ]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            safety=ActionSafetyGuard(review_mode="off"),
+            planner_url="http://mock.local/v1/chat/completions",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            takeover_policy="off",
+            privacy_masking=False,
+            conversation_mode="prefix_cache",
+            max_in_prefix_images=2,
+            coordinate_grid=False,
+            enable_visual_stream=False,
+        )
+        res = await planner.execute("Track symbols across 4 rounds", mode="live", max_rounds=5)
+        assert res.ok is True
+        assert res.rounds_executed == 4
+        # Minor #6: _last_ungridded_jpeg is cleared in execute()'s finally block
+        assert planner._last_ungridded_jpeg == b""
+
+    # Round 1: only Round 1 primary screenshot
+    r1_urls = _all_image_urls(captured_payloads[0]["messages"])
+    assert len(r1_urls) == 1
+
+    # Round 2: Round 1 primary + Round 2 primary + Round 2 recall sheet (2 items) = 3 total
+    r2_urls = _all_image_urls(captured_payloads[1]["messages"])
+    assert len(r2_urls) == 3
+    r2_recall_url = r2_urls[-1]
+
+    # Round 3: Round 2 primary ONLY (Round 2 recall sheet stripped!) + Round 3 primary + Round 3 recall sheet (1 item) = 3 total
+    r3_urls = _all_image_urls(captured_payloads[2]["messages"])
+    assert len(r3_urls) == 3
+    assert r2_recall_url not in r3_urls
+    r3_recall_url = r3_urls[-1]
+    assert r3_recall_url != r2_recall_url
+
+    # Round 4 (after memory_delete removed all crops): Round 3 primary + Round 4 primary = 2 total, NO stale recall sheets
+    r4_msgs = captured_payloads[3]["messages"]
+    r4_urls = _all_image_urls(r4_msgs)
+    assert len(r4_urls) == 2
+    assert r2_recall_url not in r4_urls
+    assert r3_recall_url not in r4_urls
+
+    # Every pruned user message emits at most ONE omission stub (never stacked duplicate stubs)
+    for msg in r4_msgs:
+        if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+            stubs = [
+                p["text"]
+                for p in msg["content"]
+                if isinstance(p, dict)
+                and p.get("type") == "text"
+                and "omitted to preserve KV prefix cache" in str(p.get("text", ""))
+            ]
+            assert len(stubs) <= 1
+
+    # Aged-out base64 images are compacted out of conv_messages in-place (Rounds 1-3 retain 0 base64 images)
+    conv_msgs = conv_ref["messages"]
+    user_msgs = [m for m in conv_msgs if m.get("role") == "user"]
+    assert len(user_msgs) == 4
+    for aged_user in user_msgs[:-1]:
+        assert _all_image_urls([aged_user]) == []
+    # Latest completed turn keeps at most 1 primary image (max_in_prefix_images - 1)
+    assert len(_all_image_urls([user_msgs[-1]])) == 1
+
+    # Direct unit check on prune_prefix_messages with 3 images per turn (primary + strip + recall)
+    raw_msgs = [
+        {"role": "system", "content": "sys"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,P1"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,S1"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,R1"}},
+                {"type": "text", "text": "turn 1"},
+            ],
+        },
+        {"role": "assistant", "content": "a1"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,P2"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,S2"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,R2"}},
+                {"type": "text", "text": "turn 2"},
+            ],
+        },
+        {"role": "assistant", "content": "a2"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,P3"}},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,R3"}},
+                {"type": "text", "text": "turn 3"},
+            ],
+        },
+    ]
+    pruned = prune_prefix_messages(raw_msgs, max_in_prefix_images=2)
+    assert _all_image_urls(pruned) == [
+        "data:image/jpeg;base64,P2",
+        "data:image/jpeg;base64,P3",
+        "data:image/jpeg;base64,R3",
+    ]
+    # Turn 1 had 3 images stripped -> must emit exactly 1 omission stub, not 3
+    t1_stubs = [
+        p["text"]
+        for p in pruned[1]["content"]
+        if isinstance(p, dict) and p.get("type") == "text" and "omitted" in p["text"]
+    ]
+    assert len(t1_stubs) == 1
+    # Turn 2 had 2 auxiliary images stripped -> must emit exactly 1 omission stub
+    t2_stubs = [
+        p["text"]
+        for p in pruned[3]["content"]
+        if isinstance(p, dict) and p.get("type") == "text" and "omitted" in p["text"]
+    ]
+    assert len(t2_stubs) == 1
+
+
+def test_key_normalization_roundtrip_control_char_sanitization_and_recall_cap() -> None:
+    quad_jpg = _make_quadrant_jpeg(400, 200)
+    bank = VisualMemoryBank(max_items=6)
+
+    # >64-char key round-trips consistently across pin_crop -> get / select_items / delete
+    long_key = "  prefix_" + ("k" * 80) + "_suffix  "
+    expected_key = normalize_key(long_key)
+    assert len(expected_key) == 64
+    pinned = bank.pin_crop(long_key, quad_jpg, [0, 0, 500, 500], note="ok")
+    assert pinned is not None
+    assert pinned.key == expected_key
+    assert bank.get(long_key) is pinned
+    assert bank.select_items([long_key]) == [pinned]
+    assert bank.delete(long_key) is True
+    assert bank.get(long_key) is None
+
+    # Control chars, newlines, and extra whitespace are stripped/collapsed in both key and note
+    dirty_key = "\x00  bad\n\tkey\x07\x1f  name\x7f  "
+    dirty_note = "line1\n\x00line2\x1b[31m\t\x7f" + ("z" * 140)
+    item = bank.pin_crop(dirty_key, quad_jpg, [0, 0, 500, 500], note=dirty_note)
+    assert item is not None
+    assert item.key == "bad key name"
+    assert "\n" not in item.key and "\x00" not in item.key and "\x1f" not in item.key and "\x7f" not in item.key
+    assert "\n" not in item.note and "\x00" not in item.note and "\x1b" not in item.note and "\x7f" not in item.note
+    assert len(item.note) <= 120
+    assert bank.get(dirty_key) is item
+    assert bank.select_items([dirty_key]) == [item]
+    assert bank.delete(dirty_key) is True
+
+    # Only control chars / non-str normalize to empty and are rejected
+    assert normalize_key("\x00\x01\x1f\x7f\n\t ") == ""
+    assert normalize_key(123) == ""
+    assert bank.pin_crop("\x00\x1f\x7f", quad_jpg, [0, 0, 500, 500]) is None
+
+    # ChunkPlanner._apply_memory_updates normalizes keys across pin/recall/delete/unpin and caps memory_recall length
+    client = _FakeClient([quad_jpg])
+    planner = ChunkPlanner(
+        client,
+        safety=ActionSafetyGuard(review_mode="off"),
+        use_fast_ocr=False,
+        takeover_policy="off",
+        privacy_masking=False,
+        visual_memory_max_items=6,
+    )
+    planner._apply_memory_updates(
+        {
+            "memory_pin_crop": [
+                {"key": long_key, "box": [0, 0, 500, 500], "note": "n\x00\x1f1"},
+                {"key": dirty_key, "box": [500, 0, 1000, 500], "note": "n2"},
+            ],
+            "memory_recall": [long_key, dirty_key] + [f"extra_{i}\n\x00" for i in range(40)],
+        },
+        source_jpeg=quad_jpg,
+    )
+    assert planner.visual_memory.get(long_key) is not None
+    assert planner.visual_memory.get(dirty_key) is not None
+    assert planner._pending_visual_recall is not None
+    assert len(planner._pending_visual_recall) == 12  # capped at max(12, max_items)
+    assert planner._pending_visual_recall[0] == expected_key
+    assert planner._pending_visual_recall[1] == "bad key name"
+    assert all("\n" not in k and "\x00" not in k for k in planner._pending_visual_recall)
+
+    # Unpin and delete with unnormalized >64-char / dirty keys succeed cleanly
+    planner._apply_memory_updates({"memory_unpin": [dirty_key], "memory_delete": [long_key]})
+    assert len(planner.visual_memory) == 0
+
+
+@pytest.mark.asyncio
+async def test_cli_planner_visual_memory_passes_recall_and_cleans_temp_files_on_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skydive.visual_stream import VisualEventStream
+
+    quad_jpg = _make_quadrant_jpeg(400, 200)
+    plain_jpg = _make_solid_jpeg((30, 35, 42), 400, 200)
+    client = _FakeClient([plain_jpg, plain_jpg, plain_jpg])
+
+    created_paths: list[Path] = []
+    real_ntf = cp_mod.tempfile.NamedTemporaryFile
+
+    # 1. Success path: all 3 temp files (screen, strip, recall) exist during subprocess and are unlinked after
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, out_txt: str) -> None:
+            self.returncode = 0
+            self._out = out_txt.encode("utf-8")
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._out, b""
+
+    def _tracking_ntf(*args: Any, **kwargs: Any) -> Any:
+        f = real_ntf(*args, **kwargs)
+        created_paths.append(Path(f.name))
+        return f
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        seen_cmds.append(list(cmd))
+        i_paths = [Path(cmd[i + 1]) for i, tok in enumerate(cmd) if tok == "-i"]
+        assert len(i_paths) == 3
+        assert all(p.is_file() for p in i_paths)
+        return _FakeProc(json.dumps({"done": True, "reply": "cli ok", "steps": []}))
+
+    monkeypatch.setattr(cp_mod.tempfile, "NamedTemporaryFile", _tracking_ntf)
+    monkeypatch.setattr(cp_mod.asyncio, "create_subprocess_exec", _fake_exec)
+
+    planner = ChunkPlanner(
+        client,
+        planner_url="",
+        planner_cli="codex",
+        use_fast_ocr=False,
+        takeover_policy="off",
+        privacy_masking=False,
+        coordinate_grid=False,
+        enable_visual_stream=False,
+    )
+    planner.visual_memory.pin_crop("badge", quad_jpg, [0, 0, 500, 500], note="red badge")
+
+    vs = VisualEventStream(client, change_threshold=0.02, min_event_gap_ms=50.0)
+    vs.note_reference_frame(plain_jpg, mono_ms=100.0)
+    vs.push_frame(quad_jpg, mono_ms=300.0)
+    planner._visual_stream = vs
+
+    parsed, err, had_strip = await planner._plan_chunk_with_cli(
+        "codex", "/usr/bin/codex", "Check recall sheet", mode="live", region=None, history=[],
+    )
+    assert err == ""
+    assert parsed is not None and parsed["done"] is True
+    assert had_strip is True
+    assert len(created_paths) == 3
+    assert "[Pinned Visual Memory] (contact sheet path:" in seen_cmds[0][-1]
+    assert all(not p.exists() for p in created_paths)
+
+    # 2. Failure path: NamedTemporaryFile fails on 2nd and 3rd temp file -> earlier temp files MUST still be unlinked
+    for fail_on_call in (2, 3):
+        created_paths.clear()
+        calls = {"n": 0}
+
+        def _failing_ntf(*args: Any, _fail_at: int = fail_on_call, **kwargs: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == _fail_at:
+                raise OSError(f"simulated disk full on temp file #{_fail_at}")
+            f = real_ntf(*args, **kwargs)
+            created_paths.append(Path(f.name))
+            return f
+
+        monkeypatch.setattr(cp_mod.tempfile, "NamedTemporaryFile", _failing_ntf)
+        vs2 = VisualEventStream(client, change_threshold=0.02, min_event_gap_ms=50.0)
+        vs2.note_reference_frame(plain_jpg, mono_ms=100.0)
+        vs2.push_frame(quad_jpg, mono_ms=300.0)
+        planner._visual_stream = vs2
+
+        parsed_err, err_msg, _ = await planner._plan_chunk_with_cli(
+            "codex", "/usr/bin/codex", "Check cleanup on failure", mode="live", region=None, history=[],
+        )
+        assert parsed_err is None
+        assert "cli_planner_error:codex:OSError:" in err_msg
+        assert len(created_paths) == fail_on_call - 1
+        assert all(not p.exists() for p in created_paths)
+
+
+@pytest.mark.asyncio
+async def test_realtime_noop_throttle_waits_on_missing_or_repeated_recall_and_bypasses_only_on_fresh_valid_recall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quad_jpg = _make_quadrant_jpeg(400, 200)
+    client = _FakeClient([quad_jpg] * 6)
+
+    # Track real no-op throttle sleeps per round by faking monotonic clock advance on asyncio.sleep(0.05)
+    fake_now = {"t": 100.0}
+    round_sleeps: dict[int, int] = {}
+    turn = {"n": 0}
+
+    monkeypatch.setattr(cp_mod.time, "monotonic", lambda: fake_now["t"])
+
+    async def _fake_sleep(delay: float) -> None:
+        if delay <= 0.1:
+            round_sleeps[turn["n"]] = round_sleeps.get(turn["n"], 0) + 1
+            fake_now["t"] += 2.0  # finish the 1.6s wait loop in 1 tick
+
+    monkeypatch.setattr(cp_mod.asyncio, "sleep", _fake_sleep)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        turn["n"] += 1
+        if turn["n"] == 1:
+            # Pin two crops and request a FRESH valid recall of crop_a -> should bypass wait
+            content = json.dumps({
+                "done": False,
+                "reply": "pin and recall crop_a",
+                "memory_pin_crop": [
+                    {"key": "crop_a", "box": [0, 0, 500, 500], "note": "red"},
+                    {"key": "crop_b", "box": [500, 0, 1000, 500], "note": "green"},
+                ],
+                "memory_recall": ["crop_a"],
+                "steps": [],
+            })
+        elif turn["n"] == 2:
+            # Round 2 ALREADY received crop_a; repeating memory_recall: ["crop_a"] MUST NOT bypass wait
+            content = json.dumps({
+                "done": False,
+                "reply": "repeat crop_a",
+                "memory_recall": ["crop_a"],
+                "steps": [],
+            })
+        elif turn["n"] == 3:
+            # Missing recall key MUST NOT bypass wait
+            content = json.dumps({
+                "done": False,
+                "reply": "missing key",
+                "memory_recall": ["does_not_exist"],
+                "steps": [],
+            })
+        else:
+            content = json.dumps({"done": True, "reply": "done", "steps": []})
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        planner = ChunkPlanner(
+            client,
+            safety=ActionSafetyGuard(review_mode="off"),
+            planner_url="http://mock.local/v1/chat/completions",
+            planner_model="mock-vlm",
+            http_client=http,
+            use_fast_ocr=False,
+            takeover_policy="off",
+            privacy_masking=False,
+            realtime=True,
+            coordinate_grid=False,
+            enable_visual_stream=False,
+        )
+        res = await planner.execute("Test realtime recall throttle", mode="live", max_rounds=5)
+        assert res.ok is True
+        assert res.rounds_executed == 4
+
+    # Round 1 had a fresh valid recall -> bypassed throttle (0 sleeps)
+    assert round_sleeps.get(1, 0) == 0
+    # Round 2 repeated the already-delivered recall key -> throttled (>= 1 sleep)
+    assert round_sleeps.get(2, 0) >= 1
+    # Round 3 requested a missing recall key -> throttled (>= 1 sleep)
+    assert round_sleeps.get(3, 0) >= 1
+
+
+def test_visual_memory_bank_max_items_zero_is_disabled_noop() -> None:
+    quad_jpg = _make_quadrant_jpeg(400, 200)
+    bank = VisualMemoryBank(max_items=0)
+    assert bank.max_items == 0
+    assert len(bank) == 0
+    assert bool(bank) is False
+    assert bank.pin_crop("icon_a", quad_jpg, [0, 0, 500, 500], note="ignored") is None
+    assert len(bank) == 0
+    assert bank.get("icon_a") is None
+    assert bank.delete("icon_a") is False
+    assert bank.select_items() == []
+    assert bank.describe_items() == ""
+    assert bank.compose_recall_sheet() == b""
+
+    # ChunkPlanner honors visual_memory_max_items=0 without clamping to 1
+    client = _FakeClient([quad_jpg])
+    planner = ChunkPlanner(
+        client,
+        safety=ActionSafetyGuard(review_mode="off"),
+        use_fast_ocr=False,
+        takeover_policy="off",
+        privacy_masking=False,
+        visual_memory_max_items=0,
+    )
+    assert planner.visual_memory.max_items == 0
+    planner._apply_memory_updates(
+        {
+            "memory_pin_crop": [{"key": "icon_a", "box": [0, 0, 500, 500], "note": "ignored"}],
+            "memory_recall": ["icon_a"],
+        },
+        source_jpeg=quad_jpg,
+    )
+    assert len(planner.visual_memory) == 0
+    assert planner._pending_visual_recall is None
+    assert planner._prepare_visual_memory_payload() == (b"", "")
 

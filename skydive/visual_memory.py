@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -59,8 +60,25 @@ def _parse_box_norm(box_norm: Any) -> tuple[float, float, float, float] | None:
     return (x1, y1, x2, y2)
 
 
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_text(text: str, max_chars: int) -> str:
+    """Collapse whitespace, strip ASCII control chars (\\x00-\\x1f, \\x7f), and truncate."""
+    cleaned = _CTRL_RE.sub("", " ".join(text.split()))
+    return " ".join(cleaned.split())[:max_chars].strip()
+
+
+def normalize_key(key: Any) -> str:
+    """Normalize a visual memory key: strip ASCII control chars, collapse whitespace, cap at 64 chars."""
+    if not isinstance(key, str):
+        return ""
+    return _sanitize_text(key, 64)
+
+
 def _truncate_label(text: str, max_chars: int) -> str:
-    cleaned = " ".join(str(text or "").split())
+    cleaned = _CTRL_RE.sub("", " ".join(str(text or "").split()))
+    cleaned = " ".join(cleaned.split())
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max(1, max_chars - 3)] + "..."
@@ -83,7 +101,7 @@ class VisualMemoryBank:
     """Bounded FIFO visual episodic memory bank with labeled contact-sheet recall."""
 
     def __init__(self, max_items: int = 12, *, thumb_size: int = 180) -> None:
-        self.max_items = max(1, int(max_items))
+        self.max_items = max(0, int(max_items))
         self.thumb_size = max(32, min(512, int(thumb_size)))
         self._items: OrderedDict[str, VisualMemoryItem] = OrderedDict()
 
@@ -103,15 +121,14 @@ class VisualMemoryBank:
 
     def get(self, key: str) -> VisualMemoryItem | None:
         """Fetch a single pinned item by key."""
-        if not isinstance(key, str):
+        ks = normalize_key(key)
+        if not ks:
             return None
-        return self._items.get(key.strip())
+        return self._items.get(ks)
 
     def delete(self, key: str) -> bool:
         """Remove a pinned item if present; returns True if deleted."""
-        if not isinstance(key, str):
-            return False
-        ks = key.strip()
+        ks = normalize_key(key)
         if not ks:
             return False
         return self._items.pop(ks, None) is not None
@@ -131,9 +148,9 @@ class VisualMemoryBank:
 
         Returns the stored VisualMemoryItem, or None if the key, box, or JPEG is invalid.
         """
-        if Image is None or not isinstance(key, str):
+        if self.max_items <= 0 or Image is None:
             return None
-        ks = key.strip()[:64]
+        ks = normalize_key(key)
         if not ks:
             return None
         if not isinstance(jpeg, (bytes, bytearray)) or not jpeg:
@@ -178,7 +195,7 @@ class VisualMemoryBank:
         except Exception:
             return None
 
-        clean_note = " ".join(str(note or "").split())[:120]
+        clean_note = _sanitize_text(str(note or ""), 120)
         item = VisualMemoryItem(
             key=ks,
             jpeg_bytes=thumb_jpeg,
@@ -197,14 +214,14 @@ class VisualMemoryBank:
 
     def select_items(self, keys: Sequence[str] | None = None) -> list[VisualMemoryItem]:
         """Select all items (when keys is None) or matching items in requested order."""
+        if self.max_items <= 0:
+            return []
         if keys is None:
             return list(self._items.values())
         seen: set[str] = set()
         selected: list[VisualMemoryItem] = []
         for k in keys:
-            if not isinstance(k, str):
-                continue
-            ks = k.strip()
+            ks = normalize_key(k)
             if not ks or ks in seen:
                 continue
             item = self._items.get(ks)
@@ -233,7 +250,7 @@ class VisualMemoryBank:
         max_cols: int = 4,
     ) -> bytes:
         """Render a labeled multi-column contact-sheet JPEG for pinned crops (or b"" if empty)."""
-        if Image is None:
+        if self.max_items <= 0 or Image is None:
             return b""
         selected = self.select_items(keys)
         if not selected:

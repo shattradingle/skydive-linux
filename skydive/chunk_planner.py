@@ -24,7 +24,7 @@ from .planner_transport import VisionTransport, pooled_client
 from .pointing import normalize_pointing_url
 from .safety_guard import ActionSafetyGuard
 from .timing import monotonic_ms
-from .visual_memory import VisualMemoryBank
+from .visual_memory import VisualMemoryBank, normalize_key
 from .visual_stream import VisualEventStream, compose_keyframe_strip
 
 _SUPPORTED_CLI_BRAINS: tuple[str, ...] = ("claude", "codex", "opencode", "agy")
@@ -53,6 +53,80 @@ def _extract_text_from_content(content: Any) -> str:
             if isinstance(p, dict) and p.get("type") == "text"
         ).strip()
     return ""
+
+
+_PRUNED_SCREENSHOT_STUB = "[earlier screenshot omitted to preserve KV prefix cache]"
+_PRUNED_AUX_IMAGE_STUB = "[earlier auxiliary images omitted to preserve KV prefix cache]"
+
+
+def _strip_turn_images(
+    content: list[dict[str, Any]],
+    *,
+    keep_first_image: bool,
+    flatten_text_only: bool = False,
+) -> list[dict[str, Any]] | str:
+    """Strip all or auxiliary image_url parts from a user turn, emitting at most one concise text stub."""
+    kept_first = False
+    stripped_images = 0
+    had_prev_stub = False
+    out_parts: list[dict[str, Any]] = []
+    stub_insert_at: int | None = None
+
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            if keep_first_image and not kept_first:
+                kept_first = True
+                out_parts.append(part)
+            else:
+                stripped_images += 1
+                if stub_insert_at is None:
+                    stub_insert_at = len(out_parts)
+        elif (
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and part.get("text") in (_PRUNED_SCREENSHOT_STUB, _PRUNED_AUX_IMAGE_STUB)
+        ):
+            had_prev_stub = True
+            if stub_insert_at is None:
+                stub_insert_at = len(out_parts)
+        else:
+            out_parts.append(part)
+
+    if stripped_images > 0 or had_prev_stub:
+        stub_txt = _PRUNED_AUX_IMAGE_STUB if (keep_first_image and kept_first) else _PRUNED_SCREENSHOT_STUB
+        pos = stub_insert_at if stub_insert_at is not None else 0
+        out_parts.insert(pos, {"type": "text", "text": stub_txt})
+
+    if flatten_text_only and not (keep_first_image and kept_first):
+        return "\n".join(str(p.get("text") or "") for p in out_parts if isinstance(p, dict))
+    return out_parts
+
+
+def _compact_prefix_history(
+    messages: list[dict[str, Any]],
+    *,
+    max_in_prefix_images: int = 2,
+) -> None:
+    """Compact conv_messages in-place after a turn completes so aged-out/auxiliary base64 JPEGs do not accumulate."""
+    keep_primary = max(0, int(max_in_prefix_images) - 1)
+    img_indices = [
+        idx
+        for idx, msg in enumerate(messages)
+        if msg.get("role") == "user"
+        and isinstance(msg.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in msg["content"])
+    ]
+    keep_set = set(img_indices[-keep_primary:]) if keep_primary > 0 else set()
+    for idx in img_indices:
+        content = messages[idx].get("content")
+        if not isinstance(content, list):
+            continue
+        compacted = _strip_turn_images(
+            content,
+            keep_first_image=(idx in keep_set),
+            flatten_text_only=False,
+        )
+        messages[idx] = {**messages[idx], "content": compacted}
 
 
 def prune_prefix_messages(
@@ -127,23 +201,33 @@ def prune_prefix_messages(
         ):
             img_msg_indices.append(idx)
     keep_set = set(img_msg_indices[-keep:])
+    last_user_idx = max(
+        (i for i, m in enumerate(combined) if m.get("role") == "user"),
+        default=-1,
+    )
     out: list[dict[str, Any]] = []
     for idx, msg in enumerate(combined):
         content = msg.get("content")
-        if idx in keep_set or not isinstance(content, list):
+        if not isinstance(content, list):
             out.append(msg)
             continue
-        new_parts: list[dict[str, Any]] = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "image_url":
-                new_parts.append({"type": "text", "text": "[earlier screenshot omitted to preserve KV prefix cache]"})
-            else:
-                new_parts.append(part)
-        if flatten_text_only:
-            flat_txt = "\n".join(str(p.get("text") or "") for p in new_parts if isinstance(p, dict))
-            out.append({**msg, "content": flat_txt})
-        else:
-            out.append({**msg, "content": new_parts})
+        if idx in keep_set and idx == last_user_idx:
+            out.append(msg)
+            continue
+        if idx in keep_set:
+            pruned_content = _strip_turn_images(
+                content,
+                keep_first_image=True,
+                flatten_text_only=False,
+            )
+            out.append({**msg, "content": pruned_content})
+            continue
+        pruned_content = _strip_turn_images(
+            content,
+            keep_first_image=False,
+            flatten_text_only=flatten_text_only,
+        )
+        out.append({**msg, "content": pruned_content})
     return out
 
 
@@ -249,7 +333,7 @@ Rules:
 - When an object is about to move/shuffle rapidly on screen and you must follow where it lands:
   - If a dynamic challenge reveals/highlights an object and then rapidly moves/shuffles identical objects across one or more rounds (e.g. shell/cup shuffle or moving-target tracking), emit {"kind": "watch_and_track", "click_after": true, "repeat": <rounds>} right after clicking Start (in the SAME chunk!) so System-1 auto-latches every reveal at 60 FPS and tracks all objects until settled without missing fast windows between LLM turns.
   - If you already see the specific target right before motion starts, you may also emit {"kind": "track_object", "target": "@xy:X,Y", "click_after": true}.
-- If a second image (Recent transient screen changes strip, labeled T-X.Xs) is attached, read it carefully — it shows brief flash reveals or overlays that appeared and disappeared while the previous turn was running.
+- Additional images may be attached after Image 1 (the current screen) as labeled in the turn text: a transient screen changes strip (labeled T-X.Xs, showing brief flash reveals/overlays while the previous turn ran) and/or a [Pinned Visual Memory] contact sheet (attached as Image 2, or Image 3 when a transient strip is also attached). Read every attached image carefully.
 - If [NEW SPOKEN INSTRUCTION] appears in the audio transcript, prioritize acting on that new spoken instruction immediately!
 - NEVER click page/app header chrome controls (like Sound on/Muted, Exit, Records, Agent Guide, Help) unless the user goal explicitly asks you to.
 - Use optional "memory_set" (key-value JSON) to store important rules, constraints, route/schedule facts, source data, or explicit arithmetic steps (e.g. summing individual date spans/durations before entering totals) across turns; it stays pinned in [Pinned Working Memory] and is never pruned.
@@ -280,7 +364,7 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
 
 LIVE_PROMPT = """Control the visible desktop in real time. Emit one terse JSON object, no markdown:
 {"steps":[{"kind":"click","target":"visible label or @xy:500,650"}],"memory_set":{"fact":"value"},"done":false}.
-Use the cyan 0..1000 grid. Image 1 is NOW. If Image 2 is attached, it is a numbered timeline strip (#1..#N, T-X.Xs) of recent screen frames; amber [VOICE ONSET] marks the exact frame visible when speech began.
+Use the cyan 0..1000 grid. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
 Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:10) (NEVER for slideshows, grids, drawing, or audio).
@@ -583,6 +667,7 @@ class ChunkPlanner:
         self.working_memory: dict[str, Any] = {}
         self.visual_memory: VisualMemoryBank = VisualMemoryBank(max_items=visual_memory_max_items)
         self._pending_visual_recall: list[str] | None = None
+        self._last_delivered_recall_keys: tuple[str, ...] = ()
         self._last_ungridded_jpeg: bytes = b""
         self._memory_goal: str = ""
         self._seen_audio_lines: set[str] = set()
@@ -626,6 +711,7 @@ class ChunkPlanner:
         self.working_memory.clear()
         self.visual_memory.clear()
         self._pending_visual_recall = None
+        self._last_delivered_recall_keys = ()
         self._last_ungridded_jpeg = b""
         self._memory_goal = ""
         self._seen_audio_lines.clear()
@@ -642,19 +728,20 @@ class ChunkPlanner:
             for k in mem_del:
                 if isinstance(k, bool) or k is None or isinstance(k, (dict, list)):
                     continue
-                ks = str(k).strip()
+                ks = normalize_key(k if isinstance(k, str) else str(k))
                 if ks:
                     self.working_memory.pop(ks, None)
                     self.visual_memory.delete(ks)
         mem_unpin = plan_obj.get("memory_unpin")
         if isinstance(mem_unpin, list):
             for k in mem_unpin:
-                if isinstance(k, str) and k.strip():
-                    self.visual_memory.delete(k)
+                ks = normalize_key(k)
+                if ks:
+                    self.visual_memory.delete(ks)
         mem_set = plan_obj.get("memory_set")
         if isinstance(mem_set, dict):
             for k, v in mem_set.items():
-                ks = str(k).strip()[:64]
+                ks = normalize_key(k if isinstance(k, str) else str(k))
                 if not ks:
                     continue
                 if v is None:
@@ -673,20 +760,36 @@ class ChunkPlanner:
             for entry in pin_crops:
                 if not isinstance(entry, dict):
                     continue
-                key = entry.get("key")
+                ks = normalize_key(entry.get("key"))
+                if not ks:
+                    continue
                 box = entry.get("box")
                 note = entry.get("note", "")
-                if not isinstance(key, str):
-                    continue
                 note_s = note if isinstance(note, str) else ("" if note is None else str(note))
-                self.visual_memory.pin_crop(key, crop_src, box, note=note_s)
+                self.visual_memory.pin_crop(ks, crop_src, box, note=note_s)
 
         raw_recall = plan_obj.get("memory_recall")
-        if isinstance(raw_recall, list):
-            req_keys = [k.strip() for k in raw_recall if isinstance(k, str) and k.strip()]
+        if isinstance(raw_recall, list) and self.visual_memory.max_items > 0:
+            recall_cap = max(12, self.visual_memory.max_items)
+            req_keys: list[str] = []
+            seen_recall: set[str] = set()
+            for k in raw_recall:
+                nk = normalize_key(k)
+                if nk and nk not in seen_recall:
+                    seen_recall.add(nk)
+                    req_keys.append(nk)
+                    if len(req_keys) >= recall_cap:
+                        break
             self._pending_visual_recall = req_keys or None
         else:
             self._pending_visual_recall = None
+
+    def _has_fresh_pending_visual_recall(self) -> bool:
+        """True only when pending recall resolves to pinned items different from the previous turn's sheet."""
+        if not self._pending_visual_recall or not self.visual_memory:
+            return False
+        resolved = tuple(it.key for it in self.visual_memory.select_items(self._pending_visual_recall))
+        return bool(resolved) and resolved != self._last_delivered_recall_keys
 
     def _format_working_memory(self) -> str:
         if not self.working_memory:
@@ -696,12 +799,15 @@ class ChunkPlanner:
     def _prepare_visual_memory_payload(self) -> tuple[bytes, str]:
         """Return (recall_sheet_jpeg, description_lines) for active/requested pinned visual crops."""
         if not self.visual_memory:
+            self._last_delivered_recall_keys = ()
             return b"", ""
         recall_keys = self._pending_visual_recall
+        selected = self.visual_memory.select_items(recall_keys)
         sheet_jpeg = self.visual_memory.compose_recall_sheet(keys=recall_keys)
+        self._last_delivered_recall_keys = tuple(it.key for it in selected) if sheet_jpeg else ()
         all_desc = self.visual_memory.describe_items()
         if recall_keys:
-            matched_keys = [it.key for it in self.visual_memory.select_items(recall_keys)]
+            matched_keys = [it.key for it in selected]
             if matched_keys:
                 header = f"Showing recalled crops: {', '.join(matched_keys)}"
             else:
@@ -918,103 +1024,104 @@ class ChunkPlanner:
         )
         jpeg = draw_coordinate_grid(raw_jpeg) if use_grid else raw_jpeg
         hist_txt = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none)"
-        with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
-            tf.write(jpeg)
-            img_path = tf.name
+        img_path = ""
         strip_path = ""
-        if strip_jpeg:
-            with tempfile.NamedTemporaryFile(prefix="skydive-strip-", suffix=".jpg", delete=False) as sf:
-                sf.write(strip_jpeg)
-                strip_path = sf.name
         recall_path = ""
-        if recall_jpeg:
-            with tempfile.NamedTemporaryFile(prefix="skydive-recall-", suffix=".jpg", delete=False) as rf:
-                rf.write(recall_jpeg)
-                recall_path = rf.name
-        mem_txt = self._format_working_memory()
-        parts = [
-            (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT,
-            f"Screen screenshot path: {img_path}",
-            f"Mode: {mode}\nGoal: {goal}",
-            f"Previous rounds:\n{hist_txt}",
-        ]
-        if mem_txt:
-            parts.append(mem_txt)
-        if visual_mem_txt:
-            if recall_path:
-                parts.append(f"[Pinned Visual Memory] (contact sheet path: {recall_path}):\n{visual_mem_txt}")
-            else:
-                parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
-        if strip_path:
-            parts.append(
-                f"Recent transient screen changes strip path: {strip_path}\n"
-                "(Shows brief flash reveals/overlays captured T-X.Xs before the current screen while the previous turn ran.)"
-            )
-        if digest:
-            parts.append(f"Structured UI digest:\n{digest}")
-        if reflection_hint:
-            parts.append(f"Reflection note: {reflection_hint}")
-        parts.append("Inspect the screenshot if supported and return ONLY the JSON object.")
-        prompt = "\n\n".join(parts)
-        fallback_cmd: list[str] | None = None
-        if cli_name == "claude":
-            cmd = [cli_path, "-p", prompt, "--output-format", "text"]
-        elif cli_name == "codex":
-            img_args = ["-i", img_path]
-            if strip_path:
-                img_args += ["-i", strip_path]
-            if recall_path:
-                img_args += ["-i", recall_path]
-            fallback_cmd = [
-                cli_path,
-                "exec",
-                "--skip-git-repo-check",
-                "--ephemeral",
-                "-s",
-                "read-only",
-                *img_args,
-                "--",
-                prompt,
-            ]
-            cmd = [
-                cli_path,
-                "exec",
-                "--skip-git-repo-check",
-                "--ephemeral",
-                "-s",
-                "read-only",
-                *img_args,
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--effort",
-                "low",
-                "--no-read-memories",
-                "--no-subagents",
-                "--disable",
-                "hooks",
-                "--web-search",
-                "disabled",
-                "-C",
-                str(Path(img_path).parent),
-                "--",
-                prompt,
-            ]
-        elif cli_name == "agy":
-            cmd = [
-                cli_path,
-                "-p",
-                prompt,
-                "--output-format",
-                "text",
-                "--effort",
-                "low",
-                "--disable-slash-commands",
-                "--add-dir",
-                str(Path(img_path).parent),
-            ]
-        else:
-            cmd = [cli_path, "run", prompt]
         try:
+            with tempfile.NamedTemporaryFile(prefix="skydive-plan-", suffix=".jpg", delete=False) as tf:
+                img_path = tf.name
+                tf.write(jpeg)
+            if strip_jpeg:
+                with tempfile.NamedTemporaryFile(prefix="skydive-strip-", suffix=".jpg", delete=False) as sf:
+                    strip_path = sf.name
+                    sf.write(strip_jpeg)
+            if recall_jpeg:
+                with tempfile.NamedTemporaryFile(prefix="skydive-recall-", suffix=".jpg", delete=False) as rf:
+                    recall_path = rf.name
+                    rf.write(recall_jpeg)
+            mem_txt = self._format_working_memory()
+            parts = [
+                (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT,
+                f"Screen screenshot path: {img_path}",
+                f"Mode: {mode}\nGoal: {goal}",
+                f"Previous rounds:\n{hist_txt}",
+            ]
+            if mem_txt:
+                parts.append(mem_txt)
+            if visual_mem_txt:
+                if recall_path:
+                    parts.append(f"[Pinned Visual Memory] (contact sheet path: {recall_path}):\n{visual_mem_txt}")
+                else:
+                    parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
+            if strip_path:
+                parts.append(
+                    f"Recent transient screen changes strip path: {strip_path}\n"
+                    "(Shows brief flash reveals/overlays captured T-X.Xs before the current screen while the previous turn ran.)"
+                )
+            if digest:
+                parts.append(f"Structured UI digest:\n{digest}")
+            if reflection_hint:
+                parts.append(f"Reflection note: {reflection_hint}")
+            parts.append("Inspect the screenshot if supported and return ONLY the JSON object.")
+            prompt = "\n\n".join(parts)
+            fallback_cmd: list[str] | None = None
+            if cli_name == "claude":
+                cmd = [cli_path, "-p", prompt, "--output-format", "text"]
+            elif cli_name == "codex":
+                img_args = ["-i", img_path]
+                if strip_path:
+                    img_args += ["-i", strip_path]
+                if recall_path:
+                    img_args += ["-i", recall_path]
+                fallback_cmd = [
+                    cli_path,
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "-s",
+                    "read-only",
+                    *img_args,
+                    "--",
+                    prompt,
+                ]
+                cmd = [
+                    cli_path,
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "-s",
+                    "read-only",
+                    *img_args,
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--effort",
+                    "low",
+                    "--no-read-memories",
+                    "--no-subagents",
+                    "--disable",
+                    "hooks",
+                    "--web-search",
+                    "disabled",
+                    "-C",
+                    str(Path(img_path).parent),
+                    "--",
+                    prompt,
+                ]
+            elif cli_name == "agy":
+                cmd = [
+                    cli_path,
+                    "-p",
+                    prompt,
+                    "--output-format",
+                    "text",
+                    "--effort",
+                    "low",
+                    "--disable-slash-commands",
+                    "--add-dir",
+                    str(Path(img_path).parent),
+                ]
+            else:
+                cmd = [cli_path, "run", prompt]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -1042,14 +1149,10 @@ class ChunkPlanner:
         except Exception as exc:
             return None, f"cli_planner_error:{cli_name}:{type(exc).__name__}:{exc}", bool(strip_jpeg)
         finally:
-            with contextlib.suppress(OSError):
-                os.unlink(img_path)
-            if strip_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(strip_path)
-            if recall_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(recall_path)
+            for p in (img_path, strip_path, recall_path):
+                if p:
+                    with contextlib.suppress(OSError):
+                        os.unlink(p)
 
     async def _plan_chunk_with_llm(
         self,
@@ -1306,6 +1409,7 @@ class ChunkPlanner:
                     if use_prefix and messages is not None:
                         messages.append({"role": "assistant", "content": raw})
                         appended_user = False
+                        _compact_prefix_history(messages, max_in_prefix_images=self.max_in_prefix_images)
                     return parsed, "", "chunk_planner", total_ptoks, total_ctoks, bool(strip_jpeg)
                 # Resilient 1-retry repair on malformed JSON (MiniSkydive #95)
                 if attempt == 0:
@@ -1619,7 +1723,7 @@ class ChunkPlanner:
                         guide_arrows=g_arrows,
                     )
 
-                if not steps and self.realtime and not bool(plan_obj.get("done")) and not self._pending_visual_recall:
+                if not steps and self.realtime and not bool(plan_obj.get("done")) and not self._has_fresh_pending_visual_recall():
                     # Event-driven wait on no-op turns: avoid tight-loop API polling during slideshows/transitions.
                     base_vis = self._visual_stream.events_recorded if self._visual_stream is not None else 0
                     base_aud = (
@@ -1786,6 +1890,7 @@ class ChunkPlanner:
                 effect_warnings=all_warnings,
             )
         finally:
+            self._last_ungridded_jpeg = b""
             if self._visual_stream is not None:
                 with contextlib.suppress(Exception):
                     await self._visual_stream.stop()
