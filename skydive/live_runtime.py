@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,53 @@ from .timing import monotonic_ms
 __all__ = ["InterruptReceipt", "LiveMotorController"]
 
 _log = logging.getLogger(__name__)
+
+_CLIENT_START_LOCKS: weakref.WeakKeyDictionary[Any, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _client_needs_start(client: Any) -> bool:
+    if client is None or not hasattr(client, "proc"):
+        return False
+    proc = getattr(client, "proc", None)
+    return proc is None or getattr(proc, "returncode", None) is not None
+
+
+def _get_client_start_lock(client: Any) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    try:
+        entry = _CLIENT_START_LOCKS.get(client)
+        if entry is not None and entry[0] is loop:
+            return entry[1]
+        lock = asyncio.Lock()
+        _CLIENT_START_LOCKS[client] = (loop, lock)
+        return lock
+    except TypeError:
+        entry = getattr(client, "_skydive_client_start_lock", None)
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] is loop:
+            return entry[1]
+        lock = asyncio.Lock()
+        with contextlib.suppress(AttributeError, TypeError):
+            client._skydive_client_start_lock = (loop, lock)
+        return lock
+
+
+async def _ensure_client_ready(client: Any) -> bool:
+    """Idempotently restart a terminated Wayland client helper, serialized per client."""
+    if not _client_needs_start(client):
+        return False
+    start_fn = getattr(client, "start", None)
+    if not callable(start_fn):
+        return False
+    lock = _get_client_start_lock(client)
+    async with lock:
+        if not _client_needs_start(client):
+            return False
+        res = start_fn()
+        if inspect.isawaitable(res):
+            await res
+        return True
 
 
 @dataclass(frozen=True)
@@ -198,19 +246,10 @@ class LiveMotorController:
         return rel_status
 
     async def _ensure_client_ready_locked(self) -> None:
-        """Restart a terminated NativeWaylandClient helper before launching a replacement job."""
+        """Restart a terminated NativeWaylandClient helper when controller is still open."""
         if self._closed:
             return
-        client = getattr(self.actor, "client", None)
-        if client is None or not hasattr(client, "proc"):
-            return
-        proc = getattr(client, "proc", None)
-        if proc is None or getattr(proc, "returncode", None) is not None:
-            start_fn = getattr(client, "start", None)
-            if callable(start_fn):
-                res = start_fn()
-                if inspect.isawaitable(res):
-                    await res
+        await _ensure_client_ready(getattr(self.actor, "client", None))
 
     def _cancel_task_once(
         self,
@@ -303,6 +342,9 @@ class LiveMotorController:
         error_msg: str | None = None
         cancelled = False
         try:
+            if cancel_state.cancelled:
+                cancelled = True
+                return None
             result = await self.actor.run_chunk(steps)
             return result
         except asyncio.CancelledError:
@@ -516,7 +558,13 @@ class LiveMotorController:
     async def interrupt(self, reason: str = "interrupt") -> InterruptReceipt:
         """Cancel any active motor job, await its release barrier, and return an InterruptReceipt."""
         async with self._transition_lock:
-            return await self._cancel_and_release_locked(reason=reason)
+            receipt = await self._cancel_and_release_locked(reason=reason)
+            if not self._closed:
+                try:
+                    await self._ensure_client_ready_locked()
+                except Exception as exc:
+                    _log.warning("LiveMotorController client recovery after interrupt failed: %s", exc)
+            return receipt
 
     async def wait_current(self, timeout: float | None = None) -> ActorRunResult | None:
         """Await completion of the currently active motor task (if any)."""

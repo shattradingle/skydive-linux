@@ -13,8 +13,8 @@ import pytest
 from PIL import Image, ImageDraw
 
 from skydive.fast_actor import ActorRunResult, ActorStep, FastActor
-from skydive.live_runtime import InterruptReceipt, LiveMotorController
-from skydive.native_client import RawFrame
+from skydive.live_runtime import InterruptReceipt, LiveMotorController, _ensure_client_ready
+from skydive.native_client import NativeWaylandClient, RawFrame
 
 
 def _make_rgb(width: int = 240, height: int = 160, cx: int = 120, cy: int = 80) -> np.ndarray:
@@ -1091,3 +1091,111 @@ async def test_press_chord_finally_releases_all_modifiers_best_effort_and_rerais
     assert mod_calls[-1] == 0
     # Main key ('c') + BOTH modifiers (shift, ctrl) must all have been attempted for release!
     assert len(released_keys) == 3
+
+
+@pytest.mark.asyncio
+async def test_pre_start_cancellation_race_executes_zero_inputs_for_replaced_job():
+    """Back-to-back submit(steps1) then submit(steps2, replace=True) before T1 ticks executes 0 inputs for steps1."""
+    seat = _InstrumentedSeat(frame_delay_s=0.002)
+    actor = FastActor(seat)
+    run_chunk_calls: list[list[str]] = []
+    orig_run_chunk = actor.run_chunk
+
+    async def _spied_run_chunk(steps: list[ActorStep]) -> ActorRunResult:
+        run_chunk_calls.append([f"{s.kind}:{s.target or s.keys}" for s in steps])
+        return await orig_run_chunk(steps)
+
+    actor.run_chunk = _spied_run_chunk  # type: ignore[method-assign]
+    ctrl = LiveMotorController(actor)
+
+    steps1 = [
+        ActorStep("hold_key", keys="a", hold_ms=1000.0),
+        ActorStep("click", target="@xy:100,100"),
+    ]
+    steps2 = [ActorStep("click", target="@xy:900,800")]
+
+    # Back-to-back submits with ZERO event-loop yields between them so T1 has not ticked yet
+    j1 = await ctrl.submit(steps1, replace=True)
+    j2 = await ctrl.submit(steps2, replace=True, reason="immediate_replace")
+    assert j1 != j2
+
+    res2 = await ctrl.wait_current(timeout=2.0)
+    assert res2 is not None and res2.ok
+
+    # steps1 MUST NEVER have entered FastActor.run_chunk() and MUST have emitted 0 OS inputs
+    assert run_chunk_calls == [["click:@xy:900,800"]]
+    assert not any(ev[1] == "key" for ev in seat.events), f"Replaced job leaked key events: {seat.events}"
+    moves = [ev[2] for ev in seat.events if ev[1] == "move_abs"]
+    assert moves, "Expected steps2 click move_abs"
+    assert all(abs(x - 216) <= 2 and abs(y - 128) <= 2 for x, y in moves), f"Unexpected move targets: {moves}"
+    assert [ev[2] for ev in seat.events if ev[1] == "button"] == [("left", True), ("left", False)]
+    assert seat.total_held_buttons() == 0
+    assert seat.total_held_keys() == 0
+    assert ctrl.active_state()["completed_count"] == 1
+    assert ctrl.active_state()["interrupt_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupt_recovers_aborted_wayland_client_and_serializes_concurrent_start(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """interrupt() auto-restarts aborted Wayland client, _ensure_client_ready serializes start, and start() is idempotent."""
+    # Part A: Forced cancel mid-key I/O during interrupt() (not submit()) auto-restarts client via start()
+    seat = _NativeWaylandMockSeat(frame_delay_s=0.004, key_down_delay_s=0.08)
+    ctrl = LiveMotorController(FastActor(seat), cooperative_grace_s=0.005, release_timeout_s=0.1)
+
+    await ctrl.submit([ActorStep("type_text", text="ABCDEF", instant_paste=False)], replace=True)
+    await asyncio.wait_for(seat.first_key_down.wait(), timeout=1.0)
+
+    receipt = await ctrl.interrupt("stop_mid_key")
+    assert receipt.interrupted is True
+    assert receipt.released is True
+    assert seat.abort_proc_calls == 1
+    assert seat.start_calls == 1
+    assert seat.proc is not None
+    # Client is immediately usable after interrupt()
+    frame = await seat.capture_raw(scale=1.0)
+    assert frame.width == seat.width
+
+    # Part B: Concurrent _ensure_client_ready(client) calls serialize through per-client lock (single start())
+    slow_start_calls = 0
+
+    class _SlowStartSeat(_NativeWaylandMockSeat):
+        async def start(self) -> dict[str, Any]:
+            nonlocal slow_start_calls
+            slow_start_calls += 1
+            await asyncio.sleep(0.02)
+            return await super().start()
+
+    slow_seat = _SlowStartSeat()
+    slow_seat.proc = None
+    results = await asyncio.gather(
+        _ensure_client_ready(slow_seat),
+        _ensure_client_ready(slow_seat),
+        _ensure_client_ready(slow_seat),
+    )
+    assert slow_start_calls == 1
+    assert results.count(True) == 1
+    assert slow_seat.proc is not None
+
+    # Part C: Real NativeWaylandClient.start() serializes concurrent calls without double-spawning subprocess
+    spawn_calls = 0
+
+    async def _fake_exec(*args: Any, **kwargs: Any) -> Any:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        await asyncio.sleep(0.015)
+        return SimpleNamespace(returncode=None, pid=5000 + spawn_calls, stderr=None, stdin=None, stdout=None)
+
+    wl = NativeWaylandClient(binary_path="/bin/true", env={"WAYLAND_DISPLAY": "wayland-test"})
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _fake_ping() -> dict[str, Any]:
+        return {"ok": True, "w": 1280, "h": 720, "has_screencopy": True, "has_pointer": True, "has_keyboard": True}
+
+    wl.ping = _fake_ping  # type: ignore[method-assign]
+    r_a, r_b = await asyncio.gather(wl.start(), wl.start())
+    assert spawn_calls == 1
+    assert r_a["ok"] is True and r_b["ok"] is True
+    assert wl.proc is not None
+    await ctrl.close()

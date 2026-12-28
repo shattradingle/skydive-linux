@@ -27,7 +27,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 from .chunk_planner import _parse_steps_list
 from .fast_actor import FastActor
-from .live_runtime import LiveMotorController
+from .live_runtime import LiveMotorController, _ensure_client_ready
 from .safety_guard import ActionSafetyGuard
 from .timing import monotonic_ms, monotonic_s
 from .visual_memory import VisualMemoryBank, normalize_key
@@ -1262,6 +1262,7 @@ class LiveOmniSession:
         self._cancelled_call_ids: set[str] = set()
         self._active_ws: Any = None
         self._ws_send_lock = asyncio.Lock()
+        self._closed: bool = False
 
     def abort(self) -> None:
         """Request immediate session termination and motor cleanup."""
@@ -1269,6 +1270,7 @@ class LiveOmniSession:
 
     async def close(self) -> None:
         """Close resources owned by this session (closes internally created motor controller)."""
+        self._closed = True
         if self._owns_motor:
             with contextlib.suppress(Exception):
                 await self.motor.close("session_close")
@@ -1301,6 +1303,7 @@ class LiveOmniSession:
         overlay = getattr(self.actor, "overlay", None)
         ctx = overlay.self_masked() if overlay is not None else contextlib.nullcontext()
         client = self.actor.client
+        await _ensure_client_ready(client)
         raw_rgb: Any | None = None
         raw_jpeg = b""
         mask_region: tuple[int, int, int, int] | None = eff_region
@@ -1845,8 +1848,12 @@ class LiveOmniSession:
                     raise
                 except Exception as exc:
                     _log.warning("Live video capture error: %s", self._scrub(str(exc)))
-                    await asyncio.sleep(poll_iv)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(conn_stop.wait(), timeout=poll_iv)
                     continue
+
+                if conn_stop.is_set() or self._abort_event.is_set() or session_stop.is_set():
+                    return
 
                 now = monotonic_s()
                 delta = _compute_motion_delta(prev_small, cur_small)
@@ -1930,20 +1937,27 @@ class LiveOmniSession:
                     wt.cancel()
             await asyncio.gather(*wait_tasks, return_exceptions=True)
 
-            # Cancel pumps, reader, tool worker, and any in-flight tool tasks cleanly
+            # Cooperatively drain video_task first so in-flight capture_raw() completes cleanly
+            # instead of triggering NativeWaylandClient._abort_proc() on CancelledError.
             conn_stop.set()
+            if not video_task.done():
+                await asyncio.wait({video_task}, timeout=0.5)
             to_cancel: list[asyncio.Task[Any]] = [
-                video_task,
                 reader_task,
                 tool_worker_task,
                 *list(tracked_tasks),
             ]
+            if not video_task.done():
+                to_cancel.insert(0, video_task)
             if audio_task is not None:
                 to_cancel.append(audio_task)
             for t in to_cancel:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*to_cancel, return_exceptions=True)
+            if video_task.done() and not video_task.cancelled():
+                with contextlib.suppress(BaseException):
+                    video_task.exception()
 
         if self._done:
             return ("done", None, 1000, False)
@@ -2253,6 +2267,9 @@ class LiveOmniSession:
                         unsub(pcm_cb)
             with contextlib.suppress(Exception):
                 await self.motor.interrupt("session_finally")
+            if not self._closed and not self.motor.active_state().get("closed"):
+                with contextlib.suppress(Exception):
+                    await _ensure_client_ready(getattr(self.actor, "client", None))
             if self._active_ws is not None:
                 await _close_ws_bounded(self._active_ws, timeout=1.0)
                 self._active_ws = None

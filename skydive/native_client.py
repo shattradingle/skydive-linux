@@ -139,6 +139,7 @@ class NativeWaylandClient:
         self.env: dict[str, str] | None = dict(env) if env is not None else None
         self.proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
         self.width: int = 1920
         self.height: int = 1080
         self.buf_width: int = 1920
@@ -249,36 +250,37 @@ class NativeWaylandClient:
         return True, ""
 
     async def start(self) -> dict[str, Any]:
-        if self.proc and self.proc.returncode is None:
-            return await self.ping()
-        if not self.binary_path.exists():
-            raise FileNotFoundError(
-                f"skydive_wl binary not found at {self.binary_path} "
-                "(build with `make -C native` or set SKYDIVE_WL_BIN)"
+        async with self._start_lock:
+            if self.proc is not None and self.proc.returncode is None:
+                return await self.ping()
+            if not self.binary_path.exists():
+                raise FileNotFoundError(
+                    f"skydive_wl binary not found at {self.binary_path} "
+                    "(build with `make -C native` or set SKYDIVE_WL_BIN)"
+                )
+            active_env = self.env if self.env is not None else os.environ
+            if not active_env.get("WAYLAND_DISPLAY"):
+                raise RuntimeError("no_wayland_display: WAYLAND_DISPLAY is not set")
+            self._stderr_lines.clear()
+            self._cap_raw_unsupported = False
+            self._last_raw_shm = None
+            await self._stop_stderr_drain()
+            self.proc = await asyncio.create_subprocess_exec(
+                str(self.binary_path),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self.env,
+                limit=16 * 1024 * 1024,
             )
-        active_env = self.env if self.env is not None else os.environ
-        if not active_env.get("WAYLAND_DISPLAY"):
-            raise RuntimeError("no_wayland_display: WAYLAND_DISPLAY is not set")
-        self._stderr_lines.clear()
-        self._cap_raw_unsupported = False
-        self._last_raw_shm = None
-        await self._stop_stderr_drain()
-        self.proc = await asyncio.create_subprocess_exec(
-            str(self.binary_path),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self.env,
-            limit=16 * 1024 * 1024,
-        )
-        if self.proc.stderr is not None:
-            self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
-        info = await self.ping()
-        self._apply_geometry_header(info, initial=True)
-        self.has_screencopy = bool(info.get("has_screencopy"))
-        self.has_pointer = bool(info.get("has_pointer"))
-        self.has_keyboard = bool(info.get("has_keyboard"))
-        return info
+            if self.proc.stderr is not None:
+                self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
+            info = await self.ping()
+            self._apply_geometry_header(info, initial=True)
+            self.has_screencopy = bool(info.get("has_screencopy"))
+            self.has_pointer = bool(info.get("has_pointer"))
+            self.has_keyboard = bool(info.get("has_keyboard"))
+            return info
 
     def _unlink_raw_shm(self, pid: int | None = None) -> None:
         candidates: set[str] = set()

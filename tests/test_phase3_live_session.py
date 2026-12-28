@@ -30,6 +30,7 @@ from skydive.live_session import (
     OpenAIRealtimeAdapter,
 )
 from skydive.native_client import RawFrame
+from skydive.overlay import OverlayClient
 from skydive.visual_memory import VisualMemoryBank
 
 
@@ -1841,3 +1842,250 @@ async def test_max_duration_respected_against_hanging_close_and_releases_motor_f
     assert min(release_times) <= ws_close_started_at[0], (
         f"Motor release ({min(release_times):.4f}) happened AFTER ws.close() ({ws_close_started_at[0]:.4f})"
     )
+
+
+class _NativeWaylandLiveSeat(_InstrumentedSeat):
+    """NativeWaylandClient-faithful mock: aborts proc=None on CancelledError during capture_raw/key."""
+
+    def __init__(self, *, frame_delay_s: float = 0.03, key_down_delay_s: float = 0.0) -> None:
+        super().__init__(frame_delay_s=frame_delay_s, with_release_all=True)
+        self.proc: Any = SimpleNamespace(returncode=None, pid=2001)
+        self.start_calls: int = 0
+        self.abort_proc_calls: int = 0
+        self.key_down_delay_s: float = key_down_delay_s
+        self.in_capture_raw = asyncio.Event()
+        self.first_key_down = asyncio.Event()
+
+    async def start(self) -> dict[str, Any]:
+        self.start_calls += 1
+        self.proc = SimpleNamespace(returncode=None, pid=2001 + self.start_calls)
+        return {"ok": True}
+
+    def _abort_proc(self) -> None:
+        self.abort_proc_calls += 1
+        self.proc = None
+        for b in list(self.held_buttons):
+            self.held_buttons[b] = 0
+        for k in list(self.held_keys):
+            self.held_keys[k] = 0
+        self.held_mods = 0
+
+    def _require_proc(self) -> None:
+        if self.proc is None or getattr(self.proc, "returncode", None) is not None:
+            raise RuntimeError("skydive_wl process is not running")
+
+    async def capture_raw(self, scale: float = 1.0) -> RawFrame:
+        self._require_proc()
+        self.in_capture_raw.set()
+        try:
+            return await super().capture_raw(scale=scale)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def move_abs(self, x: int, y: int) -> None:
+        self._require_proc()
+        await super().move_abs(x, y)
+
+    async def button(self, name: str, down: bool) -> None:
+        self._require_proc()
+        await super().button(name, down)
+
+    async def key(self, code: int, down: bool) -> None:
+        self._require_proc()
+        try:
+            await super().key(code, down)
+            if down:
+                self.first_key_down.set()
+                if self.key_down_delay_s > 0.0:
+                    await asyncio.sleep(self.key_down_delay_s)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def modifiers(self, mask: int) -> None:
+        self._require_proc()
+        await super().modifiers(mask)
+
+
+@pytest.mark.asyncio
+async def test_wayland_client_survives_goaway_reconnect_done_and_recovers_after_interrupt():
+    """Cooperative video_task drain preserves proc on goAway/done; mid-key cancel auto-recovers & survives for reuse."""
+    seat = _NativeWaylandLiveSeat(frame_delay_s=0.035, key_down_delay_s=0.09)
+    actor = FastActor(seat)
+    motor = LiveMotorController(actor, cooperative_grace_s=0.005, release_timeout_s=0.12)
+    conn_num = 0
+    conn2_frames_before_stop = 0
+    conn2_frames_after_stop = 0
+    stop_done_flag = False
+    tool_resps: dict[str, dict[str, Any]] = {}
+
+    async def _handler(ws: Any) -> None:
+        nonlocal conn_num, conn2_frames_before_stop, conn2_frames_after_stop, stop_done_flag
+        conn_num += 1
+        cur_conn = conn_num
+        await asyncio.wait_for(ws.recv(), timeout=2.0)  # setup
+        await ws.send(json.dumps({"setupComplete": {}}))
+
+        got_first_frame = asyncio.Event()
+        got_post_stop_frame = asyncio.Event()
+        resp_evs: dict[str, asyncio.Event] = {}
+
+        async def _reader() -> None:
+            nonlocal conn2_frames_before_stop, conn2_frames_after_stop
+            async for raw in ws:
+                msg = json.loads(raw)
+                if "realtimeInput" in msg and "video" in msg["realtimeInput"]:
+                    got_first_frame.set()
+                    if cur_conn == 2:
+                        if stop_done_flag:
+                            conn2_frames_after_stop += 1
+                            got_post_stop_frame.set()
+                        else:
+                            conn2_frames_before_stop += 1
+                elif "toolResponse" in msg:
+                    for fr in msg["toolResponse"].get("functionResponses", []):
+                        cid = str(fr.get("id") or "")
+                        tool_resps[cid] = fr["response"]
+                        if cid in resp_evs:
+                            resp_evs[cid].set()
+
+        rt = asyncio.create_task(_reader())
+        try:
+            await asyncio.wait_for(got_first_frame.wait(), timeout=2.0)
+            if cur_conn == 1:
+                # Wait until capture_raw() is actively in-flight, then trigger goAway reconnect
+                seat.in_capture_raw.clear()
+                await asyncio.wait_for(seat.in_capture_raw.wait(), timeout=2.0)
+                await ws.send(json.dumps({"goAway": {"timeLeft": "0s"}}))
+                await asyncio.sleep(0.1)
+                return
+
+            # Connection 2: start slow type_text, then stop_current_action to force mid-key proc abort
+            async def _call(cid: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+                resp_evs[cid] = asyncio.Event()
+                await ws.send(
+                    json.dumps({"toolCall": {"functionCalls": [{"id": cid, "name": name, "args": args}]}})
+                )
+                await asyncio.wait_for(resp_evs[cid].wait(), timeout=2.0)
+                return tool_resps[cid]
+
+            r_act = await _call(
+                "c-type",
+                "act",
+                {"steps": [{"kind": "type_text", "text": "XYZ", "instant_paste": False}], "replace": True},
+            )
+            assert r_act["ok"] is True
+            await asyncio.wait_for(seat.first_key_down.wait(), timeout=1.0)
+
+            r_stop = await _call("c-stop", "stop_current_action", {"reason": "barge_stop"})
+            assert r_stop["ok"] is True and r_stop["interrupted"] is True
+            stop_done_flag = True
+
+            # Verify video pump continues streaming frames AFTER proc was killed & auto-recovered!
+            await asyncio.wait_for(got_post_stop_frame.wait(), timeout=2.0)
+
+            # Wait until capture_raw() is actively in-flight again, then call done
+            seat.in_capture_raw.clear()
+            await asyncio.wait_for(seat.in_capture_raw.wait(), timeout=2.0)
+            r_done = await _call("c-done", "done", {"summary": "survived goAway, stop recovery, and done"})
+            assert r_done["ok"] is True and r_done["done"] is True
+        finally:
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
+
+    async with websockets.serve(_handler, "127.0.0.1", 0) as server:
+        cfg = LiveOmniConfig(
+            protocol="gemini_live",
+            url=_server_url(server),
+            fps_static=12.0,
+            fps_active=12.0,
+            max_reconnects=2,
+            reconnect_backoff_s=0.05,
+            max_duration_s=10.0,
+        )
+        session = LiveOmniSession(actor, cfg, motor=motor)
+        res = await session.run("Verify Wayland survival and recovery")
+
+    assert res.ok is True and res.done is True
+    assert res.reconnects == 1
+    assert conn2_frames_before_stop >= 1
+    assert conn2_frames_after_stop >= 1
+    # Exactly 1 abort_proc from forced mid-key stop_current_action; ZERO aborts from goAway or done!
+    assert seat.abort_proc_calls == 1
+    assert seat.start_calls == 1
+    assert seat.proc is not None
+
+    # Caller/MCP reuse after session.run() succeeds immediately without manual restart
+    reuse_frame = await seat.capture_raw(scale=1.0)
+    assert reuse_frame.width == seat.width
+    reuse_res = await actor.run_chunk([ActorStep("click", target="@xy:500,500")])
+    assert reuse_res.ok is True
+    await motor.close("test_done")
+
+
+@pytest.mark.asyncio
+async def test_overlay_client_self_masked_concurrent_refcounting_and_explicit_hide_show():
+    """Concurrent overlay.self_masked() refcounts HIDE (0->1) and SHOW (1->0) and stays consistent with hide/show."""
+    oc = OverlayClient(binary="/nonexistent")
+    oc._proc = SimpleNamespace(returncode=None)  # type: ignore[assignment]
+    sent: list[tuple[str, bool]] = []
+
+    async def _fake_send(cmd: str, *, wait_ack: bool = False) -> None:
+        await asyncio.sleep(0.01)
+        sent.append((cmd, wait_ack))
+
+    oc._send = _fake_send  # type: ignore[method-assign]
+
+    a_inside = asyncio.Event()
+    b_inside = asyncio.Event()
+    a_can_exit = asyncio.Event()
+    b_can_exit = asyncio.Event()
+
+    async def _task_a() -> None:
+        async with oc.self_masked():
+            a_inside.set()
+            await a_can_exit.wait()
+
+    async def _task_b() -> None:
+        async with oc.self_masked():
+            b_inside.set()
+            await b_can_exit.wait()
+
+    # Launch both tasks simultaneously to exercise both concurrent enter and staggered exit
+    ta = asyncio.create_task(_task_a())
+    tb = asyncio.create_task(_task_b())
+    await asyncio.wait_for(asyncio.gather(a_inside.wait(), b_inside.wait()), timeout=1.0)
+
+    # HIDE must have been sent exactly ONCE on 0 -> 1 transition
+    assert sent == [("HIDE", True)]
+    assert oc._mask_depth == 2
+    assert oc._hidden is True
+
+    # Task A exits while Task B is still inside -> overlay MUST stay hidden (no SHOW yet)
+    a_can_exit.set()
+    await asyncio.wait_for(ta, timeout=1.0)
+    assert sent == [("HIDE", True)]
+    assert oc._mask_depth == 1
+    assert oc._hidden is True
+
+    # Task B exits -> 1 -> 0 transition sends SHOW exactly ONCE
+    b_can_exit.set()
+    await asyncio.wait_for(tb, timeout=1.0)
+    assert sent == [("HIDE", True), ("SHOW", True)]
+    assert oc._mask_depth == 0
+    assert oc._hidden is False
+
+    # Explicit hide() + self_masked() keeps overlay hidden until explicit show()
+    sent.clear()
+    await oc.hide()
+    assert sent == [("HIDE", True)]
+    async with oc.self_masked():
+        assert sent == [("HIDE", True)]
+        assert oc._mask_depth == 1
+    assert sent == [("HIDE", True)]  # still explicitly hidden
+    assert oc._mask_depth == 0
+    assert oc._hidden is True
+    await oc.show()
+    assert sent == [("HIDE", True), ("SHOW", True)]
+    assert oc._hidden is False

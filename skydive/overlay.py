@@ -31,7 +31,10 @@ class OverlayClient:
         self.env = dict(env) if env is not None else dict(os.environ)
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._mask_lock = asyncio.Lock()
         self._hidden = False
+        self._explicit_hidden = False
+        self._mask_depth: int = 0
         self.width = 1920
         self.height = 1080
 
@@ -65,6 +68,8 @@ class OverlayClient:
         if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
             self.width, self.height = int(parts[1]), int(parts[2])
         self._hidden = False
+        self._explicit_hidden = False
+        self._mask_depth = 0
         return True
 
     async def _send(self, cmd: str, *, wait_ack: bool = False) -> None:
@@ -128,14 +133,18 @@ class OverlayClient:
 
     async def hide(self) -> None:
         """Self-mask the overlay before screen capture so the VLM never sees its own annotations."""
-        if not self._hidden:
-            await self._send("HIDE", wait_ack=True)
-            self._hidden = True
+        async with self._mask_lock:
+            self._explicit_hidden = True
+            if not self._hidden:
+                await self._send("HIDE", wait_ack=True)
+                self._hidden = True
 
     async def show(self) -> None:
-        if self._hidden:
-            await self._send("SHOW", wait_ack=True)
-            self._hidden = False
+        async with self._mask_lock:
+            self._explicit_hidden = False
+            if self._mask_depth == 0 and self._hidden:
+                await self._send("SHOW", wait_ack=True)
+                self._hidden = False
 
     async def clear(self) -> None:
         await self._send("CLEAR")
@@ -143,18 +152,30 @@ class OverlayClient:
     @contextlib.asynccontextmanager
     async def self_masked(self) -> AsyncIterator[None]:
         """Context manager guaranteeing the overlay is hidden during capture and restored after."""
-        was_running = self.running
-        if was_running:
-            await self.hide()
+        acquired = False
+        async with self._mask_lock:
+            if self.running:
+                if self._mask_depth == 0 and not self._hidden:
+                    await self._send("HIDE", wait_ack=True)
+                    self._hidden = True
+                self._mask_depth += 1
+                acquired = True
         try:
             yield
         finally:
-            if was_running:
-                await self.show()
+            if acquired:
+                async with self._mask_lock:
+                    self._mask_depth = max(0, self._mask_depth - 1)
+                    if self._mask_depth == 0 and not self._explicit_hidden and self._hidden:
+                        await self._send("SHOW", wait_ack=True)
+                        self._hidden = False
 
     async def close(self) -> None:
         proc = self._proc
         self._proc = None
+        self._hidden = False
+        self._explicit_hidden = False
+        self._mask_depth = 0
         if proc is None:
             return
         with contextlib.suppress(Exception):
