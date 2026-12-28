@@ -19,6 +19,7 @@ KINDS = frozenset({
     "watch_trigger",
     "hold_key",
     "speech_loop",
+    "select_by_speech",
     "audio_trigger",
     "servo_target",
 })
@@ -793,6 +794,53 @@ class ReactiveControl:
             await asyncio.sleep(0.001)
         self.result.metrics.update(frames=frames, fired=fired, used_raw=used_raw)
         if not fired and self.result.status == "ok":
+            self.result.status = "timeout"
+
+    async def select_by_speech(self) -> None:
+        """Locate an item referred to in speech when earlier previews reappear."""
+        from .fast_actor import _resolve_xy_target
+        from .visual_timeline import VisualTimeline
+
+        if not callable(getattr(self.source, "speech_since", None)):
+            raise ValueError("select_by_speech requires timestamped speech")
+        # When local masking is enabled, store only signatures of masked views.
+        self._raw_unavailable |= self.actor.privacy_masking
+        memory = VisualTimeline()
+        frames = requests = 0
+        while time.monotonic() < self.deadline and not self.interrupted():
+            rgb, sampled, _ = await self.capture_rgb()
+            for event in self.speech():
+                if not event.partial:
+                    memory.hear(event.text, event.onset, event.received)
+                    requests += 1
+            frames += 1
+            selection = memory.update(rgb, sampled)
+            if selection is not None:
+                label = "@xy:{:.3f},{:.3f}".format(*selection.point)
+                hit = _resolve_xy_target(label)
+                if hit is None:
+                    raise ValueError("Invalid visual match")
+                jpeg = self._encode_masked_jpeg(rgb)
+                if await asyncio.to_thread(self.actor._check_chrome_guard, label, hit, jpeg):
+                    self.result.status = "blocked_chrome"
+                    return
+                if self.interrupted() or time.monotonic() >= self.deadline:
+                    break
+                ok, blocked = await self.actor._execute_click(label, hit, self.region)
+                if not ok:
+                    self.result.status = "blocked_safety"
+                    self.result.review = blocked.to_review_prompt() if blocked else None
+                    return
+                memory.clear(time.monotonic())
+                self.result.clicks += 1
+                self.result.metrics.update(match_error=round(selection.distance, 2),
+                                           margin=round(selection.margin, 2))
+                if self.result.clicks >= max(1, min(128, self.step.repeat)):
+                    break
+            if not await self.delay(.05):
+                break
+        self.result.metrics.update(frames=frames, utterances=requests)
+        if not self.result.clicks and self.result.status == "ok":
             self.result.status = "timeout"
 
     async def speech_loop(self) -> None:

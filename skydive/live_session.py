@@ -81,7 +81,8 @@ Use the provided tools to control the desktop cleanly and efficiently:
     - `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space"}`: track target velocity and trigger with lead compensation.
     - `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20}`: react immediately to visual appearance/motion inside regions.
     - `{"kind": "audio_trigger", "keys": "space", "sample_notes": 4, "on_beat": false, "repeat": 20}`: react in <25 ms to audio onsets, melodies, or beats.
-    - `{"kind": "speech_loop", "addressee": "name", "stop_keys": "space"}`: react immediately to addressed spoken commands.
+    - `{"kind": "select_by_speech", "repeat": 3, "track_timeout_ms": 60000}`: remember image previews and select from thumbnails by spoken time references, including corrections. Use from before the first preview.
+    - `{"kind": "speech_loop", "keys": "enter", "addressee": "name", "stop_keys": "space"}`: react immediately to addressed spoken commands.
 - `stop_current_action(reason)`: immediately stop the active background action and release all held buttons/keys.
 - `memory_set(key, value)` / `memory_delete(key)`: persist or remove key facts across view changes.
 - `memory_pin_crop(key, box, note)` / `memory_recall(keys)`: pin a 0..1000 `[x1, y1, x2, y2]` visual crop from the latest screen frame and recall pinned crops as a labeled contact sheet when needed.
@@ -708,6 +709,7 @@ _REACTIVE_STEP_KINDS = frozenset(
         "servo_target",
         "audio_trigger",
         "speech_loop",
+        "select_by_speech",
     }
 )
 

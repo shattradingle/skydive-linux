@@ -147,7 +147,7 @@ def default_abort_file() -> Path:
 class ActorStep:
     """Single declarative action inside a Fast Actor micro-plan chunk."""
 
-    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "watch_and_track" | "draw_path" | "hold_and_track" | "watch_trigger" | "hold_key" | "speech_loop" | "audio_trigger" | "servo_target" | "scroll" | "wait_settle" | "annotate"
+    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "watch_and_track" | "draw_path" | "hold_and_track" | "watch_trigger" | "hold_key" | "speech_loop" | "select_by_speech" | "audio_trigger" | "servo_target" | "scroll" | "wait_settle" | "annotate"
     target: str = ""
     targets: list[str] = field(default_factory=list)
     fields: list[tuple[str, str]] = field(default_factory=list)
@@ -655,23 +655,28 @@ class FastActor:
             and str(label).strip().lower().startswith("@xy:")
             and self._use_fast_ocr
         ):
-            ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
-            if ocr_inst.available:
-                try:
-                    import io as _io
-                    from PIL import Image as _Image  # type: ignore[import-not-found]
+            try:
+                import io as _io
+                from PIL import Image as _Image  # type: ignore[import-not-found]
 
-                    with _Image.open(_io.BytesIO(jpeg)) as im:
-                        w, h = im.size
-                        px = int(round(res.point[0] * (w - 1) / 1000.0))
-                        py = int(round(res.point[1] * (h - 1) / 1000.0))
-                        crop = im.crop((max(0, px - 80), max(0, py - 24), min(w, px + 80), min(h, py + 24)))
-                        buf = _io.BytesIO()
-                        crop.save(buf, format="JPEG", quality=85)
-                        snippet = ocr_inst.extract_text(buf.getvalue())
-                        return _is_protected_text(snippet, header=res.point[1] <= 95.0)
-                except Exception:
-                    return ""
+                with _Image.open(_io.BytesIO(jpeg)) as im:
+                    w, h = im.size
+                    px = int(round(res.point[0] * (w - 1) / 1000.0))
+                    py = int(round(res.point[1] * (h - 1) / 1000.0))
+                    crop = im.crop((max(0, px - 80), max(0, py - 24), min(w, px + 80), min(h, py + 24)))
+                    # A solid patch cannot contain a text label. Avoid a
+                    # blocking OCR subprocess on empty areas of a canvas.
+                    if res.point[1] > 95.0 and all(lo == hi for lo, hi in crop.getextrema()):
+                        return ""
+                    ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+                    if not ocr_inst.available:
+                        return ""
+                    buf = _io.BytesIO()
+                    crop.save(buf, format="JPEG", quality=85)
+                    snippet = ocr_inst.extract_text(buf.getvalue())
+                    return _is_protected_text(snippet, header=res.point[1] <= 95.0)
+            except Exception:
+                return ""
         return ""
 
     async def _execute_click(
