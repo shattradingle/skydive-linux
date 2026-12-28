@@ -14,8 +14,10 @@ import subprocess
 import threading
 import time
 from collections import deque
-from pathlib import Path
 from typing import Any
+
+from .seat_audio import PrivateAudio
+from .speech_control import SpeechEvent
 
 try:
     import numpy as np
@@ -54,8 +56,10 @@ def audio_asr_available() -> dict[str, Any]:
         has_fw = True
     except ImportError:
         has_fw = False
+    private_server = all(shutil.which(cmd) for cmd in ("pipewire", "pipewire-pulse", "wireplumber"))
     return {
-        "ok": bool(pactl and parec and has_fw and np is not None),
+        "ok": bool(pactl and parec and has_fw and np is not None and private_server),
+        "private_server": private_server,
         "pactl": bool(pactl),
         "parec": bool(parec),
         "faster_whisper": has_fw,
@@ -79,6 +83,8 @@ class SeatAudioTranscriber:
         min_utterance_s: float = 0.25,
         streaming_partial: bool = True,
         partial_interval_s: float = 1.0,
+        graph: PrivateAudio | None = None,
+        enable_dsp: bool = True,
     ) -> None:
         safe = _SAFE_ID_RE.sub("_", str(seat_id or "default")).strip("_")[:32] or "default"
         self.sink_name = f"skydive_seat_{safe}"
@@ -91,6 +97,21 @@ class SeatAudioTranscriber:
         self.min_utterance_s = float(min_utterance_s)
         self.streaming_partial = bool(streaming_partial)
         self.partial_interval_s = max(0.4, float(partial_interval_s))
+        self.graph = graph or PrivateAudio()
+        self._owns_graph = graph is None
+        self.dsp = None
+        if enable_dsp and np is not None:
+            from .audio_dsp import AudioDSP
+
+            self.dsp = AudioDSP()
+        self._pending: deque[tuple[float, Any, bool]] = deque(maxlen=6)
+        self._ready = threading.Condition()
+        self._decoder: threading.Thread | None = None
+        self._speech: deque[SpeechEvent] = deque(maxlen=128)
+        self._speech_seq = 0
+        self.dropped_utterances = 0
+        self.decode_errors = 0
+        self.samples_captured = 0
         self._module_id: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
         self._stop_ev = threading.Event()
@@ -108,26 +129,21 @@ class SeatAudioTranscriber:
         if not self._started:
             return {}
         env: dict[str, str] = {"PULSE_SINK": self.sink_name}
-        # Isolated Sway seats override XDG_RUNTIME_DIR; pass host Pulse/PipeWire socket explicitly
-        host_xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-        pulse_srv = os.environ.get("PULSE_SERVER", "").strip()
-        if not pulse_srv:
-            sock = Path(host_xdg) / "pulse" / "native"
-            if sock.exists():
-                pulse_srv = f"unix:{sock}"
-        if pulse_srv:
-            env["PULSE_SERVER"] = pulse_srv
-        if host_xdg and Path(host_xdg).exists():
-            env["PIPEWIRE_RUNTIME_DIR"] = host_xdg
-        return env
+        return {"PULSE_SERVER": "unix:/dev/null", **self.graph.env, **env}
 
     def start(self) -> dict[str, Any]:
+        if self._started:
+            return {"ok": True, "sink_name": self.sink_name, "module_id": self._module_id}
         avail = audio_asr_available()
         if not avail["ok"]:
             return {"ok": False, "error": "audio_asr_unavailable", "detail": avail}
         try:
             # Preload WhisperModel once before audio starts streaming
             _get_whisper_model(self.model_name, self.device, self.compute_type)
+            if self._owns_graph:
+                self.graph.__enter__()
+            if not self.graph.env.get("PULSE_SERVER"):
+                raise RuntimeError("Missing private audio server")
             out = subprocess.check_output(
                 [
                     "pactl",
@@ -136,12 +152,15 @@ class SeatAudioTranscriber:
                     f"sink_name={self.sink_name}",
                     f"sink_properties=device.description=SkydiveSeat_{self.sink_name}",
                 ],
+                env={**os.environ, **self.graph.env},
                 text=True,
                 stderr=subprocess.PIPE,
                 timeout=5.0,
             ).strip()
             self._module_id = out
+            self.graph.check(self.sink_name)
         except Exception as exc:
+            self.close()
             return {"ok": False, "error": f"null_sink_failed:{exc}"}
 
         try:
@@ -153,8 +172,9 @@ class SeatAudioTranscriber:
                     "--format=s16le",
                     "--rate=16000",
                     "--channels=1",
-                    "--latency-msec=40",
+                    "--latency-msec=20",
                 ],
+                env={**os.environ, **self.graph.env},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
@@ -165,6 +185,8 @@ class SeatAudioTranscriber:
         self._t0 = time.monotonic()
         self._stop_ev.clear()
         self._started = True
+        self._decoder = threading.Thread(target=self._decode_loop, name=f"asr-{self.sink_name}", daemon=True)
+        self._decoder.start()
         self._thread = threading.Thread(target=self._capture_loop, name=f"audio-{self.sink_name}", daemon=True)
         self._thread.start()
         return {"ok": True, "sink_name": self.sink_name, "module_id": self._module_id}
@@ -184,23 +206,66 @@ class SeatAudioTranscriber:
             text = " ".join(s.text.strip() for s in segs if s.text and s.text.strip()).strip()
         return text
 
-    def _record_line(self, text: str) -> None:
+    def _record_line(self, text: str, *, onset: float | None = None) -> None:
         cleaned = " ".join(text.split()).strip()
         if not cleaned:
             return
         now = time.monotonic()
         with self._buf_lock:
             self.utterances_transcribed += 1
-            self._lines.append((now, cleaned))
+            start = now if onset is None else onset
+            self._lines.append((start, cleaned))
+            self._speech_seq += 1
+            self._speech.append(SpeechEvent(self._speech_seq, start, now, cleaned))
             self._partial_line = None
 
-    def _set_partial_line(self, text: str) -> None:
+    def _set_partial_line(self, text: str, *, onset: float | None = None) -> None:
         cleaned = " ".join(text.split()).strip()
         if not cleaned:
             return
         now = time.monotonic()
         with self._buf_lock:
-            self._partial_line = (now, cleaned)
+            start = now if onset is None else onset
+            self._partial_line = (start, cleaned)
+            self._speech_seq += 1
+            self._speech.append(SpeechEvent(self._speech_seq, start, now, cleaned, True))
+
+    def speech_since(self, seq: int = 0) -> list[SpeechEvent]:
+        """Read without consuming other listeners' events, including partials."""
+        with self._buf_lock:
+            return [e for e in self._speech if e.seq > seq]
+
+    def _enqueue(self, onset: float, samples: Any, *, partial: bool) -> None:
+        with self._ready:
+            # Supersede queued partials. Never drop a final to make room for one.
+            if self._pending and self._pending[-1][2]:
+                self._pending.pop()
+            if len(self._pending) == self._pending.maxlen:
+                if partial:
+                    return
+                self.dropped_utterances += 1
+            self._pending.append((onset, samples, partial))
+            self._ready.notify()
+
+    def _decode_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            with self._ready:
+                self._ready.wait_for(lambda: self._pending or self._stop_ev.is_set())
+                if self._stop_ev.is_set():
+                    return
+                onset, samples, partial = self._pending.popleft()
+            try:
+                text = self._transcribe_samples(samples)
+                if self._stop_ev.is_set():
+                    return
+                if text:
+                    record = self._set_partial_line if partial else self._record_line
+                    record(text, onset=onset)
+                elif not partial:
+                    with self._buf_lock:
+                        self._partial_line = None
+            except Exception:
+                self.decode_errors += 1
 
     def recent_events(self, *, window_s: float = 90.0) -> list[tuple[float, float, str]]:
         """Return timestamped (mono_ts, rel_s, text) utterances for cross-modal alignment."""
@@ -227,7 +292,8 @@ class SeatAudioTranscriber:
 
     def _capture_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None and np is not None
-        chunk_bytes = 1600  # 50 ms @ 16 kHz mono s16le for low-latency VAD
+        chunk_bytes = 640  # 20 ms @ 16 kHz mono s16le
+        onset = 0.0
         speech_chunks: list[Any] = []
         speech_dur = 0.0
         silence_dur = 0.0
@@ -244,7 +310,13 @@ class SeatAudioTranscriber:
             arr = np.frombuffer(raw[: n_samp * 2], dtype=np.int16).astype(np.float32) / 32768.0
             rms = float(np.sqrt(np.mean(arr * arr)))
             dur = n_samp / 16000.0
+            now = time.monotonic()
+            self.samples_captured += n_samp
+            if self.dsp is not None:
+                self.dsp.feed(arr, end_time=now)
             if rms >= self.rms_threshold:
+                if not speech_chunks:
+                    onset = now - dur
                 speech_chunks.append(arr)
                 speech_dur += dur
                 silence_dur = 0.0
@@ -261,34 +333,25 @@ class SeatAudioTranscriber:
                 and (speech_dur - last_partial_dur) >= self.partial_interval_s
             ):
                 last_partial_dur = speech_dur
-                partial_audio = np.concatenate(speech_chunks)
-                with contextlib.suppress(Exception):
-                    ptxt = self._transcribe_samples(partial_audio)
-                    if ptxt:
-                        self._set_partial_line(ptxt)
+                self._enqueue(onset, np.concatenate(speech_chunks), partial=True)
 
             if speech_chunks and (
                 silence_dur >= self.silence_gap_s or speech_dur >= self.max_utterance_s
             ):
                 hit_max = speech_dur >= self.max_utterance_s and silence_dur < self.silence_gap_s
                 audio = np.concatenate(speech_chunks)
+                self._enqueue(onset, audio, partial=False)
                 # Preserve 250ms tail overlap when splitting continuous speech mid-sentence
                 tail = audio[-4000:].copy() if (hit_max and len(audio) > 4000) else None
                 speech_chunks.clear()
                 if tail is not None:
                     speech_chunks.append(tail)
                     speech_dur = len(tail) / 16000.0
+                    onset = now - speech_dur
                 else:
                     speech_dur = 0.0
                 silence_dur = 0.0
                 last_partial_dur = 0.0
-                with contextlib.suppress(Exception):
-                    txt = self._transcribe_samples(audio)
-                    if txt:
-                        self._record_line(txt)
-                    else:
-                        with self._buf_lock:
-                            self._partial_line = None
 
     def recent_transcript(self, *, max_chars: int = 1200, window_s: float = 90.0) -> str:
         """Return recent spoken transcript lines within `window_s` seconds, capped to `max_chars`."""
@@ -311,6 +374,9 @@ class SeatAudioTranscriber:
 
     def close(self) -> None:
         self._stop_ev.set()
+        with self._ready:
+            self._pending.clear()
+            self._ready.notify_all()
         if self._proc is not None:
             with contextlib.suppress(Exception):
                 self._proc.terminate()
@@ -322,14 +388,20 @@ class SeatAudioTranscriber:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
-        if self._module_id:
+        if self._decoder is not None:
+            self._decoder.join(timeout=3.0)
+            self._decoder = None
+        if self._module_id and self.graph.env.get("PULSE_SERVER"):
             with contextlib.suppress(Exception):
                 subprocess.run(
                     ["pactl", "unload-module", self._module_id],
+                    env={**os.environ, **self.graph.env},
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=3.0,
                     check=False,
                 )
-            self._module_id = ""
+        self._module_id = ""
+        if self._owns_graph:
+            self.graph.close()
         self._started = False

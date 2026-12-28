@@ -319,6 +319,9 @@ class FastOCR:
                 second_img = Image.new("L", (iw, ih), 255)
                 second_img.paste(inv_img, mask=mask)
             if ImageStat.Stat(mask).mean[0] >= 0.5:
+                if is_dark:
+                    # Suppress the edge/shadow of a pale button on dark surfaces.
+                    second_img = second_img.point(lambda p: 0 if p < 128 else 255)
                 words2 = self._scan_gray_bytes(second_img.tobytes(), iw, ih)
                 for i in text_indices:
                     if out[i] is None:
