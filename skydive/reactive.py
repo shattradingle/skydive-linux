@@ -194,11 +194,17 @@ class ReactiveControl:
 
     async def delay(self, seconds: float) -> bool:
         end = time.monotonic() + seconds
+        abort_ev = getattr(self.actor, "_abort_event", None)
         while not self.interrupted():
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return True
-            await asyncio.sleep(min(remaining, 0.016))
+            slice_s = min(remaining, 0.016)
+            if isinstance(abort_ev, asyncio.Event):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(abort_ev.wait(), timeout=slice_s)
+            else:
+                await asyncio.sleep(slice_s)
         return False
 
     async def run(self) -> Reaction:

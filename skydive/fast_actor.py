@@ -551,10 +551,20 @@ class FastActor:
             elif hold_ms > 0:
                 await asyncio.sleep(hold_ms / 1000.0)
         finally:
+            first_exc: BaseException | None = None
             if mod_mask:
-                await self.client.modifiers(0)
+                try:
+                    await self.client.modifiers(0)
+                except BaseException as exc:
+                    first_exc = exc
             for code in reversed(pressed_mods):
-                await self.client.key(code, False)
+                try:
+                    await self.client.key(code, False)
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
     async def _type_text(self, text: str, *, instant_paste: bool | None = None, char_delay_ms: float = 1.5) -> None:
         if not text:

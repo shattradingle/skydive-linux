@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import time
 from types import SimpleNamespace
@@ -552,11 +553,13 @@ async def test_release_all_barrier_and_caller_cancel_safety():
 
     r_stuck = await ctrl_stuck.interrupt("force_timeout")
     assert r_stuck.interrupted is True
-    assert r_stuck.released is True  # release_all() barrier succeeded!
+    assert r_stuck.released is False  # task did NOT unwind, so controller refuses to claim released=True
+    assert ctrl_stuck.active_state()["running"] is True
     assert seat_stuck.release_all_calls == 1
     assert seat_stuck.total_held_buttons() == 0
     stuck_actor.release_gate.set()
     await asyncio.sleep(0.01)
+    assert ctrl_stuck.active_state()["running"] is False
 
     # Part C: If the caller of interrupt() itself is cancelled mid-wait, the motor task still finishes & releases
     seat_cc = _InstrumentedSeat(with_release_all=True)
@@ -670,3 +673,421 @@ async def test_submit_applies_region_without_mutating_caller_steps():
     # (500, 500) in region (20, 40, 100, 80) -> (70, 80)
     moves = [ev[2] for ev in seat.events if ev[1] == "move_abs"]
     assert moves and abs(moves[-1][0] - 70) <= 1 and abs(moves[-1][1] - 80) <= 1
+
+
+class _NativeWaylandMockSeat(_InstrumentedSeat):
+    """NativeWaylandClient-faithful mock that kills proc (proc = None) on mid-I/O CancelledError."""
+
+    def __init__(self, *, frame_delay_s: float = 0.004, key_down_delay_s: float = 0.0) -> None:
+        super().__init__(
+            frame_delay_s=frame_delay_s,
+            with_release_all=True,
+            key_down_delay_s=key_down_delay_s,
+        )
+        self.proc: Any = SimpleNamespace(returncode=None, pid=1001)
+        self.start_calls: int = 0
+        self.abort_proc_calls: int = 0
+
+    async def start(self) -> dict[str, Any]:
+        self.start_calls += 1
+        self.proc = SimpleNamespace(returncode=None, pid=1001 + self.start_calls)
+        return {"ok": True}
+
+    def _abort_proc(self) -> None:
+        self.abort_proc_calls += 1
+        self.proc = None
+        for b in list(self.held_buttons):
+            self.held_buttons[b] = 0
+        for k in list(self.held_keys):
+            self.held_keys[k] = 0
+        self.held_mods = 0
+
+    def _require_proc(self) -> None:
+        if self.proc is None or getattr(self.proc, "returncode", None) is not None:
+            raise RuntimeError("skydive_wl process is not running")
+
+    async def capture_raw(self, scale: float = 1.0) -> RawFrame:
+        self._require_proc()
+        try:
+            return await super().capture_raw(scale=scale)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def capture(self, *args: Any, **kwargs: Any) -> Any:
+        self._require_proc()
+        try:
+            return await super().capture(*args, **kwargs)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def capture_region(self, *args: Any, **kwargs: Any) -> Any:
+        self._require_proc()
+        try:
+            return await super().capture_region(*args, **kwargs)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def move_abs(self, x: int, y: int) -> None:
+        self._require_proc()
+        await super().move_abs(x, y)
+
+    async def button(self, name: str, down: bool) -> None:
+        self._require_proc()
+        await super().button(name, down)
+
+    async def key(self, code: int, down: bool) -> None:
+        self._require_proc()
+        try:
+            await super().key(code, down)
+        except asyncio.CancelledError:
+            self._abort_proc()
+            raise
+
+    async def modifiers(self, mask: int) -> None:
+        self._require_proc()
+        await super().modifiers(mask)
+
+
+@pytest.mark.asyncio
+async def test_native_wayland_cooperative_abort_preserves_proc_and_forced_cancel_auto_restarts():
+    """Cooperative abort exits hold_and_track/hold_key without killing proc; forced cancel auto-restarts proc."""
+    # Part A: Cooperative abort exits hold_and_track and hold_key cleanly without triggering _abort_proc()
+    seat = _NativeWaylandMockSeat(frame_delay_s=0.004)
+    actor = FastActor(seat)
+    ctrl = LiveMotorController(actor)
+
+    await ctrl.submit([ActorStep("hold_and_track", target="@xy:500,500", track_timeout_ms=5000.0)], replace=True)
+    await asyncio.wait_for(seat.first_button_down.wait(), timeout=1.0)
+    await asyncio.sleep(0.015)
+
+    r1 = await ctrl.interrupt("coop_hold_and_track")
+    assert r1.interrupted is True and r1.released is True and r1.latency_ms < 50.0
+    assert seat.abort_proc_calls == 0
+    assert seat.proc is not None
+    assert seat.start_calls == 0
+    assert seat.total_held_buttons() == 0
+
+    # hold_key wakes immediately via _abort_event in <10ms without task.cancel()
+    seat.first_key_down.clear()
+    await ctrl.submit([ActorStep("hold_key", keys="s", hold_ms=4000.0)], replace=True)
+    await asyncio.wait_for(seat.first_key_down.wait(), timeout=1.0)
+
+    r2 = await ctrl.interrupt("coop_hold_key")
+    assert r2.interrupted is True and r2.released is True and r2.latency_ms < 20.0
+    assert seat.abort_proc_calls == 0
+    assert seat.proc is not None
+    assert seat.total_held_keys() == 0
+
+    # Part B: Forced cancel mid-I/O kills proc (proc = None) -> submit(replace=True) auto-restarts via client.start()
+    seat2 = _NativeWaylandMockSeat(frame_delay_s=0.004, key_down_delay_s=0.08)
+    actor2 = FastActor(seat2)
+    ctrl2 = LiveMotorController(actor2, cooperative_grace_s=0.005, release_timeout_s=0.1)
+
+    await ctrl2.submit([ActorStep("type_text", text="ABCDEF", instant_paste=False)], replace=True)
+    await asyncio.wait_for(seat2.first_key_down.wait(), timeout=1.0)
+
+    # Replacement barge-in must escalate to task.cancel() (killing proc mid-key I/O), then auto-restart proc
+    await ctrl2.submit([ActorStep("click", target="@xy:700,400")], replace=True, reason="force_barge")
+    assert seat2.abort_proc_calls == 1
+    assert seat2.start_calls == 1
+    assert seat2.proc is not None
+
+    res = await ctrl2.wait_current(timeout=2.0)
+    assert res is not None and res.ok
+    assert seat2.total_held_buttons() == 0
+    assert seat2.total_held_keys() == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_replace_raises_and_never_overlaps_when_old_task_refuses_to_unwind():
+    """submit(replace=True) raises RuntimeError and never spawns a second concurrent motor task if old job hangs."""
+    seat = _InstrumentedSeat(with_release_all=True)
+    in_flight = 0
+    max_in_flight = 0
+    started = asyncio.Event()
+    release_gate = asyncio.Event()
+
+    class _RefuseUnwindActor:
+        def __init__(self) -> None:
+            self.client = seat
+            self.runs = 0
+
+        def abort(self) -> None:
+            pass
+
+        async def run_chunk(self, steps: list[ActorStep]) -> ActorRunResult:
+            nonlocal in_flight, max_in_flight
+            self.runs += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await self.client.button("left", True)
+                started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await release_gate.wait()
+                    raise
+                return ActorRunResult(ok=True, status="completed")
+            finally:
+                in_flight -= 1
+
+    actor = _RefuseUnwindActor()
+    ctrl = LiveMotorController(actor, release_timeout_s=0.025)
+
+    await ctrl.submit([ActorStep("hold_and_track", target="@xy:500,500")], replace=True)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    with pytest.raises(RuntimeError, match="failed to unwind/release cleanly"):
+        await ctrl.submit([ActorStep("click", target="@xy:200,200")], replace=True)
+
+    # Second motor job was NEVER spawned!
+    assert actor.runs == 1
+    assert max_in_flight == 1
+    assert ctrl.active_state()["running"] is True
+
+    # Once the hung task actually finishes unwinding, controller recovers cleanly
+    release_gate.set()
+    await asyncio.sleep(0.02)
+    assert ctrl.active_state()["running"] is False
+
+    # Replacement now succeeds without overlap
+    j2 = await ctrl.submit([ActorStep("click", target="@xy:200,200")], replace=True)
+    assert j2 == "motor-2"
+    await ctrl.close()
+    assert max_in_flight == 1
+
+
+@pytest.mark.asyncio
+async def test_safe_release_all_error_and_return_value_handling():
+    """_safe_release_all() handles RuntimeError/TimeoutError/TypeError, sync release_all(), and {'ok': False}."""
+    class _DummyActor:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+
+        def abort(self) -> None:
+            pass
+
+        async def run_chunk(self, steps: list[ActorStep]) -> ActorRunResult:
+            return ActorRunResult(ok=True, status="completed")
+
+    # 1) Async RuntimeError
+    async def _raise_rt() -> None:
+        raise RuntimeError("broken pipe")
+
+    ctrl_rt = LiveMotorController(_DummyActor(SimpleNamespace(release_all=_raise_rt)))
+    assert await ctrl_rt._safe_release_all() is False
+
+    # 2) Async TimeoutError
+    async def _hang() -> None:
+        await asyncio.sleep(5.0)
+
+    ctrl_to = LiveMotorController(_DummyActor(SimpleNamespace(release_all=_hang)), release_timeout_s=0.015)
+    assert await ctrl_to._safe_release_all() is False
+
+    # 3) Sync TypeError (e.g. wrong signature / unexpected internal error)
+    def _raise_te() -> None:
+        raise TypeError("bad signature")
+
+    ctrl_te = LiveMotorController(_DummyActor(SimpleNamespace(release_all=_raise_te)))
+    assert await ctrl_te._safe_release_all() is False
+
+    # 4) Sync release_all returning True / None / False / {'ok': False}
+    sync_calls = 0
+
+    def _sync_ok() -> dict[str, Any]:
+        nonlocal sync_calls
+        sync_calls += 1
+        return {"ok": True}
+
+    ctrl_sync = LiveMotorController(_DummyActor(SimpleNamespace(release_all=_sync_ok)))
+    assert await ctrl_sync._safe_release_all() is True
+    assert sync_calls == 1
+
+    ctrl_false = LiveMotorController(_DummyActor(SimpleNamespace(release_all=lambda: False)))
+    assert await ctrl_false._safe_release_all() is False
+
+    async def _async_ok_false() -> dict[str, Any]:
+        return {"ok": False, "error": "seat_busy"}
+
+    ctrl_ok_false = LiveMotorController(_DummyActor(SimpleNamespace(release_all=_async_ok_false)))
+    assert await ctrl_ok_false._safe_release_all() is False
+
+
+@pytest.mark.asyncio
+async def test_async_on_complete_survives_gc_and_reentrant_submit_interrupt_without_deadlock():
+    """Async on_complete stays strongly referenced across gc.collect() and can re-entrantly submit/interrupt."""
+    seat = _InstrumentedSeat(frame_delay_s=0.002)
+    actor = FastActor(seat)
+    cb_entered = asyncio.Event()
+    cb_resume = asyncio.Event()
+    cb_finished = asyncio.Event()
+    reentrant_jobs: list[str] = []
+    ctrl_holder: list[LiveMotorController] = []
+
+    async def _reentrant_cb(job_id: str, result: ActorRunResult | None) -> None:
+        if job_id == "motor-1":
+            cb_entered.set()
+            await cb_resume.wait()
+            ctrl = ctrl_holder[0]
+            j2 = await ctrl.submit([ActorStep("hold_key", keys="s", hold_ms=2000.0)], replace=True)
+            reentrant_jobs.append(j2)
+            r = await ctrl.interrupt("reentrant_stop")
+            assert r.released is True
+            cb_finished.set()
+
+    ctrl = LiveMotorController(actor, on_complete=_reentrant_cb)
+    ctrl_holder.append(ctrl)
+
+    j1 = await ctrl.submit([ActorStep("click", target="@xy:300,300")], replace=True)
+    assert j1 == "motor-1"
+    res1 = await ctrl.wait_current(timeout=2.0)
+    assert res1 is not None and res1.ok
+
+    await asyncio.wait_for(cb_entered.wait(), timeout=1.0)
+    # Trigger multiple GC passes while async on_complete is suspended; tracked task must NOT be collected!
+    gc.collect()
+    gc.collect()
+    cb_resume.set()
+
+    await asyncio.wait_for(cb_finished.wait(), timeout=2.0)
+    assert reentrant_jobs == ["motor-2"]
+    assert ctrl.active_state()["running"] is False
+    assert seat.total_held_keys() == 0
+
+
+@pytest.mark.asyncio
+async def test_interrupt_cancelled_during_release_all_completes_barrier_before_replacement():
+    """If interrupt() caller is cancelled mid-release_all(), replacement submit() awaits barrier completion first."""
+    release_entered = asyncio.Event()
+    release_allow_finish = asyncio.Event()
+    order: list[str] = []
+    release_all_calls = 0
+
+    class _BarrierSeat(_InstrumentedSeat):
+        def __init__(self) -> None:
+            super().__init__(frame_delay_s=0.002, with_release_all=False)
+
+        async def release_all(self) -> dict[str, Any]:
+            nonlocal release_all_calls
+            release_all_calls += 1
+            order.append("release_all_start")
+            release_entered.set()
+            await release_allow_finish.wait()
+            order.append("release_all_end")
+            return await self._release_all_impl()
+
+        async def move_abs(self, x: int, y: int) -> None:
+            order.append(f"move_abs:{x},{y}")
+            await super().move_abs(x, y)
+
+    seat = _BarrierSeat()
+    ctrl = LiveMotorController(FastActor(seat), release_timeout_s=0.5)
+
+    await ctrl.submit([ActorStep("hold_key", keys="s", hold_ms=3000.0)], replace=True)
+    await asyncio.wait_for(seat.first_key_down.wait(), timeout=1.0)
+
+    # Start interrupt() and cancel its caller strictly while inside release_all()
+    int_caller = asyncio.create_task(ctrl.interrupt("outer_cancelled_in_release"))
+    await asyncio.wait_for(release_entered.wait(), timeout=1.0)
+    int_caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await int_caller
+
+    # Immediately submit replacement while release_all() is STILL in flight
+    sub_task = asyncio.create_task(
+        ctrl.submit([ActorStep("click", target="@xy:800,200")], replace=True, reason="after_cancel")
+    )
+    await asyncio.sleep(0.015)
+    # Replacement MUST NOT have spawned/moved while release_all() is still blocked
+    assert not sub_task.done()
+    assert not any(ev.startswith("move_abs:") for ev in order)
+
+    # Unblock release_all(); replacement now completes strictly AFTER release_all_end
+    release_allow_finish.set()
+    j2 = await asyncio.wait_for(sub_task, timeout=1.0)
+    assert j2 == "motor-2"
+    res2 = await ctrl.wait_current(timeout=2.0)
+    assert res2 is not None and res2.ok
+
+    # Let any orphan cleanup settle and verify no spurious second release_all() or double interrupt count
+    await asyncio.sleep(0.02)
+    assert release_all_calls == 1
+    assert ctrl.active_state()["interrupt_count"] == 1
+    rel_end_idx = order.index("release_all_end")
+    first_move_idx = next(i for i, ev in enumerate(order) if ev.startswith("move_abs:"))
+    assert rel_end_idx < first_move_idx
+    assert seat.total_held_keys() == 0 and seat.total_held_buttons() == 0
+
+
+@pytest.mark.asyncio
+async def test_close_immediately_unblocks_replace_false_waiter_on_hung_task():
+    """close() arriving while submit(replace=False) waits on a hung task unblocks waiter immediately."""
+    seat = _InstrumentedSeat(with_release_all=True)
+    started = asyncio.Event()
+    release_gate = asyncio.Event()
+
+    class _HungActor:
+        client = seat
+
+        def abort(self) -> None:
+            pass
+
+        async def run_chunk(self, steps: list[ActorStep]) -> ActorRunResult:
+            started.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                await release_gate.wait()
+                raise
+            return ActorRunResult(ok=True, status="completed")
+
+    ctrl = LiveMotorController(_HungActor(), release_timeout_s=0.3)
+    await ctrl.submit([ActorStep("hold_key", keys="s", hold_ms=3000.0)], replace=True)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    waiter = asyncio.create_task(ctrl.submit([ActorStep("click", target="@xy:500,500")], replace=False))
+    await asyncio.sleep(0.015)
+    assert not waiter.done()
+
+    t_close = time.monotonic()
+    close_task = asyncio.create_task(ctrl.close("shutdown"))
+    with pytest.raises(RuntimeError, match="closed"):
+        await asyncio.wait_for(waiter, timeout=0.1)
+    unblock_ms = (time.monotonic() - t_close) * 1000.0
+    # Waiter woke up immediately without waiting for close()'s 300ms release_timeout_s!
+    assert unblock_ms < 80.0
+
+    release_gate.set()
+    await asyncio.wait_for(close_task, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_press_chord_finally_releases_all_modifiers_best_effort_and_reraises_first():
+    """_press_chord finally: attempts every modifier release even if modifiers(0) or an earlier release fails."""
+    released_keys: list[int] = []
+    mod_calls: list[int] = []
+
+    class _FaultyModSeat(_InstrumentedSeat):
+        async def modifiers(self, mask: int) -> None:
+            mod_calls.append(mask)
+            if mask == 0:
+                raise RuntimeError("modifiers_zero_failed")
+
+        async def key(self, code: int, down: bool) -> None:
+            if not down:
+                released_keys.append(code)
+                if len(released_keys) == 2:
+                    raise ValueError("second_release_failed")
+            await super().key(code, down)
+
+    actor = FastActor(_FaultyModSeat())
+    with pytest.raises(RuntimeError, match="modifiers_zero_failed"):
+        await actor._press_chord(["ctrl", "shift", "c"], hold_ms=1.0)
+
+    assert mod_calls[-1] == 0
+    # Main key ('c') + BOTH modifiers (shift, ctrl) must all have been attempted for release!
+    assert len(released_keys) == 3
