@@ -194,6 +194,44 @@ def _ncc_color_patch_numpy(region: np.ndarray, template: np.ndarray) -> np.ndarr
     return out
 
 
+def _ncc_zero_lag(a: np.ndarray, b: np.ndarray) -> float:
+    """Zero-mean normalized cross-correlation between two identically shaped arrays (2D or 3D)."""
+    af = a.astype(np.float64, copy=False)
+    bf = b.astype(np.float64, copy=False)
+    if af.ndim == 3:
+        az = af - af.mean(axis=(0, 1), keepdims=True)
+        bz = bf - bf.mean(axis=(0, 1), keepdims=True)
+    else:
+        az = af - float(af.mean())
+        bz = bf - float(bf.mean())
+    denom = math.sqrt(float(np.sum(az * az)) * float(np.sum(bz * bz)))
+    if denom <= 1e-6:
+        return 0.0
+    return float(max(-1.0, min(1.0, float(np.sum(az * bz)) / denom)))
+
+
+def _decode_rgb_u8(frame_or_jpeg: bytes | np.ndarray, *, backend: str) -> np.ndarray | None:
+    """Extract canonical RGB uint8 (H, W, 3) array when color data is present, else None."""
+    if isinstance(frame_or_jpeg, np.ndarray):
+        if frame_or_jpeg.size == 0:
+            raise ValueError("empty frame array")
+        if frame_or_jpeg.ndim == 3 and frame_or_jpeg.shape[2] >= 3:
+            return frame_or_jpeg[:, :, :3].astype(np.uint8, copy=False)
+        if frame_or_jpeg.ndim == 2:
+            return None
+        raise ValueError("unsupported frame array shape")
+    if not isinstance(frame_or_jpeg, (bytes, bytearray)) or not frame_or_jpeg:
+        raise ValueError("frame must be JPEG bytes")
+    if backend == "cv2":
+        bgr = cv2.imdecode(np.frombuffer(frame_or_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            raise ValueError("invalid JPEG frame")
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    assert Image is not None
+    with Image.open(io.BytesIO(frame_or_jpeg)) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+
 def _rgb_to_gray_u8(arr: np.ndarray) -> np.ndarray:
     # Fast integer BT.601 luminance: (77*R + 150*G + 29*B + 128) >> 8
     r = arr[:, :, 0].astype(np.uint16)
@@ -471,20 +509,22 @@ class LocalMotionTracker:
 
     def __init__(
         self,
-        jpeg: bytes,
+        jpeg: bytes | np.ndarray,
         x: float,
         y: float,
         *,
         radius: int = 20,
         search_radius: int = 58,
         min_score: float = 0.45,
+        allow_in_place_handoff: bool = True,
         backend: str | None = None,
     ) -> None:
         eff_backend = backend or tracking_backend()
         if eff_backend not in ("cv2", "numpy"):
             raise RuntimeError("No tracking backend available (install opencv-python-headless or pillow+numpy)")
         self._backend = eff_backend
-        frame = self._decode_gray(jpeg)
+        rgb = _decode_rgb_u8(jpeg, backend=eff_backend)
+        frame = _rgb_to_gray_u8(rgb) if rgb is not None else self._to_gray(jpeg)
         h, w = frame.shape[:2]
         self._geometry = (h, w)
         px = int(round(max(0.0, min(1000.0, float(x))) * (w - 1) / 1000.0))
@@ -496,7 +536,11 @@ class LocalMotionTracker:
         self._radius = r
         self._search_radius = max(r + 8, int(search_radius))
         self._min_score = float(min_score)
+        self._allow_in_place_handoff = bool(allow_in_place_handoff)
         self._tmpl = tmpl
+        self._tmpl_rgb: np.ndarray | None = (
+            rgb[py - r : py + r + 1, px - r : px + r + 1].copy() if rgb is not None else None
+        )
         self._cx = float(px)
         self._cy = float(py)
         self._start_cx = float(px)
@@ -505,10 +549,21 @@ class LocalMotionTracker:
         self._vy = 0.0
         self._last_score = 1.0
         self._prev_gray: np.ndarray | None = frame
-        self._pre_motion = True
+        self._pre_motion = bool(allow_in_place_handoff)
         self._in_place_stable_frames = 0
         self._last_scene_motion = 0.0
         self._last_roi_motion = 0.0
+
+    def _to_gray(self, frame_or_jpeg: bytes | np.ndarray) -> np.ndarray:
+        if isinstance(frame_or_jpeg, np.ndarray):
+            if frame_or_jpeg.size == 0:
+                raise ValueError("empty frame array")
+            if frame_or_jpeg.ndim == 2:
+                return frame_or_jpeg.astype(np.uint8, copy=False)
+            if frame_or_jpeg.ndim == 3 and frame_or_jpeg.shape[2] >= 3:
+                return _rgb_to_gray_u8(frame_or_jpeg[:, :, :3])
+            raise ValueError("unsupported frame array shape")
+        return self._decode_gray(frame_or_jpeg)
 
     def _decode_gray(self, jpeg: bytes) -> np.ndarray:
         if not isinstance(jpeg, (bytes, bytearray)) or not jpeg:
@@ -544,9 +599,9 @@ class LocalMotionTracker:
         """Mean absolute pixel delta (0..255) across the target's horizontal motion band."""
         return self._last_roi_motion
 
-    def update(self, jpeg: bytes) -> tuple[tuple[float, float], float, float]:
+    def update(self, jpeg: bytes | np.ndarray) -> tuple[tuple[float, float], float, float]:
         """Track target into the next frame. Returns ((nx, ny), moved_px, match_score)."""
-        gray = self._decode_gray(jpeg)
+        gray = self._to_gray(jpeg)
         h, w = gray.shape[:2]
         if (h, w) != self._geometry:
             raise ValueError("frame geometry changed")
@@ -597,7 +652,7 @@ class LocalMotionTracker:
         self._last_score = raw_score
 
         # Pre-motion in-place appearance handoff (e.g. cup lowering onto ball or card flipping face-down)
-        if self._pre_motion and raw_score < 0.72:
+        if self._allow_in_place_handoff and self._pre_motion and raw_score < 0.72:
             cxi = max(r, min(w - 1 - r, int(round(self._cx))))
             cyi = max(r, min(h - 1 - r, int(round(self._cy))))
             local_diff = (
@@ -609,11 +664,17 @@ class LocalMotionTracker:
                 self._in_place_stable_frames += 1
             else:
                 self._in_place_stable_frames = 0
-            # Re-anchor template once in-place cover/flip animation settles (or if match dropped sharply in place)
+            # Re-anchor template once in-place cover/flip animation settles (reject flat empty background)
             if self._in_place_stable_frames >= 2 or (raw_score < self._min_score and local_diff < 12.0):
                 fresh = gray[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]
-                if fresh.shape == self._tmpl.shape:
+                if fresh.shape == self._tmpl.shape and float(fresh.std()) >= 6.0:
                     self._tmpl = fresh.copy()
+                    if isinstance(jpeg, np.ndarray) and jpeg.ndim == 3 and jpeg.shape[2] >= 3:
+                        self._tmpl_rgb = jpeg[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1, :3].astype(
+                            np.uint8, copy=True
+                        )
+                    else:
+                        self._tmpl_rgb = None
                     self._last_score = 1.0
                     self._in_place_stable_frames = 0
                     self._prev_gray = gray
@@ -626,8 +687,20 @@ class LocalMotionTracker:
             self._prev_gray = gray
             return self.point_norm, 0.0, raw_score
 
-        new_cx = float(x0 + rx + r)
-        new_cy = float(y0 + ry + r)
+        fx, fy = float(rx), float(ry)
+        if 0 < rx < ow - 1:
+            a, b, c = float(scores[ry, rx - 1]), raw_score, float(scores[ry, rx + 1])
+            den = a - 2.0 * b + c
+            if abs(den) > 1e-6:
+                fx += max(-0.5, min(0.5, 0.5 * (a - c) / den))
+        if 0 < ry < oh - 1:
+            a, b, c = float(scores[ry - 1, rx]), raw_score, float(scores[ry + 1, rx])
+            den = a - 2.0 * b + c
+            if abs(den) > 1e-6:
+                fy += max(-0.5, min(0.5, 0.5 * (a - c) / den))
+
+        new_cx = float(x0) + fx + float(r)
+        new_cy = float(y0) + fy + float(r)
         dx = new_cx - self._cx
         dy = new_cy - self._cy
         moved_px = math.hypot(dx, dy)
@@ -646,8 +719,264 @@ class LocalMotionTracker:
             patch = gray[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]
             if patch.shape == self._tmpl.shape:
                 self._tmpl = (0.85 * self._tmpl.astype(np.float32) + 0.15 * patch.astype(np.float32)).astype(np.uint8)
+                if (
+                    self._tmpl_rgb is not None
+                    and isinstance(jpeg, np.ndarray)
+                    and jpeg.ndim == 3
+                    and jpeg.shape[2] >= 3
+                ):
+                    patch_rgb = jpeg[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1, :3]
+                    if patch_rgb.shape == self._tmpl_rgb.shape:
+                        self._tmpl_rgb = (
+                            0.85 * self._tmpl_rgb.astype(np.float32) + 0.15 * patch_rgb.astype(np.float32)
+                        ).astype(np.uint8)
         self._prev_gray = gray
         return self.point_norm, moved_px, raw_score
+
+    def reset_position_px(
+        self,
+        cx: float,
+        cy: float,
+        *,
+        gray: np.ndarray | None = None,
+        rgb: np.ndarray | None = None,
+        score: float = 1.0,
+        refresh_template: bool = False,
+    ) -> tuple[float, float]:
+        """Re-anchor tracker at full-frame pixel coordinates and clear stale velocity."""
+        h, w = self._geometry
+        r = self._radius
+        self._cx = max(float(r), min(float(w - 1 - r), float(cx)))
+        self._cy = max(float(r), min(float(h - 1 - r), float(cy)))
+        self._vx = 0.0
+        self._vy = 0.0
+        self._pre_motion = False
+        self._in_place_stable_frames = 0
+        self._last_score = float(score)
+        if gray is not None:
+            if refresh_template:
+                cxi = max(r, min(w - 1 - r, int(round(self._cx))))
+                cyi = max(r, min(h - 1 - r, int(round(self._cy))))
+                patch = gray[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1]
+                if patch.shape == self._tmpl.shape and float(patch.std()) >= 4.0:
+                    self._tmpl = patch.copy()
+                    if rgb is not None and rgb.ndim == 3 and rgb.shape[2] >= 3:
+                        patch_rgb = rgb[cyi - r : cyi + r + 1, cxi - r : cxi + r + 1, :3]
+                        self._tmpl_rgb = patch_rgb.astype(np.uint8, copy=True) if patch_rgb.shape == (*self._tmpl.shape, 3) else None
+                    else:
+                        self._tmpl_rgb = None
+            self._prev_gray = gray
+        return self.point_norm
+
+    def reset_position_norm(
+        self,
+        nx: float,
+        ny: float,
+        frame_or_jpeg: bytes | np.ndarray | None = None,
+        *,
+        score: float = 1.0,
+        refresh_template: bool = False,
+    ) -> tuple[float, float]:
+        """Re-anchor tracker at 0..1000 normalized coordinates."""
+        h, w = self._geometry
+        cx = max(0.0, min(1000.0, float(nx))) * (w - 1) / 1000.0
+        cy = max(0.0, min(1000.0, float(ny))) * (h - 1) / 1000.0
+        rgb = _decode_rgb_u8(frame_or_jpeg, backend=self._backend) if frame_or_jpeg is not None else None
+        gray = (
+            _rgb_to_gray_u8(rgb)
+            if rgb is not None
+            else (self._to_gray(frame_or_jpeg) if frame_or_jpeg is not None else None)
+        )
+        return self.reset_position_px(cx, cy, gray=gray, rgb=rgb, score=score, refresh_template=refresh_template)
+
+    def reacquire(
+        self,
+        frame_or_jpeg: bytes | np.ndarray,
+        *,
+        region_px: tuple[int, int, int, int] | None = None,
+        min_score: float = 0.62,
+    ) -> tuple[tuple[float, float], float] | None:
+        """Run fast coarse-to-fine full-frame/region template search to recover from abrupt jumps."""
+        rgb = _decode_rgb_u8(frame_or_jpeg, backend=self._backend)
+        gray = _rgb_to_gray_u8(rgb) if rgb is not None else self._to_gray(frame_or_jpeg)
+        if gray.shape[:2] != self._geometry:
+            raise ValueError("frame geometry changed")
+        hit = coarse_to_fine_template_search(
+            rgb if (rgb is not None and self._tmpl_rgb is not None) else gray,
+            self._tmpl,
+            template_rgb=self._tmpl_rgb,
+            region_px=region_px,
+            min_score=min_score,
+            backend=self._backend,
+        )
+        if hit is None:
+            self._prev_gray = gray
+            return None
+        (cx, cy), score = hit
+        pt = self.reset_position_px(cx, cy, gray=gray, rgb=rgb, score=score)
+        return pt, score
+
+
+def coarse_to_fine_template_search(
+    frame_or_jpeg: bytes | np.ndarray,
+    template_gray: np.ndarray,
+    *,
+    template_rgb: np.ndarray | None = None,
+    region_px: tuple[int, int, int, int] | None = None,
+    min_score: float = 0.62,
+    coarse_step: int = 4,
+    max_candidates: int = 5,
+    backend: str | None = None,
+) -> tuple[tuple[float, float], float] | None:
+    """Fast coarse-to-fine full-frame or region NCC template search.
+
+    Uses grayscale coarse search with optional 3-channel RGB fine refinement and interior texture
+    verification to reject same-silhouette false positives.
+    Returns ((cx_px, cy_px), score) in full-frame pixel coordinates, or None when below `min_score`.
+    """
+    eff = backend or tracking_backend()
+    if eff not in ("cv2", "numpy"):
+        raise RuntimeError("No tracking backend available (install opencv-python-headless or pillow+numpy)")
+    rgb = _decode_rgb_u8(frame_or_jpeg, backend=eff) if template_rgb is not None else None
+    if rgb is not None:
+        gray = _rgb_to_gray_u8(rgb)
+    elif isinstance(frame_or_jpeg, np.ndarray):
+        gray = (
+            frame_or_jpeg.astype(np.uint8, copy=False)
+            if frame_or_jpeg.ndim == 2
+            else _rgb_to_gray_u8(frame_or_jpeg[:, :, :3])
+        )
+    else:
+        gray = decode_jpeg_gray(frame_or_jpeg, backend=eff)
+    h, w = gray.shape[:2]
+    th, tw = template_gray.shape[:2]
+    if th < 4 or tw < 4 or float(template_gray.std()) < 3.0:
+        return None
+    if region_px is not None:
+        rx0 = max(0, min(w, int(region_px[0])))
+        ry0 = max(0, min(h, int(region_px[1])))
+        rx1 = max(rx0, min(w, int(region_px[2])))
+        ry1 = max(ry0, min(h, int(region_px[3])))
+    else:
+        rx0, ry0, rx1, ry1 = 0, 0, w, h
+    roi = gray[ry0:ry1, rx0:rx1]
+    rgb_roi = rgb[ry0:ry1, rx0:rx1] if rgb is not None else None
+    if roi.shape[0] < th or roi.shape[1] < tw:
+        return None
+
+    use_color = (
+        rgb_roi is not None
+        and template_rgb is not None
+        and template_rgb.shape == (th, tw, 3)
+    )
+    t_std = float(template_gray.std())
+    step = 1
+    tmpl_s = template_gray
+    for cand_step in (int(coarse_step), 2):
+        if cand_step <= 1 or min(th, tw) < cand_step * 5:
+            continue
+        ts = (
+            cv2.resize(template_gray, None, fx=1.0 / cand_step, fy=1.0 / cand_step, interpolation=cv2.INTER_AREA)
+            if eff == "cv2"
+            else _downscale_area_u8(template_gray, cand_step)
+        )
+        if ts.shape[0] >= 4 and ts.shape[1] >= 4 and float(ts.std()) >= 0.55 * t_std:
+            step = cand_step
+            tmpl_s = ts
+            break
+
+    if step > 1:
+        roi_s = (
+            cv2.resize(roi, None, fx=1.0 / step, fy=1.0 / step, interpolation=cv2.INTER_AREA)
+            if eff == "cv2"
+            else _downscale_area_u8(roi, step)
+        )
+    else:
+        roi_s = roi
+    if roi_s.shape[0] < tmpl_s.shape[0] or roi_s.shape[1] < tmpl_s.shape[1]:
+        step = 1
+        roi_s = roi
+        tmpl_s = template_gray
+
+    coarse_floor = max(0.35, float(min_score) - 0.18)
+    if eff == "cv2":
+        coarse_scores = cv2.matchTemplate(roi_s, tmpl_s, cv2.TM_CCOEFF_NORMED)
+    else:
+        coarse_scores = _ncc_2d_numpy(roi_s, tmpl_s, min_score=coarse_floor)
+    if coarse_scores.size == 0:
+        return None
+
+    sh, sw = coarse_scores.shape
+    work = coarse_scores.copy()
+    nms_x = max(2, tmpl_s.shape[1] // 2)
+    nms_y = max(2, tmpl_s.shape[0] // 2)
+    best: tuple[tuple[float, float], float] | None = None
+    best_score = -1.0
+    pad = step + 3
+    my, mx = th // 4, tw // 4
+    ih, iw = th - 2 * my, tw - 2 * mx
+    inner_floor = max(0.35, float(min_score) - 0.25)
+    for _ in range(max(1, int(max_candidates))):
+        flat_idx = int(np.argmax(work))
+        cy_s, cx_s = divmod(flat_idx, sw)
+        peak = float(work[cy_s, cx_s])
+        if peak < coarse_floor:
+            break
+        work[
+            max(0, cy_s - nms_y) : min(sh, cy_s + nms_y + 1),
+            max(0, cx_s - nms_x) : min(sw, cx_s + nms_x + 1),
+        ] = -1.0
+        left = max(0, cx_s * step - pad)
+        top = max(0, cy_s * step - pad)
+        right = min(roi.shape[1], cx_s * step + tw + pad)
+        bottom = min(roi.shape[0], cy_s * step + th + pad)
+        patch = roi[top:bottom, left:right]
+        if patch.shape[0] < th or patch.shape[1] < tw:
+            continue
+        if eff == "cv2":
+            fine = cv2.matchTemplate(patch, template_gray, cv2.TM_CCOEFF_NORMED)
+        else:
+            fine = _ncc_2d_numpy(patch, template_gray)
+        if fine.size == 0:
+            continue
+        f_idx = int(np.argmax(fine))
+        fy, fx = divmod(f_idx, fine.shape[1])
+        gray_score = float(fine[fy, fx])
+        if gray_score < float(min_score):
+            continue
+        if use_color:
+            assert rgb_roi is not None and template_rgb is not None
+            crop_rgb = rgb_roi[top + fy : top + fy + th, left + fx : left + fx + tw]
+            if crop_rgb.shape != template_rgb.shape:
+                continue
+            score = _ncc_zero_lag(crop_rgb, template_rgb)
+            if score < float(min_score):
+                continue
+        else:
+            score = gray_score
+        if ih >= 6 and iw >= 6:
+            if use_color:
+                assert template_rgb is not None
+                t_in = template_rgb[my : my + ih, mx : mx + iw]
+                if float(t_in.std(axis=(0, 1)).max()) >= 6.0:
+                    c_in = crop_rgb[my : my + ih, mx : mx + iw]
+                    if _ncc_zero_lag(c_in, t_in) < inner_floor:
+                        continue
+            else:
+                t_in = template_gray[my : my + ih, mx : mx + iw]
+                if float(t_in.std()) >= 6.0:
+                    c_in = patch[fy + my : fy + my + ih, fx + mx : fx + mx + iw]
+                    if _ncc_zero_lag(c_in, t_in) < inner_floor:
+                        continue
+        if score > best_score:
+            best_score = score
+            cx_full = float(rx0 + left + fx) + (tw - 1) * 0.5
+            cy_full = float(ry0 + top + fy) + (th - 1) * 0.5
+            best = ((cx_full, cy_full), score)
+
+    if best is None or best_score < float(min_score):
+        return None
+    return best
 
 
 def decode_jpeg_gray(jpeg: bytes, *, backend: str | None = None) -> np.ndarray:

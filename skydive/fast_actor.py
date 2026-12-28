@@ -143,7 +143,7 @@ def default_abort_file() -> Path:
 class ActorStep:
     """Single declarative action inside a Fast Actor micro-plan chunk."""
 
-    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "watch_and_track" | "scroll" | "wait_settle" | "annotate"
+    kind: str  # "click" | "click_many" | "fill_many" | "fill_cells" | "select_option" | "type_text" | "hotkey" | "key" | "drag" | "drag_many" | "track_object" | "watch_and_track" | "draw_path" | "hold_and_track" | "watch_trigger" | "hold_key" | "speech_loop" | "audio_trigger" | "servo_target" | "scroll" | "wait_settle" | "annotate"
     target: str = ""
     targets: list[str] = field(default_factory=list)
     fields: list[tuple[str, str]] = field(default_factory=list)
@@ -188,6 +188,15 @@ class ActorStep:
     transpose: bool = False
     reset_on_pause_ms: int = 0
     on_beat: bool = False
+    start_xy: tuple[float, float] | None = None
+    reacquire_label: str = ""
+    baseline_mode: str = "auto"
+    lead_ms: float = 80.0
+    trigger_color: tuple[int, int, int] | None = None
+    trigger_keys: str | list[str] = ""
+    tolerance: int | None = None
+    cooldown_ms: float = 250.0
+    min_ratio: float | None = None
 
 
 @dataclass

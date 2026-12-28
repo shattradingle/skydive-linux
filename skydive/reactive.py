@@ -2,16 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from .keymap import parse_key_spec
+from .keymap import MODIFIER_NAMES, parse_key_spec
 from .speech_control import addressed_stop
 
-KINDS = frozenset({"draw_path", "hold_and_track", "watch_trigger", "hold_key", "speech_loop", "audio_trigger"})
+KINDS = frozenset({
+    "draw_path",
+    "hold_and_track",
+    "watch_trigger",
+    "hold_key",
+    "speech_loop",
+    "audio_trigger",
+    "servo_target",
+})
 
 
 @dataclass
@@ -40,19 +49,58 @@ def _box(value: Any) -> tuple[float, ...]:
     return x, y, right, bottom
 
 
+def _normalize_key_specs(raw: Any) -> list[str | list[str]]:
+    """Normalize string/list/tuple trigger_keys into a list of key-chord specs accepted by parse_key_spec."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(p).strip() for p in raw if p is not None and str(p).strip()]
+        if not parts:
+            return []
+        # Treat ['ctrl', 's'] / ('shift', 'a') as a single chord when leading tokens are modifiers
+        if len(parts) >= 2 and all(p.lower() in MODIFIER_NAMES for p in parts[:-1]):
+            return [parts]
+        return list(parts)
+    raise ValueError("invalid trigger_keys")
+
+
+def _encode_rgb_jpeg(rgb: Any, quality: int = 85) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
 class VisualCue:
     """Edge-triggered ROI watcher. Rearm only after a quiet frame."""
 
-    def __init__(self, box: Any, threshold: float, color: Any = None, tolerance: int = 54) -> None:
+    def __init__(
+        self,
+        box: Any,
+        threshold: float = 0.06,
+        color: Any = None,
+        tolerance: int = 54,
+        baseline_mode: str = "auto",
+    ) -> None:
         self.box = _box(box)
         if not 0 < threshold <= 1:
             raise ValueError("invalid changed-pixel fraction")
-        self.threshold = threshold
+        self.threshold = float(threshold)
+        mode = str(baseline_mode or "auto").strip().lower()
+        if mode not in ("auto", "diff", "color"):
+            raise ValueError(f"invalid baseline_mode: {baseline_mode!r}")
+        self.baseline_mode = mode
         self.color = _coords(color, 3) if color is not None else None
         if self.color and max(self.color) > 255:
             raise ValueError("invalid RGB")
-        self.tolerance = max(1, min(120, tolerance))
+        if self.baseline_mode == "color" and self.color is None:
+            raise ValueError("color baseline_mode requires an RGB color")
+        self.tolerance = max(1, min(120, int(tolerance)))
         self.prev = None
+        self.baseline = None
         self.armed = True
 
     def update(self, rgb: Any) -> bool:
@@ -61,19 +109,35 @@ class VisualCue:
         h, w = rgb.shape[:2]
         x1, y1, x2, y2 = self.box
         left, top = int(x1 * w / 1000), int(y1 * h / 1000)
-        roi = rgb[top:math.ceil(y2 * h / 1000), left:math.ceil(x2 * w / 1000)].astype(np.int16)
+        roi = rgb[top:math.ceil(y2 * h / 1000), left:math.ceil(x2 * w / 1000)]
         if not roi.size:
             return False
         if self.color is not None:
-            active = np.all(np.abs(roi - np.asarray(self.color, dtype=np.int16)) <= self.tolerance, axis=2)
-        else:
-            prev, self.prev = self.prev, roi
-            if prev is None or prev.shape != roi.shape:
+            roi_i = roi.astype(np.int16)
+            active = np.all(np.abs(roi_i - np.asarray(self.color, dtype=np.int16)) <= self.tolerance, axis=2)
+            fraction = np.count_nonzero(active) / active.size
+            if fraction < self.threshold * 0.5:
+                self.armed = True
+        elif self.baseline_mode == "diff":
+            roi_i = roi.astype(np.int16)
+            prev, self.prev = self.prev, roi_i
+            if prev is None or prev.shape != roi_i.shape:
                 return False
-            active = np.max(np.abs(roi - prev), axis=2) >= self.tolerance
-        fraction = np.count_nonzero(active) / active.size
-        if fraction < self.threshold * 0.5:
-            self.armed = True
+            active = np.max(np.abs(roi_i - prev), axis=2) >= self.tolerance
+            fraction = np.count_nonzero(active) / active.size
+            if fraction < self.threshold * 0.5:
+                self.armed = True
+        else:
+            # Auto-calibrated background baseline with slow EMA strictly while quiet/untriggered
+            roi_f = roi.astype(np.float32)
+            if self.baseline is None or self.baseline.shape != roi_f.shape:
+                self.baseline = roi_f
+                return False
+            active = np.max(np.abs(roi_f - self.baseline), axis=2) >= self.tolerance
+            fraction = np.count_nonzero(active) / active.size
+            if fraction < self.threshold * 0.5:
+                self.armed = True
+                self.baseline = 0.98 * self.baseline + 0.02 * roi_f
         if fraction >= self.threshold and self.armed:
             self.armed = False
             return True
@@ -93,6 +157,7 @@ class ReactiveControl:
         self.start = time.monotonic()
         self.seq = 0
         self.deadline = self.start + max(0.01, min(60, step.track_timeout_ms / 1000))
+        self._raw_unavailable = not callable(getattr(actor.client, "capture_raw", None))
 
     def interrupted(self) -> bool:
         if self.actor._check_external_abort():
@@ -122,7 +187,13 @@ class ReactiveControl:
         try:
             step = self.step
             action = "drag" if step.kind in {"draw_path", "hold_and_track"} else "key"
-            for text in [step.target, str(step.keys), step.stop_keys] + [str(c.get("keys", "")) for c in step.cues]:
+            texts = [
+                step.target,
+                str(step.keys),
+                str(getattr(step, "trigger_keys", "")),
+                step.stop_keys,
+            ] + [str(c.get("keys", "")) for c in step.cues]
+            for text in texts:
                 if not text:
                     continue
                 verdict = self.actor.safety.inspect(target_label=text, action_type=action)
@@ -144,6 +215,95 @@ class ReactiveControl:
 
     async def capture(self) -> bytes:
         return await self.actor._capture_masked(region=self.region, quality=78)
+
+    async def capture_rgb(self) -> tuple[Any, float, bool]:
+        """Capture uint8 RGB array via zero-copy capture_raw() when available, else fallback to JPEG capture()."""
+        rgb, ts, used_raw, _ = await self._capture_rgb_opt_jpeg(need_jpeg=False)
+        return rgb, ts, used_raw
+
+    async def _capture_rgb_opt_jpeg(self, *, need_jpeg: bool) -> tuple[Any, float, bool, bytes]:
+        import numpy as np
+        from PIL import Image
+
+        client = self.actor.client
+        if not self._raw_unavailable:
+            raw_fn = getattr(client, "capture_raw", None)
+            if callable(raw_fn):
+                ctx = self.actor.overlay.self_masked() if self.actor.overlay is not None else contextlib.nullcontext()
+                try:
+                    async with ctx:
+                        raw = await raw_fn()
+                    rgb = np.asarray(raw.rgb, dtype=np.uint8)
+                    if rgb.ndim == 3 and rgb.shape[2] >= 3 and rgb.size > 0:
+                        if rgb.shape[2] > 3:
+                            rgb = rgb[:, :, :3]
+                        if self.region is not None:
+                            rx, ry, rw, rh = self.region
+                            dw, dh = self.actor.display_size
+                            fh, fw = rgb.shape[:2]
+                            x0 = max(0, min(fw - 1, int(round(rx * fw / max(1, dw)))))
+                            y0 = max(0, min(fh - 1, int(round(ry * fh / max(1, dh)))))
+                            x1 = max(x0 + 1, min(fw, int(round((rx + rw) * fw / max(1, dw)))))
+                            y1 = max(y0 + 1, min(fh, int(round((ry + rh) * fh / max(1, dh)))))
+                            rgb = rgb[y0:y1, x0:x1]
+                        raw_mono = getattr(raw, "mono_ms", None)
+                        ts = float(raw_mono) / 1000.0 if (raw_mono is not None and float(raw_mono) > 0.0) else time.monotonic()
+                        jpeg = _encode_rgb_jpeg(rgb) if need_jpeg else b""
+                        return rgb, ts, True, jpeg
+                except Exception:
+                    self._raw_unavailable = True
+
+        jpeg = await self.capture()
+        ts = time.monotonic()
+        with Image.open(io.BytesIO(jpeg)) as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        return rgb, ts, False, jpeg
+
+    def _norm_to_screen_f(self, pt: tuple[float, float]) -> tuple[float, float]:
+        if self.region is not None:
+            rx, ry, rw, rh = self.region
+            return rx + (pt[0] / 1000.0) * rw, ry + (pt[1] / 1000.0) * rh
+        dw, dh = self.actor.display_size
+        return (pt[0] / 1000.0) * dw, (pt[1] / 1000.0) * dh
+
+    def _clamp_screen(self, x: float, y: float) -> tuple[int, int]:
+        if self.region is not None:
+            rx, ry, rw, rh = self.region
+            return max(rx, min(rx + rw - 1, round(x))), max(ry, min(ry + rh - 1, round(y)))
+        dw, dh = self.actor.display_size
+        return max(0, min(dw - 1, round(x))), max(0, min(dh - 1, round(y)))
+
+    async def _try_reacquire(
+        self,
+        tracker: Any,
+        frame_rgb: Any,
+        *,
+        reacquire_label: str = "",
+    ) -> tuple[tuple[float, float], float] | None:
+        """Attempt fast coarse-to-fine full-frame template search, then optional FastOCR re-acquisition."""
+        hit = tracker.reacquire(frame_rgb, min_score=0.62)
+        if hit is not None:
+            return hit
+        label = str(reacquire_label or "").strip()
+        if not label:
+            return None
+        from .fast_ocr import get_fast_ocr
+
+        ocr_inst = self.actor._fast_ocr
+        if ocr_inst is None and getattr(self.actor, "_use_fast_ocr", False):
+            ocr_inst = get_fast_ocr()
+        if ocr_inst is None or not getattr(ocr_inst, "available", False):
+            return None
+        try:
+            jpeg = _encode_rgb_jpeg(frame_rgb)
+            res_list = ocr_inst.locate_targets(jpeg, [label])
+        except Exception:
+            return None
+        res = res_list[0] if res_list else None
+        if res is None or res.status != "found" or res.point is None:
+            return None
+        pt = tracker.reset_position_norm(*res.point, frame_or_jpeg=frame_rgb, score=1.0, refresh_template=True)
+        return pt, 1.0
 
     async def target(self, jpeg: bytes) -> Any:
         hits, ocr, vlm, kv = await self.actor._locate_batch(jpeg, [self.step.target], self.http, region=self.region)
@@ -200,16 +360,18 @@ class ReactiveControl:
             self.seq = events[-1].seq
         return [e for e in events if e.received >= self.start and e.onset >= self.start - 0.25]
 
-    async def hold_and_track(self) -> None:
+    async def hold_and_track(self, *, reacquire_label: str | None = None) -> None:
         from .tracking import LocalMotionTracker
 
-        jpeg = await self.capture()
-        hit = await self.target(jpeg)
+        label = str(self.step.reacquire_label if reacquire_label is None else (reacquire_label or ""))
+        direct_target = self.step.target.strip().lower().startswith(("@xy:", "@cursor"))
+        init_rgb, _, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=not direct_target)
+        hit = await self.target(init_jpeg)
         if not hit or self.interrupted() or time.monotonic() >= self.deadline:
             return
-        tracker = LocalMotionTracker(jpeg, *hit.point, radius=24)
+        tracker = LocalMotionTracker(init_rgb, *hit.point, radius=24, allow_in_place_handoff=False)
         await self.move(self.actor._norm_to_screen(hit.point, self.region))
-        frames = lost = 0
+        frames = lost = reacquires = 0
         client = self.actor.client
         try:
             if self.interrupted():
@@ -226,14 +388,23 @@ class ReactiveControl:
                 ):
                     self.result.status = "interrupted"
                     break
-                frame = await self.capture()
-                point, _, score = tracker.update(frame)
+                frame_rgb, _, _ = await self.capture_rgb()
+                point, _, score = tracker.update(frame_rgb)
                 frames += 1
                 if score < 0.4:
                     lost += 1
-                    if lost >= 5:
-                        self.result.status = "lost"
-                        break
+                    if lost >= 2:
+                        reacquired = await self._try_reacquire(tracker, frame_rgb, reacquire_label=label)
+                        if reacquired is not None:
+                            point, score = reacquired
+                            lost = 0
+                            reacquires += 1
+                            if self.interrupted() or time.monotonic() >= self.deadline:
+                                break
+                            await self.move(self.actor._norm_to_screen(point, self.region))
+                        elif lost >= 5:
+                            self.result.status = "lost"
+                            break
                 else:
                     lost = 0
                     if self.interrupted() or time.monotonic() >= self.deadline:
@@ -242,7 +413,176 @@ class ReactiveControl:
                 await asyncio.sleep(0.001)
         finally:
             await client.button("left", False)
-            self.result.metrics.update(frames=frames, fps=round(frames / max(.001, time.monotonic() - self.start), 2))
+            self.result.metrics.update(
+                frames=frames,
+                fps=round(frames / max(.001, time.monotonic() - self.start), 2),
+                reacquires=reacquires,
+                used_raw=used_raw,
+            )
+
+    async def servo_target(
+        self,
+        start_xy: tuple[float, float] | None = None,
+        *,
+        watch_box: Any = None,
+        lead_ms: float | None = None,
+        trigger_color: Any = None,
+        trigger_keys: str | list[str] | tuple[str, ...] | None = None,
+        track_timeout_ms: float | None = None,
+        repeat: int | None = None,
+        cooldown_ms: float | None = None,
+        min_ratio: float | None = None,
+        tolerance: int | None = None,
+        reacquire_label: str | None = None,
+        baseline_mode: str | None = None,
+    ) -> None:
+        from .tracking import LocalMotionTracker
+
+        s = self.step
+        eff_timeout_ms = float(track_timeout_ms if track_timeout_ms is not None else s.track_timeout_ms)
+        deadline = self.start + max(0.01, min(60.0, eff_timeout_ms / 1000.0))
+        eff_watch_box = watch_box if watch_box is not None else s.watch_box
+        eff_lead_ms = max(0.0, min(1000.0, float(lead_ms if lead_ms is not None else s.lead_ms)))
+        eff_trigger_color = (
+            trigger_color
+            if trigger_color is not None
+            else (s.trigger_color if s.trigger_color is not None else s.color)
+        )
+        raw_tkeys = trigger_keys if trigger_keys is not None else (s.trigger_keys if s.trigger_keys else s.keys)
+        key_specs = _normalize_key_specs(raw_tkeys)
+        for ks in key_specs:
+            if parse_key_spec(ks)[1] is None:
+                raise ValueError(f"invalid trigger key: {ks!r}")
+        eff_repeat = max(1, min(256, int(repeat if repeat is not None else s.repeat)))
+        eff_cooldown_s = max(0.0, float(cooldown_ms if cooldown_ms is not None else s.cooldown_ms) / 1000.0)
+        eff_min_ratio = float(min_ratio if min_ratio is not None else (s.min_ratio if s.min_ratio is not None else 0.06))
+        eff_tolerance = int(tolerance if tolerance is not None else (s.tolerance if s.tolerance is not None else 65))
+        eff_label = str(reacquire_label if reacquire_label is not None else s.reacquire_label)
+        eff_baseline_mode = str(baseline_mode if baseline_mode is not None else s.baseline_mode)
+
+        cue: VisualCue | None = None
+        if eff_watch_box is not None and key_specs:
+            cue = VisualCue(
+                eff_watch_box,
+                threshold=eff_min_ratio,
+                color=eff_trigger_color,
+                tolerance=eff_tolerance,
+                baseline_mode=eff_baseline_mode,
+            )
+
+        explicit_xy = start_xy if start_xy is not None else s.start_xy
+        if explicit_xy is None and not s.target and s.points:
+            explicit_xy = s.points[0]
+        if explicit_xy is not None:
+            start_pt: tuple[float, float] = _coords(explicit_xy, 2)  # type: ignore[assignment]
+            init_rgb, init_ts, used_raw, _ = await self._capture_rgb_opt_jpeg(need_jpeg=False)
+        elif s.target:
+            direct = s.target.strip().lower().startswith(("@xy:", "@cursor"))
+            init_rgb, init_ts, used_raw, init_jpeg = await self._capture_rgb_opt_jpeg(need_jpeg=not direct)
+            hit = await self.target(init_jpeg)
+            if not hit or self.interrupted() or time.monotonic() >= deadline:
+                return
+            start_pt = hit.point
+        else:
+            raise ValueError("servo_target requires target or start_xy")
+
+        if self.interrupted() or time.monotonic() >= deadline:
+            return
+
+        tracker = LocalMotionTracker(init_rgb, *start_pt, radius=24, allow_in_place_handoff=False)
+        if cue is not None and eff_trigger_color is None:
+            # Seed auto-baseline with initial quiet frame so first cue frame can fire immediately
+            cue.update(init_rgb)
+
+        prev_sx, prev_sy = self._norm_to_screen_f(start_pt)
+        prev_ts = init_ts
+        prev_now = time.monotonic()
+        vx = vy = 0.0
+        vel_samples = 0
+        lead_s = eff_lead_ms / 1000.0
+        frames = lost = reacquires = fired = 0
+        last_fire = 0.0
+        alpha = 0.45  # ~3-frame EMA smoothing factor
+
+        await self.move(self._clamp_screen(prev_sx, prev_sy))
+
+        try:
+            while time.monotonic() < deadline and not self.interrupted():
+                frame_rgb, frame_ts, _ = await self.capture_rgb()
+                now = time.monotonic()
+                frames += 1
+
+                # Track target position & update EMA velocity
+                point, _, score = tracker.update(frame_rgb)
+                reacquired_jump = False
+                if score < 0.4:
+                    lost += 1
+                    if lost >= 2:
+                        reacquired = await self._try_reacquire(tracker, frame_rgb, reacquire_label=eff_label)
+                        if reacquired is not None:
+                            point, score = reacquired
+                            lost = 0
+                            reacquires += 1
+                            reacquired_jump = True
+                        elif lost >= 5:
+                            self.result.status = "lost"
+                            break
+                else:
+                    lost = 0
+
+                if score >= 0.4:
+                    cur_sx, cur_sy = self._norm_to_screen_f(point)
+                    if reacquired_jump:
+                        vx = vy = 0.0
+                        vel_samples = 0
+                    else:
+                        dt = frame_ts - prev_ts
+                        if dt <= 0.0 or dt > 0.5:
+                            dt = now - prev_now
+                        if 0.001 <= dt <= 0.5:
+                            inst_vx = max(-6000.0, min(6000.0, (cur_sx - prev_sx) / dt))
+                            inst_vy = max(-6000.0, min(6000.0, (cur_sy - prev_sy) / dt))
+                            if vel_samples == 0:
+                                vx, vy = inst_vx, inst_vy
+                            else:
+                                vx = alpha * inst_vx + (1.0 - alpha) * vx
+                                vy = alpha * inst_vy + (1.0 - alpha) * vy
+                            vel_samples += 1
+                    prev_sx, prev_sy = cur_sx, cur_sy
+                    prev_ts = frame_ts
+                    prev_now = now
+
+                    aim_pt = self._clamp_screen(cur_sx + vx * lead_s, cur_sy + vy * lead_s)
+                    if self.interrupted() or time.monotonic() >= deadline:
+                        break
+                    await self.move(aim_pt)
+
+                # Check visual alignment cue and fire trigger_keys with <30ms latency
+                if cue is not None and cue.update(frame_rgb):
+                    if fired == 0 or (now - last_fire) >= eff_cooldown_s:
+                        if self.interrupted() or time.monotonic() >= deadline:
+                            break
+                        last_fire = now
+                        self.result.metrics["decision_ms"] = round((time.monotonic() - now) * 1000.0, 2)
+                        for ks in key_specs:
+                            await self.actor._press_chord(ks, hold_ms=4.0)
+                        fired += 1
+                        if fired >= eff_repeat:
+                            break
+                await asyncio.sleep(0.001)
+            if cue is not None and fired == 0 and self.result.status == "ok":
+                self.result.status = "timeout"
+        finally:
+            self.result.metrics.update(
+                frames=frames,
+                fps=round(frames / max(.001, time.monotonic() - self.start), 2),
+                fired=fired,
+                reacquires=reacquires,
+                used_raw=used_raw,
+                vx_px_s=round(vx, 2),
+                vy_px_s=round(vy, 2),
+                lead_ms=round(eff_lead_ms, 1),
+            )
 
     async def hold_key(self) -> None:
         mods, key = parse_key_spec(self.step.keys)
@@ -255,19 +595,29 @@ class ReactiveControl:
             await self.actor.client.key(key, False)
 
     async def watch_trigger(self) -> None:
-        import numpy as np
-        from PIL import Image
-
         s = self.step
         configs = s.cues or [{"watch_box": s.watch_box, "keys": s.keys, "color": s.color}]
         if len(configs) > 24:
             raise ValueError("too many cues")
-        cues = [(VisualCue(c["watch_box"], float(c.get("threshold", s.threshold)), c.get("color")),
-                 c.get("keys", s.keys)) for c in configs]
+        default_tol = int(s.tolerance if s.tolerance is not None else 54)
+        cues = [
+            (
+                VisualCue(
+                    c["watch_box"],
+                    float(c.get("threshold", s.threshold)),
+                    c.get("color"),
+                    tolerance=int(c.get("tolerance", default_tol) or default_tol),
+                    baseline_mode=str(c.get("baseline_mode") or s.baseline_mode or "auto"),
+                ),
+                c.get("keys", s.keys),
+            )
+            for c in configs
+        ]
         click = any(not keys for _, keys in cues)
         if click and (not s.target or len(cues) != 1):
             raise ValueError("supply keys or one explicit click target")
-        hit = await self.target(await self.capture()) if click else None
+        init_jpeg = await self.capture() if click else b""
+        hit = await self.target(init_jpeg) if click else None
         if click and not hit:
             return
         for _, keys in cues:
@@ -275,11 +625,11 @@ class ReactiveControl:
                 raise ValueError("invalid trigger key")
         last = [0.0] * len(cues)
         frames = fired = 0
+        used_raw = False
         while time.monotonic() < self.deadline and not self.interrupted():
-            jpeg = await self.capture()
+            rgb, _, raw_ok = await self.capture_rgb()
+            used_raw = used_raw or raw_ok
             sampled = time.monotonic()
-            with Image.open(io.BytesIO(jpeg)) as im:
-                rgb = np.asarray(im.convert("RGB"))
             frames += 1
             for i, (cue, keys) in enumerate(cues):
                 if not cue.update(rgb) or sampled - last[i] < max(0.04, s.interval_ms / 1000):
@@ -291,7 +641,7 @@ class ReactiveControl:
                 if keys:
                     await self.actor._press_chord(keys)
                 else:
-                    if self.actor._check_chrome_guard(s.target, hit, jpeg):
+                    if self.actor._check_chrome_guard(s.target, hit, init_jpeg):
                         self.result.status = "blocked_chrome"
                         return
                     ok, blocked = await self.actor._execute_click(s.target, hit, self.region)
@@ -306,7 +656,7 @@ class ReactiveControl:
             if fired >= max(1, min(256, s.repeat)) or self.result.status != "ok":
                 break
             await asyncio.sleep(0.001)
-        self.result.metrics.update(frames=frames, fired=fired)
+        self.result.metrics.update(frames=frames, fired=fired, used_raw=used_raw)
         if not fired and self.result.status == "ok":
             self.result.status = "timeout"
 

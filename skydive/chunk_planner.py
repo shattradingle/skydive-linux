@@ -259,10 +259,14 @@ Rules:
 REACTION_PROMPT = """
 Local real-time controls (use in the same chunk as Start for fast tasks, repeat on later rounds):
 - draw_path: points:[[x,y],[x,y],...], drag_duration_ms per stroke (use 4-8 waypoints for arcs/bridges/roofs; faster and smoother than straight drag).
-- hold_and_track: target:"@xy:x,y", track_timeout_ms, optional release_on:"phrase1|phrase2". Press and follow a moving field/object; releases on matching speech.
+- hold_and_track: target:"@xy:x,y", track_timeout_ms, optional release_on:"phrase1|phrase2", reacquire_label:"text" (re-acquires via full-frame template search + FastOCR across abrupt jumps without dropping mouse button).
 - watch_trigger: watch_box:[left,top,right,bottom], keys:"1" or target, threshold:0.06 changed pixel fraction,
+  baseline_mode:"auto"|"diff" (auto calibrates quiet background baseline when color is omitted),
   optional color:[R,G,B] to trigger on appearance, repeat, interval_ms, track_timeout_ms. For independent key lanes
   pass cues:[{"watch_box":[x1,y1,x2,y2],"keys":"a","color":[R,G,B]}]. Keep boxes tight around the cue.
+- servo_target: target:"@xy:x,y" (or start_xy:[x,y]), lead_ms:80, optional watch_box:[x1,y1,x2,y2],
+  trigger_color:[R,G,B], trigger_keys:"space", reacquire_label, cooldown_ms:250, repeat, track_timeout_ms.
+  Tracks moving target with velocity-lead pointer aiming and fires trigger_keys on alignment cue.
 - speech_loop: keys (repeated), interval_ms, addressee (your name), stop_keys, track_timeout_ms.
   Use for repeated keypress work while listening for a direct stop command, ignoring negations, quotes and other names.
 - audio_trigger: keys, sample_notes:N (learn first N notes then trigger on exact pitch match, 0=each onset), transpose:bool, reset_on_pause_ms:N (relearn reference after pause), on_beat:bool (align press to next beat), repeat, track_timeout_ms.
@@ -278,8 +282,9 @@ Choose the right local real-time control for fast tasks (arm it in the SAME chun
 - Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
 - Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, reset_on_pause_ms, on_beat, repeat, track_timeout_ms).
-- Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, threshold, repeat, track_timeout_ms).
-- Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, track_timeout_ms).
+- Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
+- Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, reacquire_label, track_timeout_ms).
+- Velocity-lead tracking & timed firing on moving target -> servo_target(target or start_xy, lead_ms, watch_box, trigger_color, trigger_keys, reacquire_label, repeat, track_timeout_ms).
 Pin facts, rules, and corrections in memory_set before they vanish. Use memory_delete for stale keys. Act on the latest request.
 Never operate page header controls, mute, exit or navigate away, unless explicitly asked. Do not keep clicking Start. Only return done:true at the final result with no actions.
 """
@@ -348,14 +353,33 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
 
 
 def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int, int] | None) -> list[ActorStep]:
+    def _opt_int(val: Any, default: int) -> int:
+        return default if val is None else int(val)
+
+    def _opt_float(val: Any, default: float) -> float:
+        return default if val is None else float(val)
+
+    def _opt_rgb(val: Any) -> tuple[int, int, int] | None:
+        if isinstance(val, (list, tuple)) and len(val) == 3 and all(v is not None for v in val):
+            return (int(val[0]), int(val[1]), int(val[2]))
+        return None
+
     out: list[ActorStep] = []
     for item in raw_steps:
         if not isinstance(item, dict):
             continue
         reg = item.get("region")
-        step_reg = tuple(int(v) for v in reg) if isinstance(reg, list) and len(reg) == 4 else default_region
+        step_reg = (
+            tuple(int(v) for v in reg)
+            if isinstance(reg, list) and len(reg) == 4 and all(v is not None for v in reg)
+            else default_region
+        )
         crect = item.get("card_rect")
-        card_rect = tuple(int(v) for v in crect) if isinstance(crect, list) and len(crect) == 4 else None
+        card_rect = (
+            tuple(int(v) for v in crect)
+            if isinstance(crect, list) and len(crect) == 4 and all(v is not None for v in crect)
+            else None
+        )
         raw_fields = item.get("fields") or []
         fields = [
             (str(p[0]), str(p[1]))
@@ -371,9 +395,22 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         wbox = item.get("watch_box")
         watch_box = (
             (float(wbox[0]), float(wbox[1]), float(wbox[2]), float(wbox[3]))
-            if isinstance(wbox, (list, tuple)) and len(wbox) == 4
+            if isinstance(wbox, (list, tuple)) and len(wbox) == 4 and all(v is not None for v in wbox)
             else None
         )
+        sxy = item.get("start_xy")
+        start_xy = (
+            (float(sxy[0]), float(sxy[1]))
+            if isinstance(sxy, (list, tuple)) and len(sxy) == 2 and sxy[0] is not None and sxy[1] is not None
+            else None
+        )
+        raw_tk = item.get("trigger_keys")
+        if raw_tk is None:
+            trigger_keys: str | list[str] = ""
+        elif isinstance(raw_tk, (list, tuple)):
+            trigger_keys = [str(k) for k in raw_tk if k is not None and str(k).strip()]
+        else:
+            trigger_keys = str(raw_tk)
         raw_kind = str(item.get("kind") or "click").strip()
         if raw_kind == "type":
             raw_kind = "type_text"
@@ -385,46 +422,58 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 fields=fields,
                 drags=drags,
                 drag_to=str(item.get("drag_to") or ""),
-                drag_steps=int(item.get("drag_steps", 12)),
-                drag_duration_ms=float(item.get("drag_duration_ms", 110.0)),
-                scroll_dx=float(item.get("scroll_dx", 0.0)),
-                scroll_dy=float(item.get("scroll_dy", 0.0)),
+                drag_steps=_opt_int(item.get("drag_steps"), 12),
+                drag_duration_ms=_opt_float(item.get("drag_duration_ms"), 110.0),
+                scroll_dx=_opt_float(item.get("scroll_dx"), 0.0),
+                scroll_dy=_opt_float(item.get("scroll_dy"), 0.0),
                 text=str(item.get("text") or ""),
                 keys=item.get("keys") if item.get("keys") is not None else "",
-                key_code=int(item.get("key_code", 0)),
+                key_code=_opt_int(item.get("key_code"), 0),
                 clear_first=bool(item.get("clear_first", True)),
                 commit_enter=bool(item.get("commit_enter", False)),
                 instant_paste=item.get("instant_paste"),
                 region=step_reg,  # type: ignore[arg-type]
                 card_rect=card_rect,  # type: ignore[arg-type]
-                click_delay_ms=float(item.get("click_delay_ms", 18.0)),
+                click_delay_ms=_opt_float(item.get("click_delay_ms"), 18.0),
                 wait_after=bool(item.get("wait_after", False)),
                 button=str(item.get("button") or "left"),
-                click_count=int(item.get("click_count", 1)),
+                click_count=_opt_int(item.get("click_count"), 1),
                 zoom_refine=bool(item.get("zoom_refine", False)),
                 verify_effect=item.get("verify_effect"),
                 click_after=bool(item.get("click_after", True)),
                 follow_cursor=bool(item.get("follow_cursor", False)),
-                track_timeout_ms=float(item.get("track_timeout_ms", 9000.0)),
+                track_timeout_ms=_opt_float(item.get("track_timeout_ms"), 9000.0),
                 settle_ms=float(item["settle_ms"]) if item.get("settle_ms") is not None else None,
                 watch_box=watch_box,
-                repeat=int(item.get("repeat", 1)),
-                idle_timeout_ms=float(item.get("idle_timeout_ms", 8000.0)),
+                repeat=_opt_int(item.get("repeat"), 1),
+                idle_timeout_ms=_opt_float(item.get("idle_timeout_ms"), 8000.0),
                 click_offset=tuple(int(v) for v in item["click_offset"])
-                if isinstance(item.get("click_offset"), (list, tuple)) and len(item["click_offset"]) == 2 else (0, 0),
+                if isinstance(item.get("click_offset"), (list, tuple))
+                and len(item["click_offset"]) == 2
+                and all(v is not None for v in item["click_offset"])
+                else (0, 0),
                 points=item.get("points") or item.get("path") or [],
                 cues=item.get("cues") or [],
-                color=item.get("color"),
-                threshold=float(item.get("threshold", .08)),
-                hold_ms=float(item.get("hold_ms", 300)),
-                interval_ms=float(item.get("interval_ms", 180)),
+                color=_opt_rgb(item.get("color")),
+                threshold=_opt_float(item.get("threshold"), 0.08),
+                hold_ms=_opt_float(item.get("hold_ms"), 300.0),
+                interval_ms=_opt_float(item.get("interval_ms"), 180.0),
                 addressee=str(item.get("addressee") or ""),
                 release_on=str(item.get("release_on") or ""),
                 stop_keys=str(item.get("stop_keys") or ""),
-                sample_notes=int(item.get("sample_notes", 0)),
+                sample_notes=_opt_int(item.get("sample_notes"), 0),
                 transpose=bool(item.get("transpose", False)),
-                reset_on_pause_ms=int(item.get("reset_on_pause_ms") or 0),
+                reset_on_pause_ms=_opt_int(item.get("reset_on_pause_ms"), 0),
                 on_beat=bool(item.get("on_beat", False)),
+                start_xy=start_xy,
+                reacquire_label=str(item.get("reacquire_label") or ""),
+                baseline_mode=str(item.get("baseline_mode") or "auto").strip().lower() or "auto",
+                lead_ms=_opt_float(item.get("lead_ms"), 80.0),
+                trigger_color=_opt_rgb(item.get("trigger_color")),
+                trigger_keys=trigger_keys,
+                tolerance=int(item["tolerance"]) if item.get("tolerance") is not None else None,
+                cooldown_ms=_opt_float(item.get("cooldown_ms"), 250.0),
+                min_ratio=float(item["min_ratio"]) if item.get("min_ratio") is not None else None,
             )
         )
     return out
