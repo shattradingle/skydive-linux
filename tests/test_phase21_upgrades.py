@@ -182,6 +182,44 @@ async def test_empty_200_body_fails_cleanly_without_raw_json_decode_error():
         assert not res.ok and "ValueError" in res.error
 
 
+def test_safety_guard_allows_canvas_erase_tool_but_blocks_destructive_erase():
+    from skydive.safety_guard import ActionSafetyGuard
+
+    guard = ActionSafetyGuard(review_mode="block")
+    assert guard.inspect(target_label="Erase E", action_type="click").safe
+    assert guard.inspect(target_label="Erase", action_type="click").safe
+    assert not guard.inspect(target_label="Erase all data", action_type="click").safe
+    assert not guard.inspect(target_label="Erase disk", action_type="click").safe
+
+
+async def test_visual_stream_stop_waits_for_inflight_capture_without_cancel():
+    import asyncio
+
+    entered = asyncio.Event()
+    finished = False
+
+    class SlowCaptureClient:
+        async def capture(self, *args, **kwargs):
+            nonlocal finished
+            entered.set()
+            await asyncio.sleep(0.08)
+            finished = True
+            return SimpleNamespace(jpeg_bytes=_solid_jpg((90, 90, 90)), frame_hash="h1")
+
+    stream = VisualEventStream(SlowCaptureClient(), target_fps=20.0)
+    await stream.start()
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    await stream.stop()
+    assert finished is True
+
+
+def test_parse_steps_aliases_type_to_type_text():
+    from skydive.chunk_planner import _parse_steps_list
+
+    steps = _parse_steps_list([{"kind": "type", "text": "4200"}], None)
+    assert len(steps) == 1 and steps[0].kind == "type_text" and steps[0].text == "4200"
+
+
 async def test_audio_trigger_lookback_catches_sample_started_before_turn():
     now = time.monotonic()
     # Sample of 3 notes [60, 62, 64] began 1.0s BEFORE step start, then repeats after start

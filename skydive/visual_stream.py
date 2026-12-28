@@ -283,10 +283,14 @@ class VisualEventStream:
     async def stop(self) -> None:
         self._running = False
         if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            task = self._task
             self._task = None
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError, Exception):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
 
     async def _loop(self) -> None:
         period = 1.0 / self.target_fps

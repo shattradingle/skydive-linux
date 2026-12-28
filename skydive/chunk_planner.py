@@ -272,12 +272,16 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
 LIVE_PROMPT = """Control the visible desktop in real time. Emit one terse JSON object, no markdown:
 {"steps":[{"kind":"click","target":"visible label or @xy:500,650"}],"memory_set":{"fact":"value"},"done":false}.
 Use the cyan 0..1000 grid. Image 1 is NOW. If Image 2 is attached, it is a numbered timeline strip (#1..#N, T-X.Xs) of recent screen frames; amber [VOICE ONSET] marks the exact frame visible when speech began.
-Batch visible inputs. click_many takes targets, drag takes target and drag_to, drag_many takes drags:[[from,to]].
-fill_cells takes fields:[["@xy:x,y","value"]] and types/replaces each spreadsheet cell then Enter. hotkey takes keys.
+Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
+Choose the right local real-time control for fast tasks (arm it in the SAME chunk as Start, and re-arm on new rounds):
+- Identical objects physically shuffling/swapping -> watch_and_track(repeat:10) (NEVER for slideshows, grids, drawing, or audio).
+- Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
+- Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
+- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, repeat, track_timeout_ms).
+- Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, threshold, repeat, track_timeout_ms).
+- Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, track_timeout_ms).
 Pin facts, rules, and corrections in memory_set before they vanish. Use memory_delete for stale keys. Act on the latest request.
-Never operate page header controls, mute, exit or navigate away, unless explicitly asked. Avoid stale or duplicate inputs.
-Do not keep clicking Start. Wait through transitions. Only return done:true at the final result with no actions.
-ONLY when identical physical objects rapidly swap/shuffle positions (e.g. cups/shells), add {"kind":"watch_and_track","repeat":10} in the SAME chunk as Start; NEVER use watch_and_track for slideshows, grids, drawing, or audio tasks.
+Never operate page header controls, mute, exit or navigate away, unless explicitly asked. Do not keep clicking Start. Only return done:true at the final result with no actions.
 """
 
 
@@ -370,9 +374,12 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
             if isinstance(wbox, (list, tuple)) and len(wbox) == 4
             else None
         )
+        raw_kind = str(item.get("kind") or "click").strip()
+        if raw_kind == "type":
+            raw_kind = "type_text"
         out.append(
             ActorStep(
-                kind=str(item.get("kind") or "click"),
+                kind=raw_kind,
                 target=str(item.get("target") or ""),
                 targets=[str(t) for t in (item.get("targets") or [])],
                 fields=fields,
@@ -1056,7 +1063,7 @@ class ChunkPlanner:
             payload: dict[str, Any] = {
                 "model": ordered_models[0],
                 "temperature": 0.0,
-                "max_tokens": 512 if self.realtime else 4096,
+                "max_tokens": 1024 if self.realtime else 4096,
                 "messages": outbound_messages,
             }
             if eff_reasoning and self._supports_reasoning_effort:

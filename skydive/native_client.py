@@ -280,6 +280,9 @@ class NativeWaylandClient:
                 self.proc.stdin.write((line + "\n").encode("utf-8"))
                 await asyncio.wait_for(self.proc.stdin.drain(), timeout=self.cmd_timeout_s)
                 raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=self.cmd_timeout_s)
+            except asyncio.CancelledError:
+                await self._abort_proc()
+                raise
             except TimeoutError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"skydive_wl command timeout (stalled): {line.split()[0]}") from exc
@@ -289,7 +292,11 @@ class NativeWaylandClient:
             if not raw:
                 await self._abort_proc()
                 raise RuntimeError("skydive_wl closed stdout unexpectedly")
-            return json.loads(raw.decode("utf-8"))
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                await self._abort_proc()
+                raise RuntimeError(f"skydive_wl stdout framing desync during {line.split()[0]}") from exc
 
     async def ping(self) -> dict[str, Any]:
         info = await self._cmd("PING")
@@ -343,6 +350,12 @@ class NativeWaylandClient:
                     )
                 else:
                     jpg = b""
+            except asyncio.CancelledError:
+                await self._abort_proc()
+                raise
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                await self._abort_proc()
+                raise RuntimeError(f"skydive_wl stdout framing desync during {label}") from exc
             except TimeoutError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"skydive_wl {label} timeout (stalled)") from exc
