@@ -285,7 +285,7 @@ class NativeWaylandClient:
         if self._last_raw_shm:
             candidates.add(self._last_raw_shm.lstrip("/"))
             self._last_raw_shm = None
-        if pid is not None and pid > 0:
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
             candidates.add(f"skydive-raw-{pid}")
         for name in candidates:
             if not _is_valid_raw_shm_name(name):
@@ -294,7 +294,7 @@ class NativeWaylandClient:
                 (Path("/dev/shm") / name).unlink()
 
     async def close(self) -> None:
-        pid = self.proc.pid if self.proc is not None else None
+        pid = getattr(self.proc, "pid", None) if self.proc is not None else None
         try:
             if self.proc and self.proc.returncode is None:
                 try:
@@ -316,7 +316,7 @@ class NativeWaylandClient:
 
     async def _abort_proc(self) -> None:
         proc = self.proc
-        pid = proc.pid if proc is not None else None
+        pid = getattr(proc, "pid", None) if proc is not None else None
         self.proc = None
         try:
             if proc and proc.returncode is None:
