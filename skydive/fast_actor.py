@@ -538,8 +538,8 @@ class FastActor:
         try:
             for code, mask in mods:
                 mod_mask |= mask
-                await self.client.key(code, True)
                 pressed_mods.append(code)
+                await self.client.key(code, True)
             if mod_mask:
                 await self.client.modifiers(mod_mask)
             if main_code is not None and not (len(mods) == 1 and mods[0][0] == main_code):
@@ -583,11 +583,13 @@ class FastActor:
             if not mapping:
                 continue
             code, need_shift = mapping
-            if need_shift:
-                await self.client.modifiers(MOD_SHIFT)
             try:
-                await self.client.key(code, True)
-                await self.client.key(code, False)
+                if need_shift:
+                    await self.client.modifiers(MOD_SHIFT)
+                try:
+                    await self.client.key(code, True)
+                finally:
+                    await self.client.key(code, False)
             finally:
                 if need_shift:
                     await self.client.modifiers(0)
@@ -1221,12 +1223,12 @@ class FastActor:
                     self.takeover.note_agent_move(sx1, sy1)
                     await self.client.move_abs(sx1, sy1)
                     await asyncio.sleep(0.01)
-                    await self.client.button("left", True)
-                    await asyncio.sleep(0.015)
                     n_steps = max(2, int(step.drag_steps))
                     dt_s = max(0.002, (step.drag_duration_ms / 1000.0) / n_steps)
                     drag_takeover: TakeoverEvent | None = None
                     try:
+                        await self.client.button("left", True)
+                        await asyncio.sleep(0.015)
                         for s_i in range(1, n_steps + 1):
                             if self._check_external_abort():
                                 break
@@ -1346,12 +1348,12 @@ class FastActor:
                         self.takeover.note_agent_move(sx1, sy1)
                         await self.client.move_abs(sx1, sy1)
                         await asyncio.sleep(0.01)
-                        await self.client.button("left", True)
-                        await asyncio.sleep(0.012)
                         n_steps = max(2, int(step.drag_steps))
                         dt_s = max(0.002, (step.drag_duration_ms / 1000.0) / n_steps)
                         drag_tk: TakeoverEvent | None = None
                         try:
+                            await self.client.button("left", True)
+                            await asyncio.sleep(0.012)
                             for s_i in range(1, n_steps + 1):
                                 if self._check_external_abort():
                                     break

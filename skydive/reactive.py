@@ -460,11 +460,11 @@ class ReactiveControl:
             init_rgb, *hit.point, radius=24, min_score=min_track_score, allow_in_place_handoff=False,
         )
         await self.move(self.actor._norm_to_screen(hit.point, self.region))
+        if self.interrupted():
+            return
         frames = lost = reacquires = 0
         client = self.actor.client
         try:
-            if self.interrupted():
-                return
             await client.button("left", True)
             while time.monotonic() < self.deadline and not self.interrupted():
                 release_terms = [t.strip().casefold() for t in (self.step.release_on or "").split("|") if t.strip()]
