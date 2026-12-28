@@ -288,15 +288,24 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
         return obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
         pass
-    # Scan from the last JSON object candidate backwards if reasoning prose contained stray braces
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(0))
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+    # Scan backwards for balanced JSON dicts (handles CLI banners, hooks, or stray braces in prose)
+    decoder = json.JSONDecoder()
+    candidates: list[dict[str, Any]] = []
+    pos = len(text)
+    while True:
+        idx = text.rfind("{", 0, pos)
+        if idx < 0:
+            break
+        try:
+            parsed, _end = decoder.raw_decode(text, idx)
+            if isinstance(parsed, dict):
+                if "steps" in parsed or "done" in parsed:
+                    return parsed
+                candidates.append(parsed)
+        except json.JSONDecodeError:
+            pass
+        pos = idx
+    return candidates[0] if candidates else None
 
 
 def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int, int] | None) -> list[ActorStep]:
@@ -605,9 +614,22 @@ class ChunkPlanner:
             parts.append(f"Reflection note: {reflection_hint}")
         parts.append("Inspect the screenshot if supported and return ONLY the JSON object.")
         prompt = "\n\n".join(parts)
+        fallback_cmd: list[str] | None = None
         if cli_name == "claude":
             cmd = [cli_path, "-p", prompt, "--output-format", "text"]
         elif cli_name == "codex":
+            fallback_cmd = [
+                cli_path,
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "-s",
+                "read-only",
+                "-i",
+                img_path,
+                "--",
+                prompt,
+            ]
             cmd = [
                 cli_path,
                 "exec",
@@ -617,6 +639,18 @@ class ChunkPlanner:
                 "read-only",
                 "-i",
                 img_path,
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--effort",
+                "low",
+                "--no-read-memories",
+                "--no-subagents",
+                "--disable",
+                "hooks",
+                "--web-search",
+                "disabled",
+                "-C",
+                str(Path(img_path).parent),
                 "--",
                 prompt,
             ]
@@ -643,8 +677,18 @@ class ChunkPlanner:
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
             raw = stdout.decode("utf-8", errors="replace").strip()
+            err_raw = stderr.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0 and not raw and fallback_cmd is not None and "unexpected argument" in err_raw.lower():
+                proc = await asyncio.create_subprocess_exec(
+                    *fallback_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+                raw = stdout.decode("utf-8", errors="replace").strip()
+                err_raw = stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0 and not raw:
-                err_s = stderr.decode("utf-8", errors="replace").strip()[:160]
+                err_s = err_raw[:160]
                 return None, f"cli_planner_failed:{cli_name}:{err_s}"
             parsed = _extract_json_object(raw)
             if parsed is None:

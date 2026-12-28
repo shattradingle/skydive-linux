@@ -501,16 +501,75 @@ async def test_chunk_planner_codex_cli_args_and_reply_history(monkeypatch: pytes
     assert res.route == "cli_planner"
     assert len(seen_cmds) == 2
 
-    # Verify exact codex exec flags and '--' separator before prompt
+    # Verify exact codex exec low-latency flags and '--' separator before prompt
     cmd1 = seen_cmds[0]
     assert cmd1[:7] == ["/usr/bin/codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-i"]
-    assert cmd1[8] == "--"
+    assert "--ignore-user-config" in cmd1
+    assert "--effort" in cmd1 and cmd1[cmd1.index("--effort") + 1] == "low"
+    assert "--disable" in cmd1 and cmd1[cmd1.index("--disable") + 1] == "hooks"
+    assert cmd1[-2] == "--"
     img_path_1 = Path(cmd1[7])
     assert not img_path_1.exists()  # temp screenshot cleaned up
 
     # Round 2 prompt must include Round 1's reply snippet in history
-    prompt2 = seen_cmds[1][9]
+    prompt2 = seen_cmds[1][-1]
     assert "Remembered applicant email alice@example.com" in prompt2
+
+
+def test_extract_json_object_multi_brace_and_codex_fallback() -> None:
+    from skydive.chunk_planner import _extract_json_object
+
+    noisy = (
+        'hook: SessionStart {"event": "start"}\n'
+        'codex\n'
+        '{"done": false, "reply": "ok", "steps": [{"kind": "click", "target": "Save"}]}\n'
+        'hook: Stop {"status": "done"}\n'
+    )
+    parsed = _extract_json_object(noisy)
+    assert parsed is not None
+    assert parsed["done"] is False
+    assert parsed["steps"][0]["target"] == "Save"
+
+
+@pytest.mark.asyncio
+async def test_codex_cli_falls_back_on_unexpected_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skydive.chunk_planner as cp_mod
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int, out_txt: str, err_txt: str = "") -> None:
+            self.returncode = rc
+            self._out = out_txt.encode("utf-8")
+            self._err = err_txt.encode("utf-8")
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._out, self._err
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        seen_cmds.append(list(cmd))
+        if "--ignore-user-config" in cmd:
+            return _FakeProc(2, "", "error: unexpected argument '--ignore-user-config' found")
+        return _FakeProc(0, json.dumps({"done": True, "reply": "ok", "steps": []}))
+
+    monkeypatch.setattr(cp_mod, "detect_cli_planner", lambda _pref: ("codex", "/usr/bin/codex"))
+    monkeypatch.setattr(cp_mod.asyncio, "create_subprocess_exec", _fake_exec)
+
+    client = _FakeClient(same_hash=False)
+    planner = ChunkPlanner(
+        client,
+        planner_url="",
+        planner_cli="codex",
+        use_fast_ocr=False,
+        verify_effects=False,
+        privacy_masking=False,
+    )
+    res = await planner.execute("Read tab 1 and finish the task", max_rounds=2)
+    assert res.ok is True
+    assert res.route == "cli_planner"
+    assert len(seen_cmds) == 2
+    assert "--ignore-user-config" in seen_cmds[0]
+    assert "--ignore-user-config" not in seen_cmds[1]
 
 
 def test_prune_prefix_messages_sliding_window_and_alternation() -> None:
