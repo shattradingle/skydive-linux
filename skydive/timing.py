@@ -9,8 +9,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def monotonic_s() -> float:
+    return time.monotonic()
+
+
 def monotonic_ms() -> float:
-    return time.perf_counter() * 1000.0
+    return time.monotonic() * 1000.0
 
 
 def epoch_ms() -> int:

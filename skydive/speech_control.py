@@ -6,12 +6,20 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True, slots=True)
+class WordSpan:
+    word: str
+    start_mono_s: float
+    end_mono_s: float
+
+
+@dataclass(frozen=True, slots=True)
 class SpeechEvent:
     seq: int
     onset: float
     received: float
     text: str
     partial: bool = False
+    words: tuple[WordSpan, ...] = ()
 
 
 _REPORT = re.compile(
