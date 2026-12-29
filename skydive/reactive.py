@@ -499,6 +499,10 @@ class ReactiveControl:
         last_gap_mid_x: float | None = None
         same_gap_attempts = 0
         last_erase_s = -10.0
+        last_bridge_info: tuple[float, float, float, float] | None = None
+        last_motion_rgb: Any = None
+        last_progress_s = time.monotonic()
+        stuck_repairs = 0
 
         async def _erase_behind_strokes(rgb: Any, gx0_norm: float) -> bool:
             """Reclaim spent ink by erasing old cyan strokes located safely behind the current gap."""
@@ -722,8 +726,76 @@ class ReactiveControl:
                 shields = _detect_shield_bars(rgb)
                 gaps = shields if shields else _detect_unbridged_gaps(rgb)
                 if not gaps:
+                    # Detect stalled character on an existing slightly-low bridge lip and repair it gently
+                    h_s, w_s = rgb.shape[:2]
+                    play_sub = rgb[int(h_s * 0.62) : int(h_s * 0.82), int(w_s * 0.05) : int(w_s * 0.95)]
+                    if last_motion_rgb is not None and last_motion_rgb.shape == play_sub.shape:
+                        d_play = float(np.mean(np.abs(play_sub.astype(np.int16) - last_motion_rgb.astype(np.int16))))
+                        if d_play > 1.2:
+                            last_progress_s = now
+                            stuck_repairs = 0
+                            last_motion_rgb = play_sub.copy()
+                    else:
+                        last_motion_rgb = play_sub.copy()
+                        last_progress_s = now
+                    if (
+                        last_bridge_info is not None
+                        and stuck_repairs < 2
+                        and (now - last_progress_s) >= 4.2
+                        and (now - last_erase_s) >= 3.0
+                    ):
+                        lg0, lgy0, lg1, lgy1 = last_bridge_info
+                        # Erase the right-hand lip of the previous stroke and redraw slightly higher (shallower ramp)
+                        lift_n = 7.0 + 4.0 * stuck_repairs
+                        await self.actor._press_chord("e", hold_ms=14.0)
+                        await asyncio.sleep(0.05)
+                        try:
+                            pa = self.actor._norm_to_screen((max(15.0, lg0 + 10.0), lgy0), self.region)
+                            pb = self.actor._norm_to_screen((min(985.0, lg1 + 10.0), lgy1), self.region)
+                            await self.move(pa)
+                            await client.button("left", True)
+                            try:
+                                for k in range(1, 5):
+                                    if self.interrupted():
+                                        break
+                                    u = k / 4.0
+                                    await self.move((int(round(pa[0] + (pb[0] - pa[0]) * u)), int(round(pa[1] + (pb[1] - pa[1]) * u))))
+                                    await asyncio.sleep(0.025)
+                            finally:
+                                await client.button("left", False)
+                        finally:
+                            await asyncio.sleep(0.04)
+                            await self.actor._press_chord("e", hold_ms=14.0)
+                            await asyncio.sleep(0.05)
+                        new_y0 = max(20.0, lgy0 - lift_n)
+                        new_y1 = max(20.0, lgy1 - lift_n)
+                        n_pts = 5
+                        rpts = [
+                            self.actor._norm_to_screen(
+                                (lg0 + (lg1 - lg0) * i / (n_pts - 1), new_y0 + (new_y1 - new_y0) * i / (n_pts - 1)),
+                                self.region,
+                            )
+                            for i in range(n_pts)
+                        ]
+                        await self.move(rpts[0])
+                        await client.button("left", True)
+                        try:
+                            for p in rpts[1:]:
+                                if self.interrupted():
+                                    break
+                                await self.move(p)
+                                await asyncio.sleep(0.022)
+                        finally:
+                            await client.button("left", False)
+                        last_erase_s = time.monotonic()
+                        last_progress_s = last_erase_s
+                        stuck_repairs += 1
+                        drawn += 1
+                        last_draw_s = last_erase_s
+                        continue
                     await asyncio.sleep(0.04)
                     continue
+                last_progress_s = now
                 # Draw the leftmost unbridged gap (or active shield) first
                 gx0, gy0, gx1, gy1 = gaps[0]
                 mid_x = 0.5 * (gx0 + gx1)
@@ -769,6 +841,9 @@ class ReactiveControl:
                     await client.button("left", False)
                 drawn += 1
                 last_draw_s = time.monotonic()
+                if not shields:
+                    last_bridge_info = (gx0, gy0, gx1, gy1)
+                    stuck_repairs = 0
                 recent_mid_xs.append((last_draw_s, mid_x))
                 if drawn >= max_strokes:
                     break
@@ -816,9 +891,33 @@ class ReactiveControl:
                     small.append((cx, cy, hue_v))
                 elif area >= 2800:
                     big.append((cx, cy, hue_v))
-            small.sort(key=lambda t: t[0])
-            big.sort(key=lambda t: t[0])
-            return small, big
+            def _cluster_rows(items: list[tuple[float, float, Any]], tol_y: float = 18.0) -> list[list[tuple[float, float, Any]]]:
+                if not items:
+                    return []
+                by_y = sorted(items, key=lambda t: t[1])
+                rows: list[list[tuple[float, float, Any]]] = [[by_y[0]]]
+                for it in by_y[1:]:
+                    if abs(it[1] - rows[-1][-1][1]) <= tol_y:
+                        rows[-1].append(it)
+                    else:
+                        rows.append([it])
+                return [sorted(r, key=lambda t: t[0]) for r in rows]
+
+            big_rows = _cluster_rows(big)
+            if not big_rows:
+                return [], []
+            big_row = max(big_rows, key=lambda r: (len(r), r[0][1]))
+            big_y = float(np.mean([t[1] for t in big_row]))
+            # Filter small circles to horizontal row bands strictly above the bulb row (rejects header icons/emojis)
+            small_rows = [r for r in _cluster_rows(small) if float(np.mean([t[1] for t in r])) < big_y - 40.0]
+            if not small_rows:
+                return [], big_row
+            exact_matches = [r for r in small_rows if len(r) == len(big_row)]
+            if exact_matches:
+                small_row = max(exact_matches, key=lambda r: float(np.mean([t[1] for t in r])))
+            else:
+                small_row = max(small_rows, key=lambda r: (len(r), float(np.mean([t[1] for t in r]))))
+            return small_row, big_row
 
         def _color_match(a: float, b: float) -> bool:
             d = abs(float(a) - float(b)) % 180.0

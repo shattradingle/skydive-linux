@@ -1130,10 +1130,14 @@ class MultiObjectMotionTracker:
         self._rx0, self._ry0, self._rx1, self._ry1 = rx0, ry0, rx1, ry1
         self._r = r
         self._tmpl = gray[py - r : py + r + 1, px - r : px + r + 1].copy()
-        # Pixel-scale texture aliases on odd translations after box downsampling.
-        # Retain full resolution for such targets, regardless of the search location.
+        t_stat = self._tmpl.astype(np.float32)
+        self._tmpl_mean = float(t_stat.mean())
+        self._tmpl_std = float(t_stat.std())
+        # With cv2 available, full-resolution (step=1) NCC runs in ~1.4 ms on a half-res ROI and
+        # preserves vertical separation between crossing foreground/background objects.
+        # On pure-NumPy fallback, retain 2x pyramid only when texture survives box downsampling.
         roughness = np.abs(np.diff(self._tmpl.astype(np.int16), axis=1)).mean()
-        self._step = 2 if r >= 10 and roughness < 0.65 * self._tmpl.std() else 1
+        self._step = 1 if (self._backend == "cv2" or r < 10 or roughness >= 0.65 * self._tmpl.std()) else 2
         self._t2 = _downscale_area_u8(self._tmpl, self._step) if self._step > 1 else self._tmpl
         roi = gray[ry0:ry1, rx0:rx1]
         roi2 = _downscale_area_u8(roi, self._step) if self._step > 1 else roi
@@ -1159,7 +1163,27 @@ class MultiObjectMotionTracker:
         self._matched_moving_frames = 0
         self._target_last_score = 1.0
 
-        peaks = self._detect(gray, min_score=float(peer_threshold), max_peaks=max(2, int(max_peers) + 2))
+        def _photo_ok(cx_p: float, cy_p: float, *, strict: bool) -> bool:
+            """Reject affine-invariant NCC false peaks (e.g. dim flat borders/shadows) via mean/std consistency."""
+            if self._tmpl_std < 6.0:
+                return True
+            qx, qy = int(round(cx_p)), int(round(cy_p))
+            p = gray[qy - r : qy + r + 1, qx - r : qx + r + 1]
+            if p.shape != self._tmpl.shape:
+                return False
+            pf = p.astype(np.float32)
+            p_std = float(pf.std())
+            sr = p_std / self._tmpl_std
+            dm = abs(float(pf.mean()) - self._tmpl_mean)
+            if strict:
+                return 0.45 <= sr <= 1.25 and dm <= max(24.0, 0.55 * self._tmpl_std)
+            return 0.40 <= sr <= 1.75 and dm <= max(34.0, 0.85 * self._tmpl_std)
+
+        peaks = [
+            pk
+            for pk in self._detect(gray, min_score=float(peer_threshold), max_peaks=max(2, int(max_peers) + 12))
+            if _photo_ok(pk[0], pk[1], strict=True)
+        ]
         best_i = -1
         best_d = 1e9
         for i, (dx, dy, _sc) in enumerate(peaks):
@@ -1258,7 +1282,16 @@ class MultiObjectMotionTracker:
             return []
         sh, sw = scores.shape
         th2, tw2 = self._t2.shape
-        nms_r = max(4, int(round(self._r * (0.78 if self._step > 1 else 1.56))))
+        if self._step == 1:
+            nms_rx = max(6, int(round(self._r * 1.1)))
+            nms_ry = max(3, int(round(self._r * 0.45)))
+            sidelobe_rx = max(22.0, float(self._r) * 1.6)
+            sidelobe_ry = max(8.0, float(self._r) * 0.65)
+        else:
+            nms_rx = max(4, int(round(self._r * 0.78)))
+            nms_ry = nms_rx
+            sidelobe_rx = max(24.0, float(self._r) * 2.2)
+            sidelobe_ry = sidelobe_rx
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
         for _ in range(max_peaks):
@@ -1281,15 +1314,28 @@ class MultiObjectMotionTracker:
             cx = self._rx0 + (fx2 + tw2 * 0.5) * self._step
             cy = self._ry0 + (fy2 + th2 * 0.5) * self._step
             sc_work[
-                max(0, y2 - nms_r) : min(sh, y2 + nms_r + 1),
-                max(0, x2 - nms_r) : min(sw, x2 + nms_r + 1),
+                max(0, y2 - nms_ry) : min(sh, y2 + nms_ry + 1),
+                max(0, x2 - nms_rx) : min(sw, x2 + nms_rx + 1),
             ] = -1.0
             # Reject weaker template sidelobe peaks sitting near an already-accepted stronger peak
-            sidelobe_r = max(24.0, float(self._r) * 2.2)
-            if any(abs(cx - ox) < sidelobe_r and abs(cy - oy) < sidelobe_r and val < ov - 0.16 for ox, oy, ov in out):
+            if any(abs(cx - ox) < sidelobe_rx and abs(cy - oy) < sidelobe_ry and val < ov - 0.16 for ox, oy, ov in out):
                 continue
             out.append((cx, cy, val))
         return out
+
+    def _photo_ok_gray(self, gray: np.ndarray, cx_p: float, cy_p: float) -> bool:
+        """Per-frame photometric consistency check rejecting flat border/shadow NCC false peaks."""
+        if self._tmpl_std < 6.0:
+            return True
+        r = self._r
+        qx, qy = int(round(cx_p)), int(round(cy_p))
+        p = gray[qy - r : qy + r + 1, qx - r : qx + r + 1]
+        if p.shape != self._tmpl.shape:
+            return False
+        pf = p.astype(np.float32)
+        sr = float(pf.std()) / self._tmpl_std
+        dm = abs(float(pf.mean()) - self._tmpl_mean)
+        return 0.40 <= sr <= 1.75 and dm <= max(34.0, 0.85 * self._tmpl_std)
 
     def update_gray(self, gray: np.ndarray) -> tuple[tuple[float, float], float, float]:
         """Track target & siblings into next grayscale frame. Returns ((nx, ny), target_moved_px, group_moved_px)."""
@@ -1305,7 +1351,11 @@ class MultiObjectMotionTracker:
             self._last_group_motion_px = 0.0
             return self.point_norm, 0.0, 0.0
 
-        dets = self._detect(gray, min_score=self._detect_thresh, max_peaks=len(self._tracks) + 3)
+        dets = [
+            pk
+            for pk in self._detect(gray, min_score=self._detect_thresh, max_peaks=len(self._tracks) + 8)
+            if self._photo_ok_gray(gray, pk[0], pk[1])
+        ]
         n_tr = len(self._tracks)
         n_dt = len(dets)
         merged = n_dt < n_tr
@@ -1331,19 +1381,17 @@ class MultiObjectMotionTracker:
             px = tr["cx"] + tr["vx"]
             py = tr["cy"] + tr["vy"]
             spd = math.hypot(tr["vx"], tr["vy"])
-            gate = max(70.0, 3.2 * spd + 50.0)
+            # Tighter gate for stationary tracks during merged crossings prevents jumping onto passing occluders
+            if merged and spd < 2.0 and tr["occ"] <= 10.0:
+                gate = 12.0
+            else:
+                gate = max(35.0, 2.5 * spd + 25.0)
             for j, (dx, dy, sc) in enumerate(dets):
                 dp = math.hypot(dx - px, dy - py)
                 if dp <= gate:
                     c = dp + (1.0 - sc) * 3.0
-                    # Protect stationary peers from having their detection stolen during merged crossings
-                    if merged and spd > 18.0:
-                        for k, o in enumerate(self._tracks):
-                            if k != i and math.hypot(o["vx"], o["vy"]) < 6.0 and math.hypot(dx - o["cx"], dy - o["cy"]) < 14.0:
-                                c += 60.0
-                                break
-                    # Guard against large backward opposite-direction snaps while emerging from occlusion
-                    if tr["occ"] >= 2.0 and abs(tr["vx"]) > 16.0 and (dx - tr["cx"]) * tr["vx"] < -150.0:
+                    # Guard against backward opposite-direction snaps while emerging from occlusion
+                    if tr["occ"] >= 1.0 and abs(tr["vx"]) > 6.0 and (dx - tr["cx"]) * tr["vx"] < -40.0:
                         c += 90.0
                     cost[i, j] = c
 
@@ -1363,8 +1411,10 @@ class MultiObjectMotionTracker:
             if i == 0:
                 tgt_mv = mv
                 self._target_last_score = sc
-            tr["vx"] = 0.68 * mvx + 0.32 * tr["vx"]
-            tr["vy"] = 0.68 * mvy + 0.32 * tr["vy"]
+            # Blend velocity more gently when re-acquiring after occlusion to avoid jump spikes
+            alpha = 0.35 if tr["occ"] >= 1.0 else 0.68
+            tr["vx"] = alpha * mvx + (1.0 - alpha) * tr["vx"]
+            tr["vy"] = alpha * mvy + (1.0 - alpha) * tr["vy"]
             tr["cx"] = dx
             tr["cy"] = dy
             tr["occ"] = 0.0
@@ -1382,8 +1432,14 @@ class MultiObjectMotionTracker:
         for i, tr in enumerate(self._tracks):
             if i not in matched:
                 tr["occ"] += 1.0
-                max_occ = 12.0 if merged else 8.0
-                if tr["occ"] <= max_occ:
+                spd = math.hypot(tr["vx"], tr["vy"])
+                max_occ = 14.0 if merged else 10.0
+                if spd < 1.5:
+                    # Pin stationary occluded tracks at their resting position instead of drifting
+                    if tr["occ"] <= max_occ:
+                        tr["vx"] *= 0.5
+                        tr["vy"] *= 0.5
+                elif tr["occ"] <= max_occ:
                     tr["cx"] = max(self._rx0 + self._r, min(self._rx1 - self._r, tr["cx"] + tr["vx"]))
                     tr["cy"] = max(self._ry0 + self._r, min(self._ry1 - self._r, tr["cy"] + tr["vy"]))
                     decay = 0.99 if merged else 0.96

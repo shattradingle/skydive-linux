@@ -773,7 +773,8 @@ async def test_fast_actor_fill_cells_no_ctrl_a_and_select_option_paths(monkeypat
     assert res_cells.ok is True
     assert res_cells.clicks_executed == 2
     assert ["ctrl", "a"] not in chords
-    assert chords == ["return", "backspace", "return"]
+    # Wave 4A clears cell value with Backspace before typing non-empty values (prevents concatenation without Ctrl+A)
+    assert chords == ["backspace", "return", "backspace", "return"]
     assert typed == [("4500", False)]
 
     # 2. select_option fallback types first-word prefix (no space!) + Return
