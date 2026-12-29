@@ -1092,7 +1092,7 @@ class MultiObjectMotionTracker:
         roi_px: tuple[int, int, int, int] | None = None,
         radius: int | None = None,
         max_peers: int = 12,
-        peer_threshold: float = 0.78,
+        peer_threshold: float = 0.85,
         backend: str | None = None,
     ) -> None:
         eff_backend = backend or tracking_backend()
@@ -1186,9 +1186,9 @@ class MultiObjectMotionTracker:
                     {"cx": dx, "cy": dy, "sx": dx, "sy": dy, "vx": 0.0, "vy": 0.0, "occ": 0.0, "score": sc}
                 )
                 peer_scores.append(sc)
-        # Adaptive detection threshold: rejects static border/background noise (~0.62)
-        # while never dropping partially occluded moving peers (~0.75..0.96).
-        self._detect_thresh = min(0.74, max(0.68, min(peer_scores) * 0.78))
+        # Adaptive detection threshold: rejects static border/background noise while keeping
+        # 3D perspective-scaled (0.86x..1.14x) and partially occluded moving peers locked.
+        self._detect_thresh = min(0.58, max(0.52, min(peer_scores) * 0.62))
 
     @property
     def track_count(self) -> int:
@@ -1258,7 +1258,7 @@ class MultiObjectMotionTracker:
             return []
         sh, sw = scores.shape
         th2, tw2 = self._t2.shape
-        nms_r = max(5, int(round(self._r * (0.90 if self._step > 1 else 1.8))))
+        nms_r = max(4, int(round(self._r * (0.55 if self._step > 1 else 1.05))))
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
         for _ in range(max_peaks):
@@ -1348,8 +1348,8 @@ class MultiObjectMotionTracker:
             if i == 0:
                 tgt_mv = mv
                 self._target_last_score = sc
-            tr["vx"] = 0.80 * mvx + 0.20 * tr["vx"]
-            tr["vy"] = 0.80 * mvy + 0.20 * tr["vy"]
+            tr["vx"] = 0.68 * mvx + 0.32 * tr["vx"]
+            tr["vy"] = 0.68 * mvy + 0.32 * tr["vy"]
             tr["cx"] = dx
             tr["cy"] = dy
             tr["occ"] = 0.0

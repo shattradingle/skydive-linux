@@ -173,26 +173,34 @@ class VisualTimeline:
         self.pending: Selection | None = None
         self.last_choice = -float("inf")
         self.last_speech = -float("inf")
+        self.last_onset = -float("inf")
         self.last_group = -float("inf")
 
     def hear(self, text: str, onset: float, received: float) -> None:
         if onset <= self.last_choice:
             return
-        if self.anchor is None or self.anchor < self.last_group < onset:
+        new_turn = self.anchor is None or self.anchor < self.last_group < onset
+        if new_turn:
             self.anchor = onset
             self.offset = None
+        continuation = not new_turn and (onset - self.last_onset) <= 2.8
         self.last_speech = received
-        if _NEGATED.search(text.lower()):
+        self.last_onset = onset
+        low = text.lower()
+        has_correction = bool(_CORRECTION_SEP.search(low))
+        if _NEGATED.search(low):
             self.offset = None
         offset = relative_offset(text)
         if offset is not None:
-            self.offset = offset
+            if offset != 0 or self.offset is None or has_correction or not continuation:
+                self.offset = offset
         self.pending = None
 
     def clear(self, now: float) -> None:
         self.last_choice = now
         self.history.clear()
         self.anchor = self.pending = self.offset = None
+        self.last_onset = -float("inf")
 
     def reference(self) -> Tile | None:
         if self.anchor is None or self.offset is None:

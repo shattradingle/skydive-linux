@@ -381,7 +381,7 @@ Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as clicking Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:<total rounds>, follow_cursor:true, click_after:true) (NEVER for slideshows, grids, drawing, or audio).
 - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> select_by_speech(repeat:30, track_timeout_ms:300000) (ONLY for single-image slideshow + thumbnail grid tasks — NEVER for sorting/order/table tasks!).
-- Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Draw ONLY across open gaps from bank to bank (do not waste ink over solid ground); if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
+- Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Prefer flat low-ink bridges across open gaps from bank to bank (do not waste ink over solid ground or tall arcs); if 'Eraser on' is shown, press E once to switch back to draw mode first; if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
 - Repeated keypress while listening for an addressed direct stop command -> speech_loop(keys, interval_ms:140, addressee:"<your name>", stop_keys, repeat:10, track_timeout_ms:300000).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:40, track_timeout_ms:300000).
 - Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> rhythm_lanes(keys:"<comma-separated white/main keys>", black_keys:"<idx:key,...>", repeat:500, track_timeout_ms:300000).
@@ -389,7 +389,7 @@ Choose the right local real-time control for fast tasks (arm it in the SAME chun
 - Triggering on visual impacts/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
 - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> hold_and_track(voice_targets:["<field1>","<field2>",...], release_on:"show everything|let go", track_timeout_ms:300000).
 - Velocity-lead tracking & timed firing on moving target -> servo_target(target or start_xy, lead_ms, watch_box, trigger_color, trigger_keys, reacquire_label, repeat, track_timeout_ms).
-In spreadsheets: read column letters and row numbers with the cyan grid; NEVER overwrite Row 1 column headers or Column A row labels! Data cells start at row 2, column B.
+In spreadsheets: read column letters, row numbers, and the active Name Box with the cyan grid; match rows by label name (NOT position) and NEVER overwrite Row 1 column headers or Column A row labels! Data cells start at row 2, column B.
 Pin facts, rules, and corrections in memory_set before they vanish. Pin visual regions across view changes with memory_pin_crop:[{"key","box":[x1,y1,x2,y2],"note"}] and focus them with memory_recall:["key"]. Use memory_delete for stale text or visual keys. Act on the latest request.
 Never operate page header controls (Records, Exit, Agent Guide, Sound on) unless explicitly asked. If header already shows "Sound on", do NOT click it (clicking mutes audio). Do not keep clicking Start. Wait silently during automatic transitions/countdowns. Only return done:true at the final result with no actions.
 """
@@ -615,7 +615,7 @@ _TURN1_STRATEGY_CHECKLIST = (
     "- Moving/shuffling identical objects after a brief reveal -> watch_and_track "
     "(click_after:true, follow_cursor:true, repeat:<total rounds>).\n"
     "- Sequential single-image previews + spoken relative time reference ('previous', 'two before', corrections) "
-    "to pick from a later thumbnail grid -> select_by_speech (repeat:30, track_timeout_ms:300000).\n"
+    "to pick from a later thumbnail grid (NEVER for parcel/order/sorting tasks) -> select_by_speech (repeat:30, track_timeout_ms:300000).\n"
     "- Sample melody/notes followed by matching motifs (possibly transposed or mid-track change) -> "
     "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:40, track_timeout_ms:300000).\n"
     "- Repeated keypress while listening for an addressed direct stop command (ignoring quotes/negations/other names) -> "
@@ -626,10 +626,11 @@ _TURN1_STRATEGY_CHECKLIST = (
     "rhythm_lanes(keys:'<comma-separated white/main keys>', black_keys:'<idx:key,...>', repeat:500, track_timeout_ms:300000).\n"
     "- Animated events with shrinking countdown cue bars ('Ready' -> 'Play now') -> "
     "watch_cue_bars(keys:'1,2,3,4,5', repeat:60, track_timeout_ms:300000).\n"
-    "- Freehand drawing bridges/curves/shields -> click Start, then draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
+    "- Freehand drawing bridges/curves/shields -> click Start, then emit ALL needed strokes in one draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
     "- Velocity-lead pick/alignment on moving targets -> click Start, then servo_target.\n"
     "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "
-    "click_many, drag_many, fill_cells, hotkey, memory_set, and memory_pin_crop.\n"
+    "click_many, drag_many, fill_cells, hotkey, memory_set, and memory_pin_crop. "
+    "For spreadsheets: NEVER overwrite header row 1; aim strictly at row 2+ cell centers, match rows by label name (NOT position), and check the active Name Box.\n"
     "Every step object MUST use key 'kind' (e.g. {\"kind\":\"click\",\"target\":\"@xy:500,650\"})."
 )
 
@@ -758,7 +759,7 @@ class ChunkPlanner:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.planner_api_key:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
-        for m in ordered[:3]:
+        for attempt_i, m in enumerate(ordered[:4]):
             payload: dict[str, Any] = {
                 "model": m,
                 "temperature": 0.0,
@@ -779,6 +780,10 @@ class ChunkPlanner:
                 resp, data = await self.transport.send(http, endpoint, headers, payload)
                 if resp.status_code == 429:
                     self._model_cooldowns[m] = time.monotonic() + 45.0
+                    continue
+                if resp.status_code in (500, 502, 503, 504):
+                    if attempt_i < 2:
+                        await asyncio.sleep(0.08)
                     continue
                 if resp.is_error:
                     continue

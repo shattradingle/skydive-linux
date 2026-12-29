@@ -599,21 +599,25 @@ class ReactiveControl:
             cal_rgb[ln["ky0"]:ln["ky1"], ln["kx0"]:ln["kx1"], :].astype(np.float32) for ln in lanes
         ]
         lane_armed = [True] * n_lanes
+        lane_off_frames = [3] * n_lanes
         lane_last_fire = [0.0] * n_lanes
         part_armed = [True] * n_lanes
+        part_off_frames = [3] * n_lanes
         key_lit_armed = [True] * n_lanes
         echo_armed = True
+        echo_off_frames = 3
         echo_last_fire = 0.0
         echo_queue: deque[str] = deque(maxlen=64)
         echo_played_since_partner = False
         last_part_s = 0.0
-        min_gap_s = max(0.015, min(0.18, float(step.cooldown_ms or 75.0) / 1000.0))
+        min_gap_s = max(0.13, min(0.22, float(step.cooldown_ms or 140.0) / 1000.0))
         max_hits = max(1, min(1000, int(step.repeat or 500)))
 
         def _nearest_lane_idx(cx_rel: float) -> int:
             return min(range(n_lanes), key=lambda idx: abs(lanes[idx]["cx_rel"] - cx_rel))
 
-        def _find_block_lanes(mask: Any) -> set[int]:
+        def _find_block_lanes(mask: Any, *, min_w: int | None = None) -> set[int]:
+            thresh_w = min_run_px if min_w is None else min_w
             col_active = mask.mean(axis=0) > 0.42
             out: set[int] = set()
             st_i: int | None = None
@@ -621,10 +625,10 @@ class ReactiveControl:
                 if v and st_i is None:
                     st_i = ci
                 elif not v and st_i is not None:
-                    if ci - st_i >= min_run_px:
+                    if ci - st_i >= thresh_w:
                         out.add(_nearest_lane_idx((st_i + ci) * 0.5))
                     st_i = None
-            if st_i is not None and len(col_active) - st_i >= min_run_px:
+            if st_i is not None and len(col_active) - st_i >= thresh_w:
                 out.add(_nearest_lane_idx((st_i + len(col_active)) * 0.5))
             return out
 
@@ -644,8 +648,11 @@ class ReactiveControl:
                 echo_played_since_partner = False
                 for i in range(n_lanes):
                     lane_armed[i] = True
+                    lane_off_frames[i] = 3
                     part_armed[i] = True
+                    part_off_frames[i] = 3
                 echo_armed = True
+                echo_off_frames = 3
                 await asyncio.sleep(0.02)
                 continue
 
@@ -661,12 +668,25 @@ class ReactiveControl:
             sat_c = strip.max(axis=2) - strip.min(axis=2)
             diff_l = np.max(np.abs(strip - base_strip), axis=2)
 
+            # Detect optional right-panel amber/gold status badge ("Listen" turn) without catching dark red curtains
+            listen_active = False
+            if w_f >= 640 and h_f >= 400:
+                rp = rgb[int(h_f * 0.29):int(h_f * 0.36), int(w_f * 0.855):int(w_f * 0.955)]
+                if rp.size:
+                    r_rp = rp[:, :, 0].astype(np.int16)
+                    g_rp = rp[:, :, 1].astype(np.int16)
+                    b_rp = rp[:, :, 2].astype(np.int16)
+                    gold_px = int(np.count_nonzero((r_rp > 180) & (g_rp > 140) & (b_rp < 130) & ((r_rp - b_rp) > 60)))
+                    cyan_px = int(np.count_nonzero((b_rp > 170) & (g_rp > 160) & ((b_rp - r_rp) > 40)))
+                    listen_active = gold_px >= 80 and gold_px > cyan_px * 2
+
             # 1. Detect horizontal echo bars spanning >=65% of keyboard width (modals already excluded above)
             line_pix = ((b_c > 102.0) & (r_c > 80.0) & (diff_l > 26.0)) | (diff_l > 42.0)
             row_cov = line_pix.mean(axis=1)
             max_cov = float(row_cov.max()) if row_cov.size else 0.0
             if max_cov >= 0.65:
-                if echo_armed and echo_queue and (now - echo_last_fire) >= min_gap_s:
+                echo_off_frames = 0
+                if echo_armed and echo_queue and not listen_active and (now - echo_last_fire) >= min_gap_s:
                     echo_armed = False
                     echo_last_fire = now
                     ek = echo_queue.popleft()
@@ -678,27 +698,39 @@ class ReactiveControl:
                         break
                 await asyncio.sleep(0.002)
                 continue
-            elif max_cov < 0.25:
-                echo_armed = True
+            elif max_cov < 0.22:
+                echo_off_frames += 1
+                if echo_off_frames >= 3:
+                    echo_armed = True
 
             # 2. Color-separated contiguous falling blocks:
             #    - Cool/blue/cyan/violet blocks -> player's own notes (press exact centroid lane)
             #    - Warm/amber/gold blocks -> partner demonstration notes (record into echo_queue, DO NOT press)
+            #    Skip cool detection while an echo bar is entering the strip (prevents glowing bar strays).
             cool_mask = (b_c > 170.0) & ((b_c - r_c) > 10.0) & (sat_c > 42.0)
-            warm_mask = (r_c > 190.0) & ((r_c - b_c) > 55.0)
-            cool_lanes = _find_block_lanes(cool_mask)
+            warm_mask = (r_c > 185.0) & ((r_c - b_c) > 48.0)
+            exit_run_px = max(6, min_run_px // 3)
+            cool_lanes = set() if (max_cov >= 0.45 or listen_active) else _find_block_lanes(cool_mask)
+            cool_occ = set() if (max_cov >= 0.45 or listen_active) else _find_block_lanes(cool_mask, min_w=exit_run_px)
             warm_lanes = _find_block_lanes(warm_mask)
+            warm_occ = _find_block_lanes(warm_mask, min_w=exit_run_px)
 
-            # Fallback for non-color-coded monochrome/neutral falling tiles when neither cool nor warm appears
-            if not cool_lanes and not warm_lanes and max_cov < 0.55:
+            # Fallback for non-color-coded monochrome/neutral falling tiles ONLY when not in partner/Listen mode
+            if not cool_lanes and not warm_lanes and not warm_occ and not listen_active and max_cov < 0.45:
                 gen_mask = (diff_l > 48.0) & (sat_c > 48.0) & (strip.max(axis=2) > 170.0)
                 cool_lanes = _find_block_lanes(gen_mask)
+                cool_occ = _find_block_lanes(gen_mask, min_w=exit_run_px)
 
             for i in range(n_lanes):
-                if i not in cool_lanes:
-                    lane_armed[i] = True
-                elif lane_armed[i] and (now - lane_last_fire[i]) >= min_gap_s:
+                if i not in cool_occ:
+                    lane_off_frames[i] += 1
+                    if lane_off_frames[i] >= 3:
+                        lane_armed[i] = True
+                else:
+                    lane_off_frames[i] = 0
+                if i in cool_lanes and lane_armed[i] and (now - lane_last_fire[i]) >= min_gap_s:
                     lane_armed[i] = False
+                    lane_off_frames[i] = 0
                     lane_last_fire[i] = now
                     await self.actor._press_chord(lanes[i]["key"], hold_ms=16.0)
                     hits += 1
@@ -708,10 +740,15 @@ class ReactiveControl:
                 break
 
             for i in range(n_lanes):
-                if i not in warm_lanes:
-                    part_armed[i] = True
-                elif part_armed[i]:
+                if i not in warm_occ:
+                    part_off_frames[i] += 1
+                    if part_off_frames[i] >= 3:
+                        part_armed[i] = True
+                else:
+                    part_off_frames[i] = 0
+                if i in warm_lanes and part_armed[i]:
                     part_armed[i] = False
+                    part_off_frames[i] = 0
                     if echo_played_since_partner or (echo_queue and last_part_s > 0.0 and (now - last_part_s) > 3.5):
                         echo_queue.clear()
                         echo_played_since_partner = False
@@ -774,8 +811,8 @@ class ReactiveControl:
             if parse_key_spec(k)[1] is None:
                 raise ValueError(f"invalid cue key: {k!r}")
         valid_set = set(valid_keys)
-        # Default tightly to the thin progress-bar band inside upper cue pills (avoids moon/header text)
-        wb = _box(step.watch_box) if step.watch_box is not None else (220.0, 238.0, 780.0, 276.0)
+        # Default tightly to the pure horizontal progress-bar row (excludes header text above!)
+        wb = _box(step.watch_box) if step.watch_box is not None else (200.0, 246.0, 800.0, 268.0)
         goal_hint = str(getattr(self.actor, "_active_goal", "") or "").strip()
         max_hits = max(1, min(200, int(step.repeat or 60)))
         frames = hits = 0
@@ -807,13 +844,28 @@ class ReactiveControl:
             return runs
 
         def _make_pair_jpeg(rgb_a: Any, rgb_b: Any) -> bytes:
-            im_a = Image.fromarray(rgb_a, mode="RGB").resize((640, 400), Image.Resampling.BILINEAR)
-            im_b = Image.fromarray(rgb_b, mode="RGB").resize((640, 400), Image.Resampling.BILINEAR)
-            canvas = Image.new("RGB", (1280, 400))
+            # 3-panel strip: [Earlier, Now, MotionHighlight] with top chrome cropped so moving silhouettes pop.
+            h_p = rgb_a.shape[0]
+            y_crop = int(h_p * 0.14)
+            crop_a = rgb_a[y_crop:]
+            crop_b = rgb_b[y_crop:]
+            im_a = Image.fromarray(crop_a, mode="RGB").resize((420, 228), Image.Resampling.BILINEAR)
+            im_b = Image.fromarray(crop_b, mode="RGB").resize((420, 228), Image.Resampling.BILINEAR)
+            arr_a = np.asarray(im_a, dtype=np.int16)
+            arr_b = np.asarray(im_b, dtype=np.int16)
+            diff_m = np.max(np.abs(arr_b - arr_a), axis=2) > 22
+            # Dim static background, glow changed silhouettes bright magenta
+            hi = (arr_b // 2).astype(np.uint8)
+            hi[diff_m, 0] = 255
+            hi[diff_m, 1] = 45
+            hi[diff_m, 2] = 220
+            im_d = Image.fromarray(hi, mode="RGB")
+            canvas = Image.new("RGB", (1260, 228))
             canvas.paste(im_a, (0, 0))
-            canvas.paste(im_b, (640, 0))
+            canvas.paste(im_b, (420, 0))
+            canvas.paste(im_d, (840, 0))
             buf = io.BytesIO()
-            canvas.save(buf, format="JPEG", quality=78)
+            canvas.save(buf, format="JPEG", quality=74)
             raw_j = buf.getvalue()
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
@@ -822,11 +874,11 @@ class ReactiveControl:
             excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
             prompt = (
                 f"Instructions:\n{goal_hint}\n\n"
-                f"Left image is 0.4s earlier; Right image is NOW during a 'Ready' countdown. "
-                f"Compare Left vs Right to see which NEW visual anticipation/animation is happening "
-                f"(and check the numbered action buttons at the bottom).{excl} "
-                f"Which single key from {valid_keys} matches this preparing action? "
-                f'Return ONLY JSON: {{"key": "<one of {valid_keys} or none>"}}'
+                f"Three panels show the same countdown event: Left=Earlier, Middle=Now, Right=MotionHighlight "
+                f"(bright MAGENTA marks the exact moving object/animation change between Earlier and Now). "
+                f"Look at the MAGENTA silhouette/motion in the Right panel, match it to the numbered action buttons "
+                f"at the bottom of the Middle panel, and pick the single key from {valid_keys}.{excl} "
+                f'Return ONLY JSON: {{"seen": "<4-6 words>", "key": "<one of {valid_keys} or none>"}}'
             )
             try:
                 jpeg = await asyncio.to_thread(_make_pair_jpeg, rgb_a, rgb_b)
@@ -841,6 +893,7 @@ class ReactiveControl:
 
         prev_warm_count = 0
         prev_cyan_count = 0
+        prev_cyan_centers: list[float] = []
         last_warm_spawn_s = 0.0
         last_cyan_fire_s = 0.0
         awaiting_fire: deque[tuple[float, dict[str, Any]]] = deque(maxlen=6)
@@ -886,10 +939,17 @@ class ReactiveControl:
                 if warm_cnt > 0 and ready_queue:
                     ready_queue[-1]["peak_w"] = max(ready_queue[-1]["peak_w"], max_warm_w)
 
-                # Launch async 2-frame motion classification ~0.35s into warm bar (or immediately if already shrinking)
+                # Launch async 2-frame motion classification ~0.26s into warm bar (earlier finish -> <16ms onset fire!)
                 for entry in list(ready_queue):
                     shrinking_fast = warm_cnt > 0 and entry["peak_w"] >= 60 and max_warm_w < entry["peak_w"] * 0.85
-                    if not entry["launched"] and ((now - entry["started"]) >= 0.35 or shrinking_fast):
+                    elapsed_w = now - entry["started"]
+                    if not entry["launched"] and (elapsed_w >= 0.42 or shrinking_fast or (elapsed_w >= 0.26 and entry.get("rgb_start") is not None)):
+                        if elapsed_w < 0.42 and not shrinking_fast:
+                            # Check if clear scene motion is already visible between start and now
+                            ha = entry["rgb_start"].shape[0]
+                            diff_mean = float(np.mean(np.abs(rgb[int(ha*0.24):int(ha*0.72), ::4].astype(np.int16) - entry["rgb_start"][int(ha*0.24):int(ha*0.72), ::4].astype(np.int16))))
+                            if diff_mean < 1.8:
+                                continue
                         entry["launched"] = True
                         excl = [e["key"] for e in ready_queue if e is not entry and e.get("key")]
                         t = asyncio.create_task(_classify_cue(entry, entry["rgb_start"], rgb.copy(), excl))
@@ -901,10 +961,16 @@ class ReactiveControl:
                 while ready_queue and (now - ready_queue[0]["started"]) > 5.0:
                     ready_queue.popleft()
 
-                # Trigger exact active firing on new CYAN bar onset (2-phase Ready->Play-now, 0ms offset!)
-                # OR when a 1-phase shrinking warm bar disappears completely without turning cyan.
-                if cyan_cnt > prev_cyan_count and (now - last_cyan_fire_s) >= 0.12:
-                    for _ in range(cyan_cnt - prev_cyan_count):
+                # Trigger exact active firing on any new CYAN bar (handles 0->1, 1->2, and simultaneous swap!)
+                cyan_centers = [0.5 * (rx0 + rx1) for rx0, rx1 in cyan_runs]
+                new_cyan_n = max(
+                    cyan_cnt - prev_cyan_count,
+                    sum(1 for cx in cyan_centers if all(abs(cx - px) > 70.0 for px in prev_cyan_centers))
+                    if prev_cyan_centers
+                    else cyan_cnt,
+                )
+                if new_cyan_n > 0 and (now - last_cyan_fire_s) >= 0.12:
+                    for _ in range(new_cyan_n):
                         if ready_queue:
                             ent = ready_queue.popleft()
                             if not ent["launched"]:
@@ -940,6 +1006,7 @@ class ReactiveControl:
                     awaiting_fire.append((now, ent))
                 prev_warm_count = warm_cnt
                 prev_cyan_count = cyan_cnt
+                prev_cyan_centers = cyan_centers
 
                 # Fire any cyan-triggered entries whose classification is ready (within 0.95s active window)
                 still_waiting: deque[tuple[float, dict[str, Any]]] = deque()
@@ -986,22 +1053,33 @@ class ReactiveControl:
         targets = [t.strip() for t in voice_targets if str(t).strip()]
         release_terms = [
             t.strip().casefold()
-            for t in (self.step.release_on or "show everything|let go|release").split("|")
+            for t in (
+                self.step.release_on
+                or "show everything|let go|release|stop hiding|stop covering|unmask|all clear"
+            ).split("|")
             if t.strip()
         ]
         orig_partial = getattr(self.source, "partial_interval_s", None)
-        if isinstance(orig_partial, (int, float)) and orig_partial > 0.18:
-            self.source.partial_interval_s = 0.18
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.14:
+            self.source.partial_interval_s = 0.14
 
         client = self.actor.client
         held = False
         active_label = ""
         cur_pt: tuple[float, float] | None = None
         card_rgb_ref: Any = None
+        label_colors: dict[str, Any] = {}
+        last_intent_onset = -1e9
         vx_norm = 0.0
         last_pt_t = 0.0
         last_ocr_s = 0.0
+        ocr_in_flight = False
         frames = lost = switches = reacquires = 0
+
+        _NEG_OR_REL_RE = (
+            "don't ", "do not ", "avoid ", "not ", "never ",
+            "let go of ", "stop covering ", "stop hiding ", "unmask ", "release ",
+        )
 
         def _parse_voice_intent(text: str) -> tuple[str, str]:
             low = text.casefold()
@@ -1022,11 +1100,52 @@ class ReactiveControl:
                 for ph in cand_phrases:
                     pos = low.rfind(ph)
                     if pos > best_pos:
-                        pre = low[max(0, pos - 24) : pos]
-                        if any(neg in pre for neg in ("don't ", "do not ", "avoid ", "not ", "never ")):
+                        pre = low[max(0, pos - 28) : pos]
+                        if any(neg in pre for neg in _NEG_OR_REL_RE):
                             continue
                         best_pos, best_kind, best_val = pos, "target", tgt
             return best_kind, best_val
+
+        def _find_card_by_color(rgb: Any, ref_col: Any, label_key: str) -> tuple[float, float] | None:
+            """Locate a previously learned colored card anywhere in the playfield without OCR."""
+            if ref_col is None:
+                return None
+            # Reject ambiguous matches if another cached label has nearly the same RGB color
+            for ok, ocol in label_colors.items():
+                if ok != label_key and ocol is not None and float(np.max(np.abs(ocol - ref_col))) < 35.0:
+                    return None
+            h, w = rgb.shape[:2]
+            y0, y1 = int(h * 0.19), int(h * 0.88)
+            x0, x1 = int(w * 0.04), int(w * 0.96)
+            patch = rgb[y0:y1, x0:x1].astype(np.float32)
+            match = np.max(np.abs(patch - ref_col[None, None, :]), axis=2) < 34.0
+            # Find row band with the largest horizontal run of matching card color
+            row_cnt = match.sum(axis=1)
+            ys = np.nonzero(row_cnt >= 60)[0]
+            if ys.size < 18:
+                return None
+            # Pick largest contiguous y-band (one card)
+            best_y0 = best_y1 = int(ys[0])
+            cur_y0 = cur_y1 = int(ys[0])
+            for yv in ys[1:]:
+                yv_i = int(yv)
+                if yv_i - cur_y1 <= 12:
+                    cur_y1 = yv_i
+                else:
+                    if (cur_y1 - cur_y0) > (best_y1 - best_y0):
+                        best_y0, best_y1 = cur_y0, cur_y1
+                    cur_y0 = cur_y1 = yv_i
+            if (cur_y1 - cur_y0) > (best_y1 - best_y0):
+                best_y0, best_y1 = cur_y0, cur_y1
+            if (best_y1 - best_y0) < 18:
+                return None
+            col_cnt = match[best_y0 : best_y1 + 1].sum(axis=0)
+            xs = np.nonzero(col_cnt >= max(8, (best_y1 - best_y0) // 3))[0]
+            if xs.size < 50:
+                return None
+            cx_px = x0 + 0.5 * float(xs[0] + xs[-1])
+            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + 12.0
+            return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _measure_card_color(rgb: Any, nx: float, ny: float) -> Any:
             h, w = rgb.shape[:2]
@@ -1048,21 +1167,41 @@ class ReactiveControl:
             h, w = rgb.shape[:2]
             px = int(round(pred_x * (w - 1) / 1000.0))
             py = int(round(pred_y * (h - 1) / 1000.0))
-            y0 = max(int(h * 0.19), py - 48)
-            y1 = min(h - 2, py + 48)
-            x0 = max(0, px - 240)
-            x1 = min(w, px + 240)
+            y0 = max(int(h * 0.19), py - 52)
+            y1 = min(h - 2, py + 52)
+            x0 = max(0, px - 260)
+            x1 = min(w, px + 260)
             if y1 - y0 < 12 or x1 - x0 < 40:
                 return None
             patch = rgb[y0:y1, x0:x1].astype(np.float32)
             dist = np.max(np.abs(patch - ref_col[None, None, :]), axis=2)
-            match = dist < 38.0
+            match = dist < 42.0
             col_cnt = match.sum(axis=0)
-            xs = np.nonzero(col_cnt >= 10)[0]
-            if xs.size < 16:
+            active_cols = col_cnt >= 6
+            # Pick the longest contiguous horizontal run (bridging small mask gaps <=16px) so stray pixels never skew center
+            runs: list[tuple[int, int]] = []
+            st_i: int | None = None
+            gap = 0
+            for ci, v in enumerate(active_cols):
+                if v:
+                    if st_i is None:
+                        st_i = ci
+                    gap = 0
+                elif st_i is not None:
+                    gap += 1
+                    if gap > 16:
+                        runs.append((st_i, ci - gap))
+                        st_i = None
+                        gap = 0
+            if st_i is not None:
+                runs.append((st_i, len(active_cols) - gap - 1))
+            if not runs:
                 return None
-            cx_px = x0 + 0.5 * (float(xs[0]) + float(xs[-1]))
-            ys = np.nonzero(match.sum(axis=1) >= 12)[0]
+            bx0, bx1 = max(runs, key=lambda r_pair: r_pair[1] - r_pair[0])
+            if (bx1 - bx0) < 16:
+                return None
+            cx_px = x0 + 0.5 * float(bx0 + bx1)
+            ys = np.nonzero(match[:, bx0 : bx1 + 1].sum(axis=1) >= 10)[0]
             cy_px = y0 + 0.5 * (float(ys[0]) + float(ys[-1])) if ys.size else float(py)
             return (cx_px * 1000.0 / max(1, w - 1), cy_px * 1000.0 / max(1, h - 1))
 
@@ -1072,26 +1211,7 @@ class ReactiveControl:
                 ocr_inst = get_fast_ocr()
             if ocr_inst is None or not getattr(ocr_inst, "available", False):
                 return None
-            jpeg = self._encode_masked_jpeg(rgb, quality=85)
-            # Search in the playfield below the top header (y > 140 norm) to avoid header title mentions!
-            res_list = ocr_inst.locate_targets(jpeg, [label])
-            hit = res_list[0] if res_list else None
-            if hit is not None and hit.status == "found" and hit.point is not None and hit.point[1] > 180.0:
-                nx, ny = hit.point
-                # If a bright value field sits immediately below the label text, aim at its center.
-                h, w = rgb.shape[:2]
-                px = int(round(nx * (w - 1) / 1000.0))
-                py = int(round(ny * (h - 1) / 1000.0))
-                y_lo = min(h - 1, py + max(10, int(h * 0.025)))
-                y_hi = min(h, py + max(30, int(h * 0.075)))
-                x_lo = max(0, px - max(20, int(w * 0.03)))
-                x_hi = min(w, px + max(20, int(w * 0.03)))
-                if y_hi > y_lo and x_hi > x_lo:
-                    patch = rgb[y_lo:y_hi, x_lo:x_hi]
-                    if float(np.mean(patch)) > 190.0:
-                        ny = min(980.0, ny + 48.0)
-                return (nx, ny)
-            # Fallback: crop below header (top 19% masked) so header title can't cause duplicate-match suppression!
+            # Single pass on header-masked view (avoids top-title collision & halves CPU load!)
             h, w = rgb.shape[:2]
             y_cut = int(round(h * 0.19))
             masked = rgb.copy()
@@ -1115,8 +1235,11 @@ class ReactiveControl:
         try:
             while time.monotonic() < self.deadline and not self.interrupted():
                 for ev in self.speech():
+                    if ev.onset < last_intent_onset - 0.05:
+                        continue
                     kind, val = _parse_voice_intent(ev.text)
                     if kind == "release":
+                        last_intent_onset = max(last_intent_onset, ev.onset)
                         if held:
                             await client.button("left", False)
                             held = False
@@ -1126,6 +1249,7 @@ class ReactiveControl:
                         vx_norm = 0.0
                         switches += 1
                     elif kind == "target" and val.casefold() != active_label.casefold():
+                        last_intent_onset = max(last_intent_onset, ev.onset)
                         if held:
                             await client.button("left", False)
                             held = False
@@ -1144,15 +1268,28 @@ class ReactiveControl:
                     continue
 
                 if cur_pt is None:
-                    if now - last_ocr_s < 0.06:
-                        await asyncio.sleep(0.01)
-                        continue
-                    last_ocr_s = now
-                    pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                    lk = active_label.casefold()
+                    pt: tuple[float, float] | None = None
+                    if lk in label_colors:
+                        pt = _find_card_by_color(frame_rgb, label_colors[lk], lk)
+                        if pt is not None:
+                            card_rgb_ref = label_colors[lk]
                     if pt is None:
-                        await asyncio.sleep(0.01)
-                        continue
-                    card_rgb_ref = _measure_card_color(frame_rgb, pt[0], max(195.0, pt[1] - 42.0))
+                        if ocr_in_flight or (now - last_ocr_s) < 0.18:
+                            await asyncio.sleep(0.015)
+                            continue
+                        ocr_in_flight = True
+                        try:
+                            pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                        finally:
+                            ocr_in_flight = False
+                            last_ocr_s = time.monotonic()
+                        if pt is None:
+                            await asyncio.sleep(0.015)
+                            continue
+                        card_rgb_ref = _measure_card_color(frame_rgb, pt[0], max(195.0, pt[1] - 42.0))
+                        if card_rgb_ref is not None:
+                            label_colors[lk] = card_rgb_ref
                     await asyncio.sleep(0.04)
                     frame2, _, _ = await self.capture_rgb()
                     now2 = time.monotonic()
@@ -1183,26 +1320,33 @@ class ReactiveControl:
                     cur_pt = (tracked[0], 0.35 * tracked[1] + 0.65 * cur_pt[1])
                     last_pt_t = now
                     lost = 0
-                    await self.move(self.actor._norm_to_screen(cur_pt, self.region))
+                    # Small velocity lead cancels ~25ms Wayland/canvas compositor lag on moving cards
+                    lead_x = cur_pt[0] + (vx_norm * 0.025 if abs(vx_norm) > 40.0 else 0.0)
+                    aim_pt = (max(15.0, min(985.0, lead_x)), cur_pt[1])
+                    await self.move(self.actor._norm_to_screen(aim_pt, self.region))
                 else:
                     lost += 1
                     if lost <= 4 and abs(vx_norm) > 1.0:
                         cur_pt = (pred_x, pred_y)
                         last_pt_t = now
                         await self.move(self.actor._norm_to_screen(cur_pt, self.region))
-                    elif (now - last_ocr_s) >= 0.08:
+                    elif not ocr_in_flight and (now - last_ocr_s) >= 0.22:
                         if held:
                             await client.button("left", False)
                             held = False
                             await asyncio.sleep(0.03)
                             frame_rgb, _, _ = await self.capture_rgb()
                             now = time.monotonic()
-                        last_ocr_s = now
-                        pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                        ocr_in_flight = True
+                        try:
+                            pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                        finally:
+                            ocr_in_flight = False
+                            last_ocr_s = time.monotonic()
                         if pt is not None:
                             card_rgb_ref = _measure_card_color(frame_rgb, pt[0], max(195.0, pt[1] - 42.0))
                             cur_pt = pt
-                            last_pt_t = now
+                            last_pt_t = time.monotonic()
                             lost = 0
                             reacquires += 1
                             await self.move(self.actor._norm_to_screen(cur_pt, self.region))
@@ -1630,12 +1774,15 @@ class ReactiveControl:
         eff_addressee = str(step.addressee or "").strip()
         if not eff_addressee:
             goal_txt = str(getattr(self.actor, "_active_goal", "") or "")
-            m_addr = _re.search(r"\byou are ([A-Z][a-z]{1,15})\b", goal_txt)
+            m_addr = _re.search(
+                r"\b(?:you are|you're|your name is|called|respond to|act as)\s+([A-Z][a-z]{1,15})\b",
+                goal_txt,
+            )
             if m_addr:
                 eff_addressee = m_addr.group(1)
         orig_partial = getattr(self.source, "partial_interval_s", None)
-        if isinstance(orig_partial, (int, float)) and orig_partial > 0.16:
-            self.source.partial_interval_s = 0.16
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.12:
+            self.source.partial_interval_s = 0.12
         cycles_target = max(1, min(32, int(step.repeat or 1)))
         cycles_done = 0
         next_press = self.start
