@@ -1244,11 +1244,11 @@ class ReactiveControl:
                 moon_n = int(np.count_nonzero((bbl > 205) & ((bbl - br) > 60)))
                 star_n = int(np.count_nonzero((br > 205) & (bbl > 130) & (bg < 155)))
                 stage_hit = ""
-                if sun_n > 350:
+                if sun_n > 1000:
                     stage_hit = "sun"
-                elif moon_n > 350:
+                elif moon_n > 1000:
                     stage_hit = "moon"
-                elif star_n > 350:
+                elif star_n > 1000:
                     stage_hit = "star"
                 if stage_hit:
                     if has_slash:
@@ -1256,13 +1256,15 @@ class ReactiveControl:
                     else:
                         res["req_stages"].add(stage_hit)
                     continue
-                # Mask red slash pixels cleanly to local dark pill background before OCR
-                clean = band.copy()
-                if b_red.any():
-                    clean[b_red] = (235, 235, 240)
-                txt = _ocr_crop(clean, scale=2)
-                for m_t in _re.finditer(r"\b(18|20|22|00|02|16|14)\b", txt):
-                    hr = m_t.group(1)
+                # Inpaint diagonal red slash cleanly to local pill background before 3x OCR,
+                # and match only the leading hour digits of HH:MM so ':00' is never parsed as midnight!
+                clean = cv2.inpaint(band, b_red.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA) if b_red.any() else band
+                _hr_re = _re.compile(r"\b(18|20|22|00|02|16|14)\s*[:.]?\s*(?:00|50|60|o0|0o|80)\b", _re.I)
+                txt = _ocr_crop(clean, scale=3)
+                hits_hr = _hr_re.findall(txt)
+                if not hits_hr and b_red.any():
+                    hits_hr = _hr_re.findall(_ocr_crop(band, scale=3))
+                for hr in hits_hr:
                     if has_slash:
                         res["forb_times"].add(hr)
                     else:
