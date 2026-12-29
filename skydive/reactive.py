@@ -1211,10 +1211,25 @@ class ReactiveControl:
             submit_xy = (sx0 + int(xs.mean()), sy0 + int(ys.mean())) if xs.size > 500 else None
             return cols, rows, badges, submit_xy
 
-        def _parse_notes(rgb: Any) -> dict[str, Any]:
+        def _badge_vec(rgb: Any, cx: int, cy: int, r: int = 28) -> Any:
+            crop = rgb[max(0, cy - r) : cy + r, max(0, cx - r) : cx + r]
+            if crop.size == 0:
+                return np.zeros((320, 3), dtype=np.float32)
+            small = cv2.resize(crop, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+            yy, xx = np.ogrid[:24, :24]
+            mask = (xx - 11.5) ** 2 + (yy - 11.5) ** 2 <= 10.5**2
+            return small[mask]
+
+        def _parse_notes(rgb: Any, badge_vecs: list[Any]) -> dict[str, Any]:
             h, w = rgb.shape[:2]
             notes = rgb[int(h * 0.31) : int(h * 0.65), int(w * 0.72) : int(w * 0.92)]
-            res: dict[str, Any] = {"req_times": set(), "forb_times": set(), "req_stages": set(), "forb_stages": set()}
+            res: dict[str, Any] = {
+                "req_times": set(),
+                "forb_times": set(),
+                "req_stages": set(),
+                "forb_stages": set(),
+                "rels": [],  # list of (direction, exact_k_or_None, target_badge_idx)
+            }
             if notes.size == 0:
                 return res
             rr, gg, bb = notes[:, :, 0].astype(np.int16), notes[:, :, 1].astype(np.int16), notes[:, :, 2].astype(np.int16)
@@ -1269,6 +1284,36 @@ class ReactiveControl:
                         res["forb_times"].add(hr)
                     else:
                         res["req_times"].add(hr)
+
+            # Parse relative constraints ('before'/'after'/'exactly K slot(s) before/after [badge icon]')
+            if badge_vecs:
+                notes_full = rgb[int(h * 0.31) : int(h * 0.72), int(w * 0.72) : int(w * 0.92)]
+                ntxt = _ocr_crop(notes_full, scale=2).replace("\n", " ").lower()
+                m_rel = _re.search(r"(?:ex\w*\s*(\d)\s*slot[\s()s]*)?(before|after)", ntxt)
+                if m_rel:
+                    exact_k = int(m_rel.group(1)) if m_rel.group(1) else None
+                    direction = m_rel.group(2)
+                    sub_i = rgb[int(h * 0.44) : int(h * 0.70), int(w * 0.74) : int(w * 0.90)]
+                    if sub_i.size:
+                        ihsv = cv2.cvtColor(sub_i, cv2.COLOR_RGB2HSV)
+                        cm = ((ihsv[:, :, 1] > 45) & (ihsv[:, :, 2] > 120)).astype(np.uint8)
+                        cm = cv2.morphologyEx(cm, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                        ni, _il, ist, _ic = cv2.connectedComponentsWithStats(cm)
+                        best_i, best_a = -1, 0
+                        for ii in range(1, ni):
+                            a = int(ist[ii, cv2.CC_STAT_AREA])
+                            cw_i, ch_i = int(ist[ii, cv2.CC_STAT_WIDTH]), int(ist[ii, cv2.CC_STAT_HEIGHT])
+                            if 400 <= a <= 3000 and 22 <= cw_i <= 65 and 22 <= ch_i <= 65 and abs(cw_i - ch_i) <= 14:
+                                if a > best_a:
+                                    best_a = a
+                                    best_i = ii
+                        if best_i >= 0:
+                            icx = int(w * 0.74) + int(ist[best_i, 0]) + int(ist[best_i, 2]) // 2
+                            icy = int(h * 0.44) + int(ist[best_i, 1]) + int(ist[best_i, 3]) // 2
+                            ir = max(12, min(int(ist[best_i, 2]), int(ist[best_i, 3])) // 2)
+                            iv = _badge_vec(rgb, icx, icy, r=ir)
+                            best_j = int(np.argmin([float(np.mean(np.abs(iv - bv))) for bv in badge_vecs]))
+                            res["rels"].append((direction, exact_k, best_j))
             return res
 
         cols: list[tuple[int, int, int, str]] = []
@@ -1290,6 +1335,9 @@ class ReactiveControl:
             return
 
         client = self.actor.client
+        # Snapshot clean circular RGB signatures for every tray badge BEFORE clicking so relative constraints match 100%
+        rgb_base, _, _ = await self.capture_rgb()
+        badge_vecs = [_badge_vec(rgb_base, bx, by, r=28) for bx, by in badges]
         constraints: list[dict[str, Any]] = []
         for bx, by in badges:
             if self.interrupted():
@@ -1298,17 +1346,18 @@ class ReactiveControl:
             await client.button("left", True)
             await asyncio.sleep(0.025)
             await client.button("left", False)
-            await asyncio.sleep(0.11)
+            await asyncio.sleep(0.16)
             await self.move((10, 10))
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.04)
             rgb_n, _, _ = await self.capture_rgb()
-            constraints.append(_parse_notes(rgb_n))
+            constraints.append(_parse_notes(rgb_n, badge_vecs))
 
         slots: list[tuple[int, int, str, str]] = [
             (c_x, r_y, r_hr, s_name)
             for c_x, _c_y, _c_w, s_name in cols
             for r_y, r_hr in rows
         ]
+        row_idx_by_hr = {r_hr: ri for ri, (_ry, r_hr) in enumerate(rows)}
         n_b = len(badges)
         n_s = len(slots)
 
@@ -1326,12 +1375,48 @@ class ReactiveControl:
                 p += 10
             return p
 
-        # Order most-constrained items first for instant optimal CSP backtracking (<0.5 ms)
+        def _rel_pen(bi: int, si: int) -> int:
+            ri_b = row_idx_by_hr.get(slots[si][2], -1)
+            if ri_b < 0:
+                return 0
+            p = 0
+            # Outgoing constraints from bi -> bj
+            for direction, exact_k, bj in constraints[bi].get("rels", []):
+                if bj in cur_assign and bj != bi:
+                    ri_j = row_idx_by_hr.get(slots[cur_assign[bj]][2], -1)
+                    if ri_j >= 0:
+                        diff_r = ri_j - ri_b
+                        if direction == "before":
+                            ok = (diff_r == exact_k) if exact_k is not None else (diff_r > 0)
+                        else:
+                            ok = (-diff_r == exact_k) if exact_k is not None else (diff_r < 0)
+                        if not ok:
+                            p += 14
+            # Incoming constraints from already-assigned bk -> bi
+            for bk, sk in cur_assign.items():
+                if bk == bi:
+                    continue
+                ri_k = row_idx_by_hr.get(slots[sk][2], -1)
+                if ri_k < 0:
+                    continue
+                for direction, exact_k, bj in constraints[bk].get("rels", []):
+                    if bj == bi:
+                        diff_r = ri_b - ri_k
+                        if direction == "before":
+                            ok = (diff_r == exact_k) if exact_k is not None else (diff_r > 0)
+                        else:
+                            ok = (-diff_r == exact_k) if exact_k is not None else (diff_r < 0)
+                        if not ok:
+                            p += 14
+            return p
+
+        # Order most-constrained items first for instant optimal CSP backtracking (<1 ms)
         order = sorted(
             range(n_b),
             key=lambda bi: (
                 len(constraints[bi]["req_times"]) * 3
                 + len(constraints[bi]["req_stages"]) * 3
+                + len(constraints[bi].get("rels", [])) * 3
                 + len(constraints[bi]["forb_times"])
                 + len(constraints[bi]["forb_stages"])
             ),
@@ -1346,21 +1431,22 @@ class ReactiveControl:
         def _dfs(pos: int, acc: int) -> None:
             nonlocal best_cost, best_assign, nodes
             nodes += 1
-            if acc >= best_cost or nodes > 6000:
+            if acc >= best_cost or nodes > 12000:
                 return
             if pos == n_b:
                 best_cost = acc
                 best_assign = dict(cur_assign)
                 return
             bi = order[pos]
-            cands = sorted((si for si in range(n_s) if si not in used), key=lambda si: _pen(bi, si))
+            cands = sorted((si for si in range(n_s) if si not in used), key=lambda si: _pen(bi, si) + _rel_pen(bi, si))
             for si in cands:
-                p = _pen(bi, si)
+                p = _pen(bi, si) + _rel_pen(bi, si)
                 if acc + p >= best_cost:
                     break
                 used.add(si)
                 cur_assign[bi] = si
                 _dfs(pos + 1, acc + p)
+                cur_assign.pop(bi, None)
                 used.remove(si)
                 if best_cost == 0:
                     return
