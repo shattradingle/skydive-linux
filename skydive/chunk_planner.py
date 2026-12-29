@@ -517,7 +517,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         else:
             s_tk = str(raw_tk)
             trigger_keys = " " if s_tk == " " else s_tk
-        raw_kind = str(item.get("kind") or "click").strip()
+        raw_kind = str(item.get("kind") or item.get("action") or "click").strip()
         if raw_kind == "type":
             raw_kind = "type_text"
         elif raw_kind in ("press_key", "keypress", "key_press"):
@@ -588,6 +588,30 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
             )
         )
     return out
+
+
+_TURN1_STRATEGY_CHECKLIST = (
+    "[Turn-1 Strategy Selection — decide BEFORE acting and pin in memory_set.strategy]:\n"
+    "Inspect the goal instructions and screenshot, pick the matching reusable control mode, and "
+    "if a Start button is visible, emit BOTH the Start click (@xy:X,Y) AND the local controller "
+    "in the SAME Turn-1 steps list when real-time perception/audio begins immediately:\n"
+    "- Moving/shuffling identical objects after a brief reveal -> watch_and_track "
+    "(click_after:true, follow_cursor:true, repeat:<total rounds>).\n"
+    "- Sequential single-image previews + spoken relative time reference ('previous', 'two before', corrections) "
+    "to pick from a later thumbnail grid -> select_by_speech (repeat:15, track_timeout_ms:60000).\n"
+    "- Sample melody/notes followed by matching motifs (possibly transposed or mid-track change) -> "
+    "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:20, track_timeout_ms:60000).\n"
+    "- Repeated keypress while listening for an addressed direct stop command (ignoring quotes/negations/other names) -> "
+    "speech_loop (keys:'enter', interval_ms:140, addressee:'<your name>', stop_keys:'space', track_timeout_ms:50000).\n"
+    "- Press-and-hold covering/following a moving labeled field with voice switching -> "
+    "click Start first, then arm hold_and_track(target:'@xy:X,Y', release_on:'show everything|let go', reacquire_label:'<field>', track_timeout_ms:30000).\n"
+    "- Freehand drawing bridges/curves/shields -> click Start, then draw_path(points:[[x,y],...], drag_duration_ms:220).\n"
+    "- Fast visual cues / falling notes / countdown bars -> click Start, then watch_trigger(cues/watch_box, keys, repeat, track_timeout_ms).\n"
+    "- Velocity-lead pick/alignment on moving targets -> click Start, then servo_target.\n"
+    "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "
+    "click_many, drag_many, fill_cells, hotkey, memory_set, and memory_pin_crop.\n"
+    "Every step object MUST use key 'kind' (e.g. {\"kind\":\"click\",\"target\":\"@xy:500,650\"})."
+)
 
 
 class ChunkPlanner:
@@ -1255,6 +1279,8 @@ class ChunkPlanner:
             turn_lines = [f"Round {round_num} | Mode: {mode}"]
             if round_num == 1:
                 turn_lines.append(f"Goal: {goal}")
+                if self.realtime:
+                    turn_lines.append(_TURN1_STRATEGY_CHECKLIST)
             if mem_txt:
                 turn_lines.append(mem_txt)
             if visual_mem_txt:
@@ -1336,7 +1362,7 @@ class ChunkPlanner:
         ordered_models = ready_models + [m for m in model_chain if m not in ready_models]
         eff_reasoning = self.reasoning_effort
         if eff_reasoning == "adaptive":
-            eff_reasoning = "low" if round_num <= 1 else "none"
+            eff_reasoning = "low" if (round_num <= 1 or bool(reflection_hint)) else "none"
         for attempt in range(2):
             model_idx = 0
             payload: dict[str, Any] = {
