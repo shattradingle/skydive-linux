@@ -107,7 +107,7 @@ Rules:
 - Act immediately on new spoken instructions heard in the live audio stream.
 - Whenever a row of small colored target dots/swatches appears directly above larger clickable glowing color-cycling bulbs (even mid-level after a transition), IMMEDIATELY call `{"kind": "match_color_row", "track_timeout_ms": 12000}` — do NOT click the bulbs manually one by one!
 - Whenever dashed gray silhouette slots appear directly above colored icon/poster cards, IMMEDIATELY call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` for 100% accurate shape matching in one pass!
-- When assigning icons/items into a schedule grid with a corner checkmark button, keep memory notes minimal (do NOT spam `memory_set`), IMMEDIATELY place ALL unplaced icons into open stage/time slots (clicking an icon then clicking a slot, or dragging, until zero icons remain in the bottom tray!), visually confirm EVERY icon is inside the grid, and ONLY THEN click the corner checkmark button. Never stop early after placing just 1 icon!
+- When assigning icons/items into a schedule grid with a corner checkmark button, do NOT call `wait_settle` or `memory_set` during scheduling! IMMEDIATELY place ALL unplaced badges from the bottom tray into open stage/time slots in ONE batched `act` call (alternating click-badge, click-slot for every badge, honoring any remembered constraints!), visually confirm zero badges remain in the bottom tray, and ONLY THEN click the corner checkmark button. Never stop early after placing just 1 badge!
 """
 
 _QUERY_SECRET_RE = re.compile(

@@ -1163,27 +1163,7 @@ class MultiObjectMotionTracker:
         self._matched_moving_frames = 0
         self._target_last_score = 1.0
 
-        def _photo_ok(cx_p: float, cy_p: float, *, strict: bool) -> bool:
-            """Reject affine-invariant NCC false peaks (e.g. dim flat borders/shadows) via mean/std consistency."""
-            if self._tmpl_std < 6.0:
-                return True
-            qx, qy = int(round(cx_p)), int(round(cy_p))
-            p = gray[qy - r : qy + r + 1, qx - r : qx + r + 1]
-            if p.shape != self._tmpl.shape:
-                return False
-            pf = p.astype(np.float32)
-            p_std = float(pf.std())
-            sr = p_std / self._tmpl_std
-            dm = abs(float(pf.mean()) - self._tmpl_mean)
-            if strict:
-                return 0.45 <= sr <= 1.25 and dm <= max(24.0, 0.55 * self._tmpl_std)
-            return 0.40 <= sr <= 1.75 and dm <= max(34.0, 0.85 * self._tmpl_std)
-
-        peaks = [
-            pk
-            for pk in self._detect(gray, min_score=float(peer_threshold), max_peaks=max(2, int(max_peers) + 12))
-            if _photo_ok(pk[0], pk[1], strict=True)
-        ]
+        peaks = self._detect(gray, min_score=float(peer_threshold), max_peaks=max(2, int(max_peers) + 2), photo_strict=True)
         best_i = -1
         best_d = 1e9
         for i, (dx, dy, _sc) in enumerate(peaks):
@@ -1261,6 +1241,7 @@ class MultiObjectMotionTracker:
         *,
         min_score: float,
         max_peaks: int = 16,
+        photo_strict: bool | None = False,
     ) -> list[tuple[float, float, float]]:
         roi = gray[self._ry0 : self._ry1, self._rx0 : self._rx1]
         roi2 = _downscale_area_u8(roi, self._step) if self._step > 1 else roi
@@ -1294,7 +1275,10 @@ class MultiObjectMotionTracker:
             sidelobe_ry = sidelobe_rx
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
-        for _ in range(max_peaks):
+        attempts = 0
+        max_attempts = max(max_peaks * 8, 64)
+        while len(out) < max_peaks and attempts < max_attempts:
+            attempts += 1
             idx = int(np.argmax(sc_work))
             y2, x2 = divmod(idx, sw)
             val = float(sc_work[y2, x2])
@@ -1320,10 +1304,13 @@ class MultiObjectMotionTracker:
             # Reject weaker template sidelobe peaks sitting near an already-accepted stronger peak
             if any(abs(cx - ox) < sidelobe_rx and abs(cy - oy) < sidelobe_ry and val < ov - 0.16 for ox, oy, ov in out):
                 continue
+            # Filter affine-invariant NCC false peaks (e.g. dim flat borders/shadows) BEFORE filling max_peaks!
+            if photo_strict is not None and not self._photo_ok_gray(gray, cx, cy, strict=photo_strict):
+                continue
             out.append((cx, cy, val))
         return out
 
-    def _photo_ok_gray(self, gray: np.ndarray, cx_p: float, cy_p: float) -> bool:
+    def _photo_ok_gray(self, gray: np.ndarray, cx_p: float, cy_p: float, *, strict: bool = False) -> bool:
         """Per-frame photometric consistency check rejecting flat border/shadow NCC false peaks."""
         if self._tmpl_std < 6.0:
             return True
@@ -1335,6 +1322,8 @@ class MultiObjectMotionTracker:
         pf = p.astype(np.float32)
         sr = float(pf.std()) / self._tmpl_std
         dm = abs(float(pf.mean()) - self._tmpl_mean)
+        if strict:
+            return 0.45 <= sr <= 1.25 and dm <= max(24.0, 0.55 * self._tmpl_std)
         return 0.40 <= sr <= 1.75 and dm <= max(34.0, 0.85 * self._tmpl_std)
 
     def update_gray(self, gray: np.ndarray) -> tuple[tuple[float, float], float, float]:
@@ -1351,11 +1340,7 @@ class MultiObjectMotionTracker:
             self._last_group_motion_px = 0.0
             return self.point_norm, 0.0, 0.0
 
-        dets = [
-            pk
-            for pk in self._detect(gray, min_score=self._detect_thresh, max_peaks=len(self._tracks) + 8)
-            if self._photo_ok_gray(gray, pk[0], pk[1])
-        ]
+        dets = self._detect(gray, min_score=self._detect_thresh, max_peaks=len(self._tracks) + 4, photo_strict=False)
         n_tr = len(self._tracks)
         n_dt = len(dets)
         merged = n_dt < n_tr
