@@ -488,7 +488,7 @@ class ReactiveControl:
 
         step = self.step
         client = self.actor.client
-        max_strokes = max(1, min(120, int(step.repeat or 40)))
+        max_strokes = max(1, min(300, int(step.repeat or 200)))
         frames = drawn = 0
         last_draw_s = 0.0
         # Keep short per-gap cooldown so compositor renders each new bridge before re-checking
@@ -728,8 +728,8 @@ class ReactiveControl:
         n_lanes = len(lanes)
         kw = (x1 - x0) / float(len(white_keys))
         min_run_px = max(14, int(round(kw * 0.24)))
-        strip_y0 = max(0, strike_y - 18)
-        strip_y1 = max(strip_y0 + 4, strike_y - 2)
+        strip_y0 = max(0, strike_y - 12)
+        strip_y1 = max(strip_y0 + 4, strike_y - 1)
         base_strip = cal_rgb[strip_y0:strip_y1, x0:x1, :].astype(np.float32)
         key_base: list[Any] = [
             cal_rgb[ln["ky0"]:ln["ky1"], ln["kx0"]:ln["kx1"], :].astype(np.float32) for ln in lanes
