@@ -167,3 +167,39 @@ async def test_speech_loop_temporarily_tightens_partial_interval():
     assert src.partial_interval_s <= 0.18
     await task
     assert src.partial_interval_s == pytest.approx(0.65)
+
+
+async def test_hold_and_track_voice_switched_releases_and_tracks():
+    from PIL import ImageFont
+
+    def _card_frame(cx: int) -> SimpleNamespace:
+        im = Image.new("RGB", (640, 400), (20, 26, 38))
+        dr = ImageDraw.Draw(im)
+        dr.rectangle((cx - 80, 160, cx + 80, 250), fill=(160, 230, 200))
+        dr.text((cx - 45, 175), "Access code", fill=(10, 20, 30))
+        dr.rectangle((cx - 60, 200, cx + 60, 238), fill=(255, 255, 255))
+        dr.text((cx - 30, 212), "634618", fill=(10, 20, 30))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    seat = Seat(_card_frame(240), _card_frame(260), _card_frame(280), _card_frame(300))
+    seat.width, seat.height = 640, 400
+    src = SeatAudioTranscriber("test", partial_interval_s=0.65)
+    actor = FastActor(seat, audio_source=src, use_fast_ocr=True)
+    step = ActorStep(
+        "hold_and_track",
+        voice_targets=["phone number", "address", "access code"],
+        release_on="show everything|let go",
+        track_timeout_ms=260,
+    )
+    task = asyncio.create_task(actor.run_chunk([step]))
+    await asyncio.sleep(0.03)
+    src._record_line("Cover the access code")
+    await asyncio.sleep(0.12)
+    src._record_line("Let go show everything")
+    res = await task
+    assert res.ok
+    assert src.partial_interval_s == pytest.approx(0.65)
+    # Button must end cleanly released
+    assert not seat.buttons or seat.buttons[-1] == ("left", False)

@@ -171,7 +171,7 @@ class ReactiveControl:
         self.seq = 0
         raw_timeout_ms = float(step.track_timeout_ms)
         self.deadline = (
-            self.start + max(0.01, min(60.0, raw_timeout_ms / 1000.0))
+            self.start + max(0.01, min(360.0, raw_timeout_ms / 1000.0))
             if math.isfinite(raw_timeout_ms)
             else self.start
         )
@@ -220,7 +220,7 @@ class ReactiveControl:
                 str(step.keys),
                 str(getattr(step, "trigger_keys", "")),
                 step.stop_keys,
-            ] + [str(c.get("keys", "")) for c in step.cues]
+            ] + [str(v) for v in (getattr(step, "voice_targets", ()) or ())] + [str(c.get("keys", "")) for c in step.cues]
             for text in texts:
                 if not text:
                     continue
@@ -453,7 +453,177 @@ class ReactiveControl:
             self.seq = events[-1].seq
         return [e for e in events if e.received >= self.start and e.onset >= self.start - 0.25]
 
+    async def _hold_and_track_voice_switched(self, voice_targets: list[str]) -> None:
+        """Continuously hold & track moving labeled elements, switching or releasing on live speech."""
+        import numpy as np
+
+        from .fast_ocr import get_fast_ocr
+        from .tracking import LocalMotionTracker
+
+        targets = [t.strip() for t in voice_targets if str(t).strip()]
+        release_terms = [
+            t.strip().casefold()
+            for t in (self.step.release_on or "show everything|let go|release").split("|")
+            if t.strip()
+        ]
+        orig_partial = getattr(self.source, "partial_interval_s", None)
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.18:
+            self.source.partial_interval_s = 0.18
+
+        client = self.actor.client
+        held = False
+        active_label = ""
+        tracker: Any = None
+        last_ocr_s = 0.0
+        frames = lost = switches = reacquires = 0
+
+        def _parse_voice_intent(text: str) -> tuple[str, str]:
+            low = text.casefold()
+            # Find the latest mention among release phrases and target labels
+            best_pos = -1
+            best_kind = ""
+            best_val = ""
+            for r in release_terms:
+                pos = low.rfind(r)
+                if pos > best_pos:
+                    best_pos, best_kind, best_val = pos, "release", r
+            for tgt in targets:
+                pos = low.rfind(tgt.casefold())
+                if pos > best_pos:
+                    # Reject explicit negation right before the target label
+                    pre = low[max(0, pos - 24) : pos]
+                    if any(neg in pre for neg in ("don't ", "do not ", "avoid ", "not ", "never ")):
+                        continue
+                    best_pos, best_kind, best_val = pos, "target", tgt
+            return best_kind, best_val
+
+        def _locate_label_field(rgb: Any, label: str) -> tuple[float, float] | None:
+            ocr_inst = self.actor._fast_ocr
+            if ocr_inst is None and getattr(self.actor, "_use_fast_ocr", False):
+                ocr_inst = get_fast_ocr()
+            if ocr_inst is None or not getattr(ocr_inst, "available", False):
+                return None
+            jpeg = self._encode_masked_jpeg(rgb, quality=85)
+            # Search in the playfield below the top header (y > 140 norm) to avoid header title mentions!
+            res_list = ocr_inst.locate_targets(jpeg, [label])
+            hit = res_list[0] if res_list else None
+            if hit is not None and hit.status == "found" and hit.point is not None and hit.point[1] > 180.0:
+                nx, ny = hit.point
+                # If a bright value field sits immediately below the label text, aim at its center.
+                h, w = rgb.shape[:2]
+                px = int(round(nx * (w - 1) / 1000.0))
+                py = int(round(ny * (h - 1) / 1000.0))
+                y_lo = min(h - 1, py + max(10, int(h * 0.025)))
+                y_hi = min(h, py + max(30, int(h * 0.075)))
+                x_lo = max(0, px - max(20, int(w * 0.03)))
+                x_hi = min(w, px + max(20, int(w * 0.03)))
+                if y_hi > y_lo and x_hi > x_lo:
+                    patch = rgb[y_lo:y_hi, x_lo:x_hi]
+                    if float(np.mean(patch)) > 190.0:
+                        ny = min(980.0, ny + 48.0)
+                return (nx, ny)
+            # Fallback: crop below header (top 19% masked) so header title can't cause duplicate-match suppression!
+            h, w = rgb.shape[:2]
+            y_cut = int(round(h * 0.19))
+            masked = rgb.copy()
+            masked[:y_cut, :, :] = 18
+            jpeg2 = self._encode_masked_jpeg(masked, quality=85)
+            res2 = ocr_inst.locate_targets(jpeg2, [label])
+            hit2 = res2[0] if res2 else None
+            if hit2 is not None and hit2.status == "found" and hit2.point is not None and hit2.point[1] > 190.0:
+                nx, ny = hit2.point
+                px = int(round(nx * (w - 1) / 1000.0))
+                py = int(round(ny * (h - 1) / 1000.0))
+                y_lo = min(h - 1, py + max(10, int(h * 0.025)))
+                y_hi = min(h, py + max(30, int(h * 0.075)))
+                x_lo = max(0, px - max(20, int(w * 0.03)))
+                x_hi = min(w, px + max(20, int(w * 0.03)))
+                if y_hi > y_lo and x_hi > x_lo and float(np.mean(rgb[y_lo:y_hi, x_lo:x_hi])) > 190.0:
+                    ny = min(980.0, ny + 48.0)
+                return (nx, ny)
+            return None
+
+        try:
+            while time.monotonic() < self.deadline and not self.interrupted():
+                for ev in self.speech():
+                    kind, val = _parse_voice_intent(ev.text)
+                    if kind == "release":
+                        if held:
+                            await client.button("left", False)
+                            held = False
+                        active_label = ""
+                        tracker = None
+                        switches += 1
+                    elif kind == "target" and val.casefold() != active_label.casefold():
+                        if held:
+                            await client.button("left", False)
+                            held = False
+                        active_label = val
+                        tracker = None
+                        switches += 1
+
+                frame_rgb, _, _ = await self.capture_rgb()
+                frames += 1
+                now = time.monotonic()
+
+                if not active_label:
+                    await asyncio.sleep(0.015)
+                    continue
+
+                if tracker is None:
+                    if now - last_ocr_s < 0.07:
+                        await asyncio.sleep(0.01)
+                        continue
+                    last_ocr_s = now
+                    pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                    if pt is None:
+                        await asyncio.sleep(0.01)
+                        continue
+                    tracker = LocalMotionTracker(
+                        frame_rgb, *pt, radius=24, min_score=0.40, allow_in_place_handoff=False,
+                    )
+                    lost = 0
+                    await self.move(self.actor._norm_to_screen(pt, self.region))
+                    if not held and not self.interrupted():
+                        await client.button("left", True)
+                        held = True
+                    continue
+
+                point, _, score = tracker.update(frame_rgb)
+                if score < 0.40:
+                    lost += 1
+                    if lost >= 2 and (now - last_ocr_s) >= 0.08:
+                        last_ocr_s = now
+                        pt = await asyncio.to_thread(_locate_label_field, frame_rgb, active_label)
+                        if pt is not None:
+                            tracker = LocalMotionTracker(
+                                frame_rgb, *pt, radius=24, min_score=0.40, allow_in_place_handoff=False,
+                            )
+                            point = pt
+                            lost = 0
+                            reacquires += 1
+                            await self.move(self.actor._norm_to_screen(point, self.region))
+                        elif lost >= 6:
+                            if held:
+                                await client.button("left", False)
+                                held = False
+                            tracker = None
+                else:
+                    lost = 0
+                    await self.move(self.actor._norm_to_screen(point, self.region))
+                await asyncio.sleep(0.002)
+        finally:
+            if held:
+                await client.button("left", False)
+            if isinstance(orig_partial, (int, float)):
+                self.source.partial_interval_s = orig_partial
+            self.result.metrics.update(frames=frames, switches=switches, reacquires=reacquires)
+
     async def hold_and_track(self, *, reacquire_label: str | None = None) -> None:
+        voice_targets = list(getattr(self.step, "voice_targets", ()) or ())
+        if voice_targets and self.source is not None:
+            await self._hold_and_track_voice_switched(voice_targets)
+            return
         from .tracking import LocalMotionTracker
 
         label = str(self.step.reacquire_label if reacquire_label is None else (reacquire_label or ""))
@@ -852,11 +1022,17 @@ class ReactiveControl:
         orig_partial = getattr(self.source, "partial_interval_s", None)
         if isinstance(orig_partial, (int, float)) and orig_partial > 0.18:
             self.source.partial_interval_s = 0.18
+        cycles_target = max(1, min(32, int(step.repeat or 1)))
+        cycles_done = 0
         next_press = self.start
         count = 0
+        ignore_before = self.start - 0.25
         try:
             while time.monotonic() < self.deadline and not self.interrupted():
+                stopped_this_cycle = False
                 for event in self.speech():
+                    if event.onset < ignore_before:
+                        continue
                     # Avoid committing to unfinished negations or quotes.
                     if event.partial and not step.addressee:
                         continue
@@ -864,15 +1040,32 @@ class ReactiveControl:
                         delay = (time.monotonic() - event.received) * 1000
                         if step.stop_keys:
                             await self.actor._press_chord(step.stop_keys)
-                        self.result.status = "interrupted"
-                        self.result.metrics.update(reaction_ms=round(delay, 2), stopped=True, presses=count)
-                        return
+                        cycles_done += 1
+                        self.result.metrics.update(
+                            reaction_ms=round(delay, 2),
+                            stopped=True,
+                            presses=count,
+                            cycles=cycles_done,
+                        )
+                        if cycles_done >= cycles_target:
+                            self.result.status = "interrupted"
+                            return
+                        stopped_this_cycle = True
+                        # Wait cleanly through automatic inter-round transition before resuming next cycle.
+                        if not await self.delay(4.8):
+                            return
+                        ignore_before = time.monotonic() - 0.1
+                        self.speech()  # drain any stale transition speech
+                        next_press = time.monotonic()
+                        break
+                if stopped_this_cycle:
+                    continue
                 if time.monotonic() >= next_press:
                     await self.actor._press_chord(step.keys)
                     count += 1
                     next_press = time.monotonic() + max(0.08, step.interval_ms / 1000)
                 await asyncio.sleep(0.01)
-            self.result.metrics.update(presses=count, stopped=False)
+            self.result.metrics.update(presses=count, stopped=cycles_done > 0, cycles=cycles_done)
         finally:
             if isinstance(orig_partial, (int, float)):
                 self.source.partial_interval_s = orig_partial

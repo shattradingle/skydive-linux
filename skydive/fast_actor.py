@@ -188,6 +188,7 @@ class ActorStep:
     addressee: str = ""
     stop_keys: str = ""
     release_on: str = ""
+    voice_targets: list[str] = field(default_factory=list)
     sample_notes: int = 0
     transpose: bool = False
     reset_on_pause_ms: int = 0
@@ -1469,18 +1470,41 @@ class FastActor:
                         mot: Any = None
                         burst_meta: dict[str, Any] = {}
 
+                        raw_ok = (
+                            eff_region is None
+                            and not self.privacy_masking
+                            and callable(getattr(self.client, "capture_raw", None))
+                        )
+
+                        async def _grab_half_gray() -> Any:
+                            nonlocal raw_ok
+                            if raw_ok:
+                                try:
+                                    rf = await self.client.capture_raw()
+                                    rgb = _np.asarray(rf.rgb, dtype=_np.uint8)
+                                    if rgb.ndim == 3 and rgb.shape[2] >= 3 and rgb.size > 0:
+                                        sub = rgb[::2, ::2, :3]
+                                        r_c = sub[:, :, 0].astype(_np.uint16)
+                                        g_c = sub[:, :, 1].astype(_np.uint16)
+                                        b_c = sub[:, :, 2].astype(_np.uint16)
+                                        return ((77 * r_c + 150 * g_c + 29 * b_c + 128) >> 8).astype(_np.uint8)
+                                    raw_ok = False
+                                except Exception:
+                                    raw_ok = False
+                            if eff_region is not None:
+                                rx, ry, rw, rh = eff_region
+                                fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
+                            else:
+                                fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
+                            return decode_jpeg_gray(self._apply_privacy_mask(fi.jpeg_bytes, eff_region))
+
                         ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
                         async with ctx:
                             while (monotonic_ms() - cyc_t0) < burst_wait_ms:
                                 if self._check_external_abort():
                                     break
-                                if eff_region is not None:
-                                    rx, ry, rw, rh = eff_region
-                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
-                                else:
-                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 try:
-                                    gray = decode_jpeg_gray(self._apply_privacy_mask(fi.jpeg_bytes, eff_region))
+                                    gray = await _grab_half_gray()
                                 except Exception:
                                     break
                                 gh, gw = gray.shape[:2]
@@ -1521,13 +1545,8 @@ class FastActor:
                             while (monotonic_ms() - cyc_t0) < cyc_budget_ms + 12000.0:
                                 if self._check_external_abort():
                                     break
-                                if eff_region is not None:
-                                    rx, ry, rw, rh = eff_region
-                                    fi = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=65)
-                                else:
-                                    fi = await self.client.capture(self._next_frame_id(), 1, scale=0.5, quality=65, overlay_cursor=False)
                                 try:
-                                    gray = decode_jpeg_gray(self._apply_privacy_mask(fi.jpeg_bytes, eff_region))
+                                    gray = await _grab_half_gray()
                                     pt_now, _tmv, gmv = mot.update_gray(gray)
                                 except Exception:
                                     break

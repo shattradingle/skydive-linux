@@ -571,6 +571,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 interval_ms=_opt_float(item.get("interval_ms"), 180.0),
                 addressee=str(item.get("addressee") or ""),
                 release_on=str(item.get("release_on") or ""),
+                voice_targets=[str(v).strip() for v in (item.get("voice_targets") or []) if str(v).strip()],
                 stop_keys=str(item.get("stop_keys") or ""),
                 sample_notes=_opt_int(item.get("sample_notes"), 0),
                 transpose=bool(item.get("transpose", False)),
@@ -598,13 +599,13 @@ _TURN1_STRATEGY_CHECKLIST = (
     "- Moving/shuffling identical objects after a brief reveal -> watch_and_track "
     "(click_after:true, follow_cursor:true, repeat:<total rounds>).\n"
     "- Sequential single-image previews + spoken relative time reference ('previous', 'two before', corrections) "
-    "to pick from a later thumbnail grid -> select_by_speech (repeat:15, track_timeout_ms:60000).\n"
+    "to pick from a later thumbnail grid -> select_by_speech (repeat:30, track_timeout_ms:300000).\n"
     "- Sample melody/notes followed by matching motifs (possibly transposed or mid-track change) -> "
-    "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:20, track_timeout_ms:60000).\n"
+    "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:40, track_timeout_ms:300000).\n"
     "- Repeated keypress while listening for an addressed direct stop command (ignoring quotes/negations/other names) -> "
-    "speech_loop (keys:'enter', interval_ms:140, addressee:'<your name>', stop_keys:'space', track_timeout_ms:50000).\n"
-    "- Press-and-hold covering/following a moving labeled field with voice switching -> "
-    "click Start first, then arm hold_and_track(target:'@xy:X,Y', release_on:'show everything|let go', reacquire_label:'<field>', track_timeout_ms:30000).\n"
+    "speech_loop (keys:'enter', interval_ms:140, addressee:'<your name>', stop_keys:'space', repeat:10, track_timeout_ms:300000).\n"
+    "- Press-and-hold covering/following moving labeled fields with live voice target switching & release -> "
+    "hold_and_track(voice_targets:['<field1>','<field2>',...], release_on:'show everything|let go', track_timeout_ms:300000).\n"
     "- Freehand drawing bridges/curves/shields -> click Start, then draw_path(points:[[x,y],...], drag_duration_ms:220).\n"
     "- Fast visual cues / falling notes / countdown bars -> click Start, then watch_trigger(cues/watch_box, keys, repeat, track_timeout_ms).\n"
     "- Velocity-lead pick/alignment on moving targets -> click Start, then servo_target.\n"
