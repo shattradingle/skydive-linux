@@ -780,7 +780,10 @@ class ChunkPlanner:
                 ],
             }
             try:
-                resp, data = await self.transport.send(http, endpoint, headers, payload)
+                resp, data = await asyncio.wait_for(
+                    self.transport.send(http, endpoint, headers, payload),
+                    timeout=2.2,
+                )
                 if resp.status_code == 429:
                     self._model_cooldowns[m] = time.monotonic() + 12.0
                     continue
@@ -802,6 +805,16 @@ class ChunkPlanner:
             raise RuntimeError("Planner session already open")
         self._session = self._http_client or pooled_client()
         self.actor._http_client = self._session
+        # Pre-warm TLS connection to planner origin so Turn 1 never pays a cold handshake stall
+        if self.planner_url and self._http_client is None:
+            try:
+                from urllib.parse import urlsplit
+
+                parts = urlsplit(str(self.planner_url))
+                if parts.scheme in ("http", "https") and parts.netloc:
+                    await asyncio.wait_for(self._session.head(f"{parts.scheme}://{parts.netloc}/"), timeout=1.5)
+            except Exception:
+                pass
         return self
 
     async def __aexit__(self, *exc: object) -> None:

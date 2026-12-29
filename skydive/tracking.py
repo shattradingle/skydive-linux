@@ -1304,6 +1304,7 @@ class MultiObjectMotionTracker:
         dets = self._detect(gray, min_score=self._detect_thresh, max_peaks=len(self._tracks) + 3)
         n_tr = len(self._tracks)
         n_dt = len(dets)
+        merged = n_dt < n_tr
         max_mv = 0.0
         tgt_mv = 0.0
         if n_dt == 0:
@@ -1330,7 +1331,17 @@ class MultiObjectMotionTracker:
             for j, (dx, dy, sc) in enumerate(dets):
                 dp = math.hypot(dx - px, dy - py)
                 if dp <= gate:
-                    cost[i, j] = dp + (1.0 - sc) * 3.0
+                    c = dp + (1.0 - sc) * 3.0
+                    # Protect stationary peers from having their detection stolen during merged crossings
+                    if spd > 18.0:
+                        for k, o in enumerate(self._tracks):
+                            if k != i and math.hypot(o["vx"], o["vy"]) < 6.0 and math.hypot(dx - o["cx"], dy - o["cy"]) < 14.0:
+                                c += 180.0
+                                break
+                    # Guard against backward opposite-direction snaps while emerging from occlusion
+                    if tr["occ"] > 0.0 and abs(tr["vx"]) > 12.0 and (dx - tr["cx"]) * tr["vx"] < 0.0:
+                        c += 180.0
+                    cost[i, j] = c
 
         pairs = _hungarian_min_cost(cost)
         matched: set[int] = set()
@@ -1367,11 +1378,13 @@ class MultiObjectMotionTracker:
         for i, tr in enumerate(self._tracks):
             if i not in matched:
                 tr["occ"] += 1.0
-                if tr["occ"] <= 8.0:
+                max_occ = 12.0 if merged else 8.0
+                if tr["occ"] <= max_occ:
                     tr["cx"] = max(self._rx0 + self._r, min(self._rx1 - self._r, tr["cx"] + tr["vx"]))
                     tr["cy"] = max(self._ry0 + self._r, min(self._ry1 - self._r, tr["cy"] + tr["vy"]))
-                    tr["vx"] *= 0.96
-                    tr["vy"] *= 0.96
+                    decay = 0.99 if merged else 0.96
+                    tr["vx"] *= decay
+                    tr["vy"] *= decay
                 else:
                     tr["vx"] *= 0.5
                     tr["vy"] *= 0.5
