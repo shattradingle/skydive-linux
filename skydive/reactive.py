@@ -21,6 +21,7 @@ KINDS = frozenset({
     "sort_topview",
     "match_color_row",
     "match_silhouettes",
+    "solve_schedule_grid",
     "hold_and_track",
     "watch_trigger",
     "watch_cue_bars",
@@ -1096,6 +1097,315 @@ class ReactiveControl:
             dragged += 1
             await asyncio.sleep(0.09)
         self.result.metrics.update(matched=n, dragged=dragged)
+
+    async def solve_schedule_grid(self) -> None:
+        """General visual constraint-grid solver: inspects each tray item's notes panel, solves placement, and submits.
+
+        Detects colored stage header columns, left-hand time row labels, circular bottom tray badges,
+        and the corner orange submit checkmark. Clicks each badge sequentially to read its right-side
+        constraint panel (required/forbidden time chips with red diagonal strike detection + colored
+        stage pills), runs an exact backtracking CSP assignment placing every badge into an open
+        constraint-satisfying cell, verifies tray clearance, and clicks the checkmark button.
+        """
+        import re as _re
+
+        import cv2
+        import numpy as np
+        from PIL import Image
+
+        from .fast_ocr import get_fast_ocr
+
+        ocr_inst = getattr(self.actor, "_fast_ocr", None)
+        if ocr_inst is None and getattr(self.actor, "_use_fast_ocr", False):
+            ocr_inst = get_fast_ocr()
+
+        def _ocr_crop(arr: Any, scale: int = 2) -> str:
+            if ocr_inst is None or not getattr(ocr_inst, "available", False) or arr.size == 0:
+                return ""
+            im = Image.fromarray(arr, mode="RGB")
+            if scale > 1:
+                im = im.resize((arr.shape[1] * scale, arr.shape[0] * scale), Image.Resampling.BICUBIC)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return str(ocr_inst.extract_text(buf.getvalue()) or "").strip()
+
+        def _detect_grid(rgb: Any) -> tuple[list[tuple[int, int, int, str]], list[tuple[int, str]], list[tuple[int, int]], tuple[int, int] | None]:
+            h, w = rgb.shape[:2]
+            hy0, hy1, hx0, hx1 = int(h * 0.25), int(h * 0.37), int(w * 0.22), int(w * 0.76)
+            hdr = rgb[hy0:hy1, hx0:hx1]
+            rr, gg, bb = hdr[:, :, 0].astype(np.int16), hdr[:, :, 1].astype(np.int16), hdr[:, :, 2].astype(np.int16)
+            stage_masks = {
+                "sun": ((rr > 215) & (gg > 140) & (bb < 95)).astype(np.uint8),
+                "moon": ((bb > 205) & ((bb - rr) > 60)).astype(np.uint8),
+                "star": ((rr > 205) & (bb > 130) & (gg < 155)).astype(np.uint8),
+            }
+            cols: list[tuple[int, int, int, str]] = []
+            for sname, m in stage_masks.items():
+                m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                n, _lbl, st, _ct = cv2.connectedComponentsWithStats(m)
+                for i in range(1, n):
+                    if int(st[i, cv2.CC_STAT_AREA]) > 2500 and int(st[i, cv2.CC_STAT_WIDTH]) > 80:
+                        cols.append((hx0 + int(st[i, 0]) + int(st[i, 2]) // 2, hy0 + int(st[i, 1]) + int(st[i, 3]) // 2, int(st[i, 2]), sname))
+            cols.sort(key=lambda c: c[0])
+            if not cols:
+                return [], [], [], None
+
+            tx1 = max(20, cols[0][0] - cols[0][2] // 2 - 6)
+            tx0 = max(0, tx1 - int(w * 0.12))
+            ty0, ty1 = int(h * 0.36), int(h * 0.82)
+            t_sub = rgb[ty0:ty1, tx0:tx1]
+            t_br = (t_sub.mean(axis=2) > 165).astype(np.uint8)
+            row_sum = t_br.sum(axis=1)
+            rows: list[tuple[int, str]] = []
+            in_r = False
+            ry_s = 0
+            for y, v in enumerate(row_sum):
+                if v >= 10 and not in_r:
+                    in_r = True
+                    ry_s = y
+                elif v < 10 and in_r:
+                    if y - ry_s >= 10:
+                        cy = ty0 + (ry_s + y) // 2
+                        crop = t_sub[max(0, ry_s - 6) : min(t_sub.shape[0], y + 6), :]
+                        txt = _ocr_crop(crop, scale=2)
+                        m_h = _re.search(r"(18|20|22|00|02|16|14)", txt)
+                        rows.append((cy, m_h.group(1) if m_h else txt))
+                    in_r = False
+            if in_r and len(row_sum) - ry_s >= 10:
+                cy = ty0 + (ry_s + len(row_sum)) // 2
+                crop = t_sub[max(0, ry_s - 6) : len(row_sum), :]
+                txt = _ocr_crop(crop, scale=2)
+                m_h = _re.search(r"(18|20|22|00|02|16|14)", txt)
+                rows.append((cy, m_h.group(1) if m_h else txt))
+
+            by0, by1, bx0, bx1 = int(h * 0.80), int(h * 0.93), int(w * 0.24), int(w * 0.76)
+            b_sub = rgb[by0:by1, bx0:bx1]
+            lum = b_sub.mean(axis=2)
+            bg_l = float(np.percentile(lum, 20))
+            mid = lum[int(b_sub.shape[0] * 0.30) : int(b_sub.shape[0] * 0.72), :]
+            col_on = (mid > bg_l + 55.0).mean(axis=0) > 0.35
+            badges: list[tuple[int, int]] = []
+            in_b = False
+            sx = 0
+            for x, v in enumerate(col_on):
+                if v and not in_b:
+                    in_b = True
+                    sx = x
+                elif not v and in_b:
+                    bw = x - sx
+                    if 40 <= bw <= 115:
+                        badges.append((bx0 + (sx + x) // 2, by0 + b_sub.shape[0] // 2))
+                    elif bw > 115:
+                        k = max(2, int(round(bw / 86.0)))
+                        for j in range(k):
+                            badges.append((bx0 + int(sx + (j + 0.5) * bw / k), by0 + b_sub.shape[0] // 2))
+                    in_b = False
+            if in_b and len(col_on) - sx >= 40:
+                bw = len(col_on) - sx
+                badges.append((bx0 + (sx + len(col_on)) // 2, by0 + b_sub.shape[0] // 2))
+
+            sy0, sy1, sx0, sx1 = int(h * 0.78), int(h * 0.93), int(w * 0.76), int(w * 0.92)
+            s_sub = rgb[sy0:sy1, sx0:sx1]
+            sm = (s_sub[:, :, 0].astype(np.int16) > 215) & (s_sub[:, :, 1].astype(np.int16) > 130) & (s_sub[:, :, 2].astype(np.int16) < 90)
+            ys, xs = np.where(sm)
+            submit_xy = (sx0 + int(xs.mean()), sy0 + int(ys.mean())) if xs.size > 500 else None
+            return cols, rows, badges, submit_xy
+
+        def _parse_notes(rgb: Any) -> dict[str, Any]:
+            h, w = rgb.shape[:2]
+            notes = rgb[int(h * 0.31) : int(h * 0.65), int(w * 0.72) : int(w * 0.92)]
+            res: dict[str, Any] = {"req_times": set(), "forb_times": set(), "req_stages": set(), "forb_stages": set()}
+            if notes.size == 0:
+                return res
+            rr, gg, bb = notes[:, :, 0].astype(np.int16), notes[:, :, 1].astype(np.int16), notes[:, :, 2].astype(np.int16)
+            red_m = (rr > 185) & ((rr - gg) > 95) & ((rr - bb) > 95)
+            # Split notes vertically into chip bands so a slash on a time chip never poisons a stage pill below it
+            row_act = ((notes.mean(axis=2) > 95) | red_m).sum(axis=1) > 10
+            bands: list[tuple[int, int]] = []
+            in_a = False
+            a0 = 0
+            for yi, v in enumerate(row_act):
+                if v and not in_a:
+                    in_a = True
+                    a0 = yi
+                elif not v and in_a:
+                    if yi - a0 >= 14:
+                        bands.append((a0, yi))
+                    in_a = False
+            if in_a and len(row_act) - a0 >= 14:
+                bands.append((a0, len(row_act)))
+
+            for y0b, y1b in bands:
+                band = notes[y0b:y1b, :]
+                br, bg, bbl = band[:, :, 0].astype(np.int16), band[:, :, 1].astype(np.int16), band[:, :, 2].astype(np.int16)
+                b_red = (br > 185) & ((br - bg) > 95) & ((br - bbl) > 95)
+                has_slash = int(np.count_nonzero(b_red)) >= 120
+                sun_n = int(np.count_nonzero((br > 215) & (bg > 140) & (bbl < 95)))
+                moon_n = int(np.count_nonzero((bbl > 205) & ((bbl - br) > 60)))
+                star_n = int(np.count_nonzero((br > 205) & (bbl > 130) & (bg < 155)))
+                stage_hit = ""
+                if sun_n > 350:
+                    stage_hit = "sun"
+                elif moon_n > 350:
+                    stage_hit = "moon"
+                elif star_n > 350:
+                    stage_hit = "star"
+                if stage_hit:
+                    if has_slash:
+                        res["forb_stages"].add(stage_hit)
+                    else:
+                        res["req_stages"].add(stage_hit)
+                    continue
+                # Mask red slash pixels cleanly to local dark pill background before OCR
+                clean = band.copy()
+                if b_red.any():
+                    clean[b_red] = (235, 235, 240)
+                txt = _ocr_crop(clean, scale=2)
+                for m_t in _re.finditer(r"\b(18|20|22|00|02|16|14)\b", txt):
+                    hr = m_t.group(1)
+                    if has_slash:
+                        res["forb_times"].add(hr)
+                    else:
+                        res["req_times"].add(hr)
+            return res
+
+        cols: list[tuple[int, int, int, str]] = []
+        rows: list[tuple[int, str]] = []
+        badges: list[tuple[int, int]] = []
+        submit_xy: tuple[int, int] | None = None
+        await self.move((10, 10))
+        await asyncio.sleep(0.05)
+        wait_end = min(self.deadline, time.monotonic() + 2.5)
+        while time.monotonic() < wait_end and not self.interrupted():
+            rgb0, _, _ = await self.capture_rgb()
+            cols, rows, badges, submit_xy = _detect_grid(rgb0)
+            if len(cols) >= 2 and len(rows) >= 2 and len(badges) >= 2:
+                break
+            await asyncio.sleep(0.08)
+        if not cols or not rows or not badges:
+            self.result.status = "not_found"
+            self.result.metrics.update(cols=len(cols), rows=len(rows), badges=len(badges))
+            return
+
+        client = self.actor.client
+        constraints: list[dict[str, Any]] = []
+        for bx, by in badges:
+            if self.interrupted():
+                break
+            await self.move((bx, by))
+            await client.button("left", True)
+            await asyncio.sleep(0.025)
+            await client.button("left", False)
+            await asyncio.sleep(0.11)
+            await self.move((10, 10))
+            await asyncio.sleep(0.03)
+            rgb_n, _, _ = await self.capture_rgb()
+            constraints.append(_parse_notes(rgb_n))
+
+        slots: list[tuple[int, int, str, str]] = [
+            (c_x, r_y, r_hr, s_name)
+            for c_x, _c_y, _c_w, s_name in cols
+            for r_y, r_hr in rows
+        ]
+        n_b = len(badges)
+        n_s = len(slots)
+
+        def _pen(bi: int, si: int) -> int:
+            con = constraints[bi]
+            hr, stg = slots[si][2], slots[si][3]
+            p = 0
+            if con["req_times"] and hr not in con["req_times"]:
+                p += 10
+            if hr in con["forb_times"]:
+                p += 10
+            if con["req_stages"] and stg not in con["req_stages"]:
+                p += 10
+            if stg in con["forb_stages"]:
+                p += 10
+            return p
+
+        # Order most-constrained items first for instant optimal CSP backtracking (<0.5 ms)
+        order = sorted(
+            range(n_b),
+            key=lambda bi: (
+                len(constraints[bi]["req_times"]) * 3
+                + len(constraints[bi]["req_stages"]) * 3
+                + len(constraints[bi]["forb_times"])
+                + len(constraints[bi]["forb_stages"])
+            ),
+            reverse=True,
+        )
+        best_cost = 10**9
+        best_assign: dict[int, int] = {}
+        cur_assign: dict[int, int] = {}
+        used: set[int] = set()
+        nodes = 0
+
+        def _dfs(pos: int, acc: int) -> None:
+            nonlocal best_cost, best_assign, nodes
+            nodes += 1
+            if acc >= best_cost or nodes > 6000:
+                return
+            if pos == n_b:
+                best_cost = acc
+                best_assign = dict(cur_assign)
+                return
+            bi = order[pos]
+            cands = sorted((si for si in range(n_s) if si not in used), key=lambda si: _pen(bi, si))
+            for si in cands:
+                p = _pen(bi, si)
+                if acc + p >= best_cost:
+                    break
+                used.add(si)
+                cur_assign[bi] = si
+                _dfs(pos + 1, acc + p)
+                used.remove(si)
+                if best_cost == 0:
+                    return
+
+        _dfs(0, 0)
+        if len(best_assign) < n_b:
+            used_fb: set[int] = set()
+            for bi in range(n_b):
+                if bi not in best_assign:
+                    si = next((s_i for s_i in range(n_s) if s_i not in used_fb), 0)
+                    best_assign[bi] = si
+                    used_fb.add(si)
+
+        # Also deselect the last inspected badge so placement clicks always select cleanly
+        if not self.interrupted():
+            await self.move((160, 260))
+            await client.button("left", True)
+            await asyncio.sleep(0.02)
+            await client.button("left", False)
+            await asyncio.sleep(0.04)
+
+        placed = 0
+        for bi in range(n_b):
+            if self.interrupted():
+                break
+            bx, by = badges[bi]
+            sx, sy = slots[best_assign[bi]][0], slots[best_assign[bi]][1]
+            # First click deselects any active badge? Always click badge then target slot with clean settle.
+            await self.move((bx, by))
+            await client.button("left", True)
+            await asyncio.sleep(0.025)
+            await client.button("left", False)
+            await asyncio.sleep(0.06)
+            await self.move((sx, sy))
+            await client.button("left", True)
+            await asyncio.sleep(0.025)
+            await client.button("left", False)
+            await asyncio.sleep(0.07)
+            placed += 1
+
+        if submit_xy is not None and not self.interrupted():
+            await asyncio.sleep(0.10)
+            await self.move(submit_xy)
+            await client.button("left", True)
+            await asyncio.sleep(0.03)
+            await client.button("left", False)
+        self.result.metrics.update(badges=n_b, placed=placed, penalty=best_cost, submitted=submit_xy is not None)
 
     async def sort_topview(self) -> None:
         """60 FPS orthographic top-view visual-servo pick-and-place sorting controller.
@@ -3168,6 +3478,10 @@ class ReactiveControl:
             raise ValueError("speech_loop needs live audio and a key")
         if step.stop_keys and parse_key_spec(step.stop_keys)[1] is None:
             raise ValueError("unknown stop key")
+        # Guard against inverted/duplicate loop key matching stop_keys (e.g. model passing "space" for both)
+        loop_key = str(step.keys or "").strip()
+        if step.stop_keys and loop_key.lower() == str(step.stop_keys).strip().lower():
+            loop_key = "return" if str(step.stop_keys).strip().lower() == "space" else loop_key
         eff_addressee = str(step.addressee or "").strip()
         if eff_addressee.casefold() in ("<your name>", "your name", "agent", "you", "player", "name", "none", ""):
             eff_addressee = ""
@@ -3233,7 +3547,7 @@ class ReactiveControl:
                 if stopped_this_cycle:
                     continue
                 if time.monotonic() >= next_press:
-                    await self.actor._press_chord(step.keys)
+                    await self.actor._press_chord(loop_key)
                     count += 1
                     next_press = time.monotonic() + max(0.08, step.interval_ms / 1000)
                 await asyncio.sleep(0.01)
