@@ -71,7 +71,7 @@ LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation ag
 Use the provided tools to control the desktop cleanly and efficiently:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Key step kinds:
-  - `{"kind": "click", "target": "Start" | "@xy:500,500"}` / `click_many` (`targets: [...]`)
+  - `{"kind": "click", "target": "@xy:500,740"}` (prefer direct `@xy:X,Y` 0..1000 normalized coordinates for ALL visible buttons/canvas controls; avoid text OCR labels for buttons with icons!) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
@@ -772,7 +772,7 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
     if status == "blocked_safety":
         return "Blocked by safety policy. Stop this action."
     if status == "not_found":
-        return "Target not found. Recheck the current view and choose a different grounding."
+        return "Target not found by text OCR. Retry immediately using direct @xy:X,Y normalized coordinates (0..1000) for the visible button!"
     if status == "timeout":
         return "Controller timed out. Inspect the scene and replan."
     return "Action did not complete. Check the current state before replanning."
@@ -921,7 +921,24 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             nudge_text = "Check the current screen and audio, and take the next action if needed."
 
         if nudge_text:
-            msgs.append({"realtimeInput": {"text": nudge_text}})
+            is_urgent_retry = bool(
+                motor_note
+                and any(
+                    k in motor_note
+                    for k in ("not found", "Blocked", "timed out", "did not complete", "failed")
+                )
+            )
+            if is_urgent_retry:
+                msgs.append(
+                    {
+                        "clientContent": {
+                            "turns": [{"role": "user", "parts": [{"text": nudge_text}]}],
+                            "turnComplete": True,
+                        }
+                    }
+                )
+            else:
+                msgs.append({"realtimeInput": {"text": nudge_text}})
             self.response_in_flight = True
             self._response_started_s = ts
             self._last_nudge_s = ts
