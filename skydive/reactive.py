@@ -1381,22 +1381,54 @@ class ReactiveControl:
             await asyncio.sleep(0.04)
 
         placed = 0
+        # Because removing a badge re-centers the bottom tray, place in order 0..n_b-1 and always
+        # re-detect the tray so the next badge to place is strictly the leftmost remaining badge!
         for bi in range(n_b):
             if self.interrupted():
                 break
-            bx, by = badges[bi]
+            rgb_p, _, _ = await self.capture_rgb()
+            _, _, rem_badges, _ = _detect_grid(rgb_p)
+            if not rem_badges:
+                break
+            bx, by = rem_badges[0]
             sx, sy = slots[best_assign[bi]][0], slots[best_assign[bi]][1]
-            # First click deselects any active badge? Always click badge then target slot with clean settle.
             await self.move((bx, by))
             await client.button("left", True)
             await asyncio.sleep(0.025)
             await client.button("left", False)
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(0.065)
             await self.move((sx, sy))
             await client.button("left", True)
             await asyncio.sleep(0.025)
             await client.button("left", False)
-            await asyncio.sleep(0.07)
+            await asyncio.sleep(0.11)
+            placed += 1
+
+        # Verify tray is empty before submitting; place any remaining unplaced badge into an open slot
+        used_slots = {best_assign[i] for i in range(min(placed, n_b)) if i in best_assign}
+        for _retry in range(n_b):
+            if self.interrupted():
+                break
+            rgb_chk, _, _ = await self.capture_rgb()
+            _, _, rem_b, _ = _detect_grid(rgb_chk)
+            if not rem_b:
+                break
+            open_si = next((si for si in range(n_s) if si not in used_slots), None)
+            if open_si is None:
+                break
+            bx, by = rem_b[0]
+            sx, sy = slots[open_si][0], slots[open_si][1]
+            await self.move((bx, by))
+            await client.button("left", True)
+            await asyncio.sleep(0.025)
+            await client.button("left", False)
+            await asyncio.sleep(0.065)
+            await self.move((sx, sy))
+            await client.button("left", True)
+            await asyncio.sleep(0.025)
+            await client.button("left", False)
+            await asyncio.sleep(0.11)
+            used_slots.add(open_si)
             placed += 1
 
         if submit_xy is not None and not self.interrupted():
