@@ -98,20 +98,27 @@ def _is_isolated_span(words: list[OCRWord], start_idx: int, n_tok: int) -> bool:
     x2 = max(w.x2 for w in span)
     y1 = min(w.y1 for w in span)
     y2 = max(w.y2 for w in span)
-    gap_thresh = max(20, int((y2 - y1) * 1.15))
+    sh = max(1, y2 - y1)
+    gap_thresh = max(20, int(sh * 1.15))
     for j, w in enumerate(words):
         if start_idx <= j < start_idx + n_tok:
             continue
-        if w.line_key != line_key:
-            continue
-        # Ignore 1-char checkbox/bullet/radio glyph artifacts (e.g. '☐' misread as '7'/'b'/'o') next to a control label
-        if len(w.word) == 1 and (w.x2 - w.x1) <= max(18, int((y2 - y1) * 1.4)):
-            continue
-        # Neighboring word on the same line within normal word-spacing distance -> prose, not isolated control
-        if w.x2 <= x1 and (x1 - w.x2) < gap_thresh:
-            return False
-        if w.x1 >= x2 and (w.x1 - x2) < gap_thresh:
-            return False
+        if w.line_key == line_key:
+            # Ignore 1-char checkbox/bullet/radio glyph artifacts (e.g. '☐' misread as '7'/'b'/'o') next to a control label
+            if len(w.word) == 1 and (w.x2 - w.x1) <= max(18, int(sh * 1.4)):
+                continue
+            # Neighboring word on the same line within normal word-spacing distance -> prose, not isolated control
+            if w.x2 <= x1 and (x1 - w.x2) < gap_thresh:
+                return False
+            if w.x1 >= x2 and (w.x1 - x2) < gap_thresh:
+                return False
+        elif n_tok == 1 and len(w.word) >= 2:
+            # Reject single-word hits sitting inside a vertically wrapped paragraph block
+            wh = max(1, w.y2 - w.y1)
+            if min(x2, w.x2) + 32 > max(x1, w.x1):
+                v_gap_limit = max(sh, wh) * 1.45
+                if (0 <= y1 - w.y2 <= v_gap_limit) or (0 <= w.y1 - y2 <= v_gap_limit):
+                    return False
     return True
 
 

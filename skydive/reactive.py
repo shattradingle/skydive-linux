@@ -1632,20 +1632,36 @@ class ReactiveControl:
 
         def _read_button_legend(rgb_now: Any) -> str:
             """Read bottom numbered button word labels left-to-right via local FastOCR (0 hardcoding)."""
-            ocr = getattr(self.actor, "ocr", None)
-            if ocr is None or not getattr(ocr, "available", False):
-                return ""
             try:
-                h_p, w_p = rgb_now.shape[:2]
-                sub = rgb_now[int(h_p * 0.895) : int(h_p * 0.96), :]
-                if not sub.size:
+                from PIL import ImageOps, ImageStat
+
+                from .fast_ocr import get_fast_ocr
+
+                ocr = getattr(self.actor, "_fast_ocr", None)
+                if ocr is None and getattr(self.actor, "_use_fast_ocr", True):
+                    ocr = get_fast_ocr()
+                if ocr is None or not getattr(ocr, "available", False):
                     return ""
-                buf = io.BytesIO()
-                Image.fromarray(sub, mode="RGB").save(buf, format="JPEG", quality=92)
-                raw_txt = str(ocr.extract_text(buf.getvalue()) or "")
-                words = [tok for tok in re.findall(r"[A-Za-z]{3,}", raw_txt)]
-                if len(words) >= 2:
-                    pairs = [f"{valid_keys[i]}: {w.capitalize()}" for i, w in enumerate(words[: len(valid_keys)])]
+                h_p, w_p = rgb_now.shape[:2]
+                sub = Image.fromarray(rgb_now[int(h_p * 0.895) : int(h_p * 0.96), :], mode="RGB").convert("L")
+                if not sub.size[0] or not sub.size[1]:
+                    return ""
+                if float(ImageStat.Stat(sub).mean[0]) < 128.0:
+                    sub = ImageOps.invert(sub)
+                sw, sh = sub.size
+                if max(sw, sh) < 320:
+                    sc = 2
+                    sw, sh = sw * sc, sh * sc
+                    sub = sub.resize((sw, sh), Image.Resampling.BICUBIC)
+                raw_words = ocr._scan_gray_bytes(sub.tobytes(), sw, sh)
+                cand = [x for x in raw_words if len(x.word) >= 3 and x.word.isalpha()]
+                if len(cand) >= 2:
+                    hs = sorted(max(1, x.y2 - x.y1) for x in cand)
+                    med_h = hs[len(hs) // 2]
+                    cand = [x for x in cand if (x.y2 - x.y1) >= 0.65 * med_h]
+                    cand.sort(key=lambda x: x.x1)
+                if len(cand) >= 2:
+                    pairs = [f"{valid_keys[i]}: {w.word.capitalize()}" for i, w in enumerate(cand[: len(valid_keys)])]
                     return ", ".join(pairs)
             except Exception:
                 return ""

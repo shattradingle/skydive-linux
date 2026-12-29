@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import os
 import re
 from dataclasses import dataclass, field
@@ -1031,55 +1032,121 @@ class FastActor:
                     ))
 
                 elif step.kind == "fill_cells":
-                    # Spreadsheet/grid batch fill: click cell -> type directly (NO Ctrl+A sheet wipe!) -> Return
                     cell_labels = [lbl for lbl, _ in step.fields]
                     if self.overlay is not None:
                         await self.overlay.status("working", f"Fill {len(cell_labels)} cells")
                     jpeg = await self._capture_masked(region=eff_region)
-                    results, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
-                        jpeg, cell_labels, http, region=eff_region, zoom_refine=step.zoom_refine,
-                    )
-                    ocr_hits += dh_ocr
-                    vlm_calls += dh_vlm
-                    kv_hits += dh_kv
+                    a1_re = re.compile(r"^[A-Za-z]{1,2}\d{1,3}$")
+                    has_a1 = any(a1_re.match(lbl.strip()) for lbl in cell_labels)
+                    name_box_pt: tuple[float, float] | None = None
+                    if has_a1 and self._use_fast_ocr:
+                        ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+                        if ocr_inst.available:
+                            try:
+                                from PIL import Image as _PILImage
 
-                    for (lbl, val), res in zip(step.fields, results, strict=True):
+                                im_nb = _PILImage.open(io.BytesIO(jpeg)).convert("L")
+                                nw_im, nh_im = max(1, im_nb.width), max(1, im_nb.height)
+                                nb_words = ocr_inst._scan_gray_bytes(im_nb.tobytes(), nw_im, nh_im)
+                                fx_hits = [w for w in nb_words if w.word.lower() in ("fx", "vx")]
+                                for w in nb_words:
+                                    wl = w.word.lower()
+                                    if (a1_re.match(wl) or wl in ("al", "ai")) and any(
+                                        abs(w.y1 - fx.y1) <= 18 and 30 <= (fx.x1 - w.x2) <= 220
+                                        for fx in fx_hits
+                                    ):
+                                        name_box_pt = (
+                                            (w.x1 + w.x2) * 500.0 / nw_im,
+                                            (w.y1 + w.y2) * 500.0 / nh_im,
+                                        )
+                                        break
+                            except Exception:
+                                name_box_pt = None
+
+                    non_a1 = [lbl for lbl in cell_labels if not (name_box_pt is not None and a1_re.match(lbl.strip()))]
+                    non_a1_map: dict[str, PointingResult | None] = {}
+                    if non_a1:
+                        sub_res, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
+                            jpeg, non_a1, http, region=eff_region, zoom_refine=step.zoom_refine,
+                        )
+                        ocr_hits += dh_ocr
+                        vlm_calls += dh_vlm
+                        kv_hits += dh_kv
+                        non_a1_map = dict(zip(non_a1, sub_res, strict=True))
+
+                    for lbl, val in step.fields:
                         if self._check_external_abort():
                             return ActorRunResult(
                                 ok=False, status="aborted", steps=outcomes,
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
-                        if res is None or res.status != "found" or res.point is None:
-                            outcomes.append(StepOutcome(
-                                index=idx, kind=step.kind, status="not_found",
-                                elapsed_ms=round(monotonic_ms() - t_step, 2),
-                                detail={"target": lbl, "reason": res.reason if res else "not_found"},
-                            ))
-                            return ActorRunResult(
-                                ok=False, status="escalate_planner", steps=outcomes,
-                                total_ms=round(monotonic_ms() - t_start, 2),
-                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                        lbl_s = lbl.strip()
+                        if name_box_pt is not None and a1_re.match(lbl_s):
+                            # Jump straight to exact cell via Name Box -> zero pixel-offset error!
+                            nb_res = PointingResult(
+                                status="found",
+                                point=name_box_pt,
+                                bbox=(max(0.0, name_box_pt[0] - 12.0), max(0.0, name_box_pt[1] - 10.0), min(1000.0, name_box_pt[0] + 12.0), min(1000.0, name_box_pt[1] + 10.0)),
+                                source="fast_ocr",
+                                match_count=1,
                             )
-                        ok_click, blocked_v = await self._execute_click(
-                            lbl, res, eff_region, color="green", offset=step.click_offset,
-                        )
-                        if not ok_click:
-                            rp = blocked_v.to_review_prompt() if blocked_v else None
-                            outcomes.append(StepOutcome(
-                                index=idx, kind=step.kind, status="blocked_safety",
-                                elapsed_ms=round(monotonic_ms() - t_step, 2),
-                                detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked", "review_prompt": rp},
-                            ))
-                            return ActorRunResult(
-                                ok=False, status="blocked_safety", steps=outcomes,
-                                total_ms=round(monotonic_ms() - t_start, 2),
-                                clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
-                                review_prompt=rp,
-                                privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                            ok_nb, blocked_v = await self._execute_click(
+                                f"name_box:{lbl_s}", nb_res, eff_region, color="cyan",
                             )
-                        clicks += 1
-                        await asyncio.sleep(0.025)
+                            if not ok_nb:
+                                rp = blocked_v.to_review_prompt() if blocked_v else None
+                                outcomes.append(StepOutcome(
+                                    index=idx, kind=step.kind, status="blocked_safety",
+                                    elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                    detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked", "review_prompt": rp},
+                                ))
+                                return ActorRunResult(
+                                    ok=False, status="blocked_safety", steps=outcomes,
+                                    total_ms=round(monotonic_ms() - t_start, 2),
+                                    clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                    review_prompt=rp,
+                                    privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                                )
+                            clicks += 1
+                            ocr_hits += 1
+                            await asyncio.sleep(0.02)
+                            await self._press_chord("ctrl+a", hold_ms=4.0)
+                            await self._type_text(lbl_s.upper(), instant_paste=False)
+                            await self._press_chord("return", hold_ms=5.0)
+                            await asyncio.sleep(0.04)
+                        else:
+                            res = non_a1_map.get(lbl)
+                            if res is None or res.status != "found" or res.point is None:
+                                outcomes.append(StepOutcome(
+                                    index=idx, kind=step.kind, status="not_found",
+                                    elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                    detail={"target": lbl, "reason": res.reason if res else "not_found"},
+                                ))
+                                return ActorRunResult(
+                                    ok=False, status="escalate_planner", steps=outcomes,
+                                    total_ms=round(monotonic_ms() - t_start, 2),
+                                    clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                )
+                            ok_click, blocked_v = await self._execute_click(
+                                lbl, res, eff_region, color="green", offset=step.click_offset,
+                            )
+                            if not ok_click:
+                                rp = blocked_v.to_review_prompt() if blocked_v else None
+                                outcomes.append(StepOutcome(
+                                    index=idx, kind=step.kind, status="blocked_safety",
+                                    elapsed_ms=round(monotonic_ms() - t_step, 2),
+                                    detail={"target": lbl, "reason": blocked_v.reason if blocked_v else "blocked", "review_prompt": rp},
+                                ))
+                                return ActorRunResult(
+                                    ok=False, status="blocked_safety", steps=outcomes,
+                                    total_ms=round(monotonic_ms() - t_start, 2),
+                                    clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                                    review_prompt=rp,
+                                    privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                                )
+                            clicks += 1
+                            await asyncio.sleep(0.025)
                         # Clear existing cell value safely without Ctrl+A sheet-wipe (prevents concatenation like "800100")
                         await self._press_chord("backspace", hold_ms=4.0)
                         if str(val) != "":
