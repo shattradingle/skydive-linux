@@ -348,7 +348,10 @@ Rules:
 REACTION_PROMPT = """
 Local real-time controls (use in the same chunk as Start for fast tasks, repeat on later rounds):
 - draw_path: points:[[x,y],[x,y],...], drag_duration_ms per stroke (use 4-8 waypoints for arcs/bridges/roofs; faster and smoother than straight drag).
-- hold_and_track: target:"@xy:x,y", track_timeout_ms, optional release_on:"phrase1|phrase2", reacquire_label:"text" (re-acquires via full-frame template search + FastOCR across abrupt jumps without dropping mouse button).
+- draw_paths: paths:[[[x,y],...], [[x,y],...]], drag_duration_ms (batch 2-6 smooth strokes in ONE turn!).
+- hold_and_track: target:"@xy:x,y", track_timeout_ms, optional release_on:"phrase1|phrase2", reacquire_label:"text", or voice_targets:["label1","label2",...] for continuous live voice-switched tracking + instant release.
+- rhythm_lanes: keys:"a,s,d,f,g,h,j,k,l,;", optional black_keys:"1:w,2:e,4:t,5:y,6:u,8:o,9:p", watch_box (optional keyboard region), repeat:500, track_timeout_ms:300000 (60 FPS falling-note visual lane trigger + partner key-highlight echo playback).
+- watch_cue_bars: keys:"1,2,3,4,5", watch_box:[200,120,800,320], repeat:60, track_timeout_ms:300000 (60 FPS shrinking countdown cue-bar detector + async fast semantic classification + <20ms trigger on bar completion).
 - watch_trigger: watch_box:[left,top,right,bottom], keys:"1" or target, threshold:0.06 changed pixel fraction,
   baseline_mode:"auto"|"diff" (auto calibrates quiet background baseline when color is omitted),
   optional color:[R,G,B] to trigger on appearance, repeat, interval_ms, track_timeout_ms. For independent key lanes
@@ -564,6 +567,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 and all(v is not None for v in item["click_offset"])
                 else (0, 0),
                 points=item.get("points") or item.get("path") or [],
+                paths=item.get("paths") or [],
                 cues=item.get("cues") or [],
                 color=_opt_rgb(item.get("color")),
                 threshold=_opt_float(item.get("threshold"), 0.08),
@@ -572,6 +576,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 addressee=str(item.get("addressee") or ""),
                 release_on=str(item.get("release_on") or ""),
                 voice_targets=[str(v).strip() for v in (item.get("voice_targets") or []) if str(v).strip()],
+                black_keys=str(item.get("black_keys") or ""),
                 stop_keys=str(item.get("stop_keys") or ""),
                 sample_notes=_opt_int(item.get("sample_notes"), 0),
                 transpose=bool(item.get("transpose", False)),
@@ -606,8 +611,11 @@ _TURN1_STRATEGY_CHECKLIST = (
     "speech_loop (keys:'enter', interval_ms:140, addressee:'<your name>', stop_keys:'space', repeat:10, track_timeout_ms:300000).\n"
     "- Press-and-hold covering/following moving labeled fields with live voice target switching & release -> "
     "hold_and_track(voice_targets:['<field1>','<field2>',...], release_on:'show everything|let go', track_timeout_ms:300000).\n"
-    "- Freehand drawing bridges/curves/shields -> click Start, then draw_path(points:[[x,y],...], drag_duration_ms:220).\n"
-    "- Fast visual cues / falling notes / countdown bars -> click Start, then watch_trigger(cues/watch_box, keys, repeat, track_timeout_ms).\n"
+    "- Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> "
+    "rhythm_lanes(keys:'<comma-separated white/main keys>', black_keys:'<idx:key,...>', repeat:500, track_timeout_ms:300000).\n"
+    "- Animated events with shrinking countdown cue bars ('Ready' -> 'Play now') -> "
+    "watch_cue_bars(keys:'1,2,3,4,5', repeat:60, track_timeout_ms:300000).\n"
+    "- Freehand drawing bridges/curves/shields -> click Start, then draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
     "- Velocity-lead pick/alignment on moving targets -> click Start, then servo_target.\n"
     "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "
     "click_many, drag_many, fill_cells, hotkey, memory_set, and memory_pin_crop.\n"
@@ -718,7 +726,56 @@ class ChunkPlanner:
             privacy_masking=privacy_masking,
             guard_session_chrome=guard_session_chrome,
             audio_source=audio_source,
+            classifier_fn=self._quick_classify_image,
         )
+
+    async def _quick_classify_image(self, jpeg_bytes: bytes, prompt: str) -> dict[str, Any] | None:
+        """Fast single-frame semantic JSON classification for async reactive cue controllers."""
+        endpoint = normalize_pointing_url(self.planner_url) if self.planner_url else ""
+        if not endpoint or not jpeg_bytes:
+            return None
+        http = self._session or self._http_client
+        if http is None:
+            return None
+        now_t = time.monotonic()
+        model_chain = [self.planner_model or "qwen3-vl:2b-instruct"] + [
+            m for m in self.planner_fallback_models if m != self.planner_model
+        ]
+        ready = [m for m in model_chain if self._model_cooldowns.get(m, 0.0) <= now_t]
+        ordered = ready + [m for m in model_chain if m not in ready]
+        img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.planner_api_key:
+            headers["Authorization"] = f"Bearer {self.planner_api_key}"
+        for m in ordered[:3]:
+            payload: dict[str, Any] = {
+                "model": m,
+                "temperature": 0.0,
+                "max_tokens": 128,
+                "reasoning_effort": "none",
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_uri}},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
+            }
+            try:
+                resp, data = await self.transport.send(http, endpoint, headers, payload)
+                if resp.status_code == 429:
+                    self._model_cooldowns[m] = time.monotonic() + 45.0
+                    continue
+                if resp.is_error:
+                    continue
+                raw = _extract_text_from_content(data["choices"][0]["message"]["content"])
+                return _extract_json_object(raw)
+            except Exception:
+                continue
+        return None
 
     async def __aenter__(self) -> ChunkPlanner:
         """Keep a shared connection pool warm across execute calls and actor chunks."""

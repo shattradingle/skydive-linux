@@ -203,3 +203,85 @@ async def test_hold_and_track_voice_switched_releases_and_tracks():
     assert src.partial_interval_s == pytest.approx(0.65)
     # Button must end cleanly released
     assert not seat.buttons or seat.buttons[-1] == ("left", False)
+
+
+async def test_draw_paths_executes_multiple_strokes():
+    seat = Seat()
+    steps = _parse_steps_list(
+        [{"kind": "draw_paths", "paths": [[[100, 500], [400, 500]], [[600, 500], [900, 500]]], "drag_duration_ms": 30}],
+        None,
+    )
+    res = await FastActor(seat).run_chunk(steps)
+    assert res.ok
+    assert res.steps[0].detail.get("strokes") == 2
+    assert seat.buttons == [("left", True), ("left", False), ("left", True), ("left", False)]
+
+
+async def test_rhythm_lanes_fires_falling_note_and_echoes_highlight():
+    def _kb_frame(note_lane: int | None = None, highlight_lane: int | None = None, echo_bar: bool = False) -> SimpleNamespace:
+        im = Image.new("RGB", (640, 400), (24, 16, 40))
+        dr = ImageDraw.Draw(im)
+        # Draw 4 uniform white keys x=120..520, y=280..370
+        dr.rectangle((120, 280, 520, 370), fill=(195, 190, 180))
+        if highlight_lane is not None:
+            cx = 120 + int((highlight_lane + 0.5) * 100)
+            dr.rectangle((cx - 35, 320, cx + 35, 365), fill=(80, 220, 255))
+        if note_lane is not None:
+            cx = 120 + int((note_lane + 0.5) * 100)
+            dr.rectangle((cx - 30, 248, cx + 30, 279), fill=(180, 200, 255))
+        if echo_bar:
+            dr.rectangle((120, 260, 520, 274), fill=(240, 230, 140))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    # Quiet -> falling note on lane 0 ('a') -> quiet -> partner highlight on lane 2 ('d') -> quiet -> echo bar
+    seat = Seat(
+        _kb_frame(),
+        _kb_frame(note_lane=0),
+        _kb_frame(),
+        _kb_frame(highlight_lane=2),
+        _kb_frame(),
+        _kb_frame(echo_bar=True),
+        _kb_frame(),
+    )
+    seat.width, seat.height = 640, 400
+    step = ActorStep(
+        "rhythm_lanes",
+        keys="a,s,d,f",
+        watch_box=(187.5, 700.0, 812.5, 925.0),
+        repeat=2,
+        cooldown_ms=10,
+        track_timeout_ms=1000,
+    )
+    res = await FastActor(seat).run_chunk([step])
+    assert res.ok
+    # Key 'a' = evdev 30, key 'd' = evdev 32
+    assert seat.keys == [(30, True), (30, False), (32, True), (32, False)]
+    assert res.steps[0].detail.get("echoed") == 1
+
+
+async def test_watch_cue_bars_classifies_async_and_fires_on_completion():
+    def _bar_frame(width_px: int) -> SimpleNamespace:
+        im = Image.new("RGB", (640, 400), (28, 22, 18))
+        if width_px > 0:
+            dr = ImageDraw.Draw(im)
+            dr.rectangle((220, 80, 220 + width_px, 90), fill=(245, 205, 100))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    frames = [_bar_frame(0)] + [_bar_frame(160 - i * 4) for i in range(39)] + [_bar_frame(0), _bar_frame(0)]
+    seat = Seat(*frames)
+    seat.width, seat.height = 640, 400
+
+    async def fake_clf(jpeg: bytes, prompt: str):
+        await asyncio.sleep(0.01)
+        return {"key": "2"}
+
+    actor = FastActor(seat, classifier_fn=fake_clf)
+    step = ActorStep("watch_cue_bars", keys="1,2,3", watch_box=(200, 120, 800, 320), repeat=1, track_timeout_ms=1500)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    # Key '2' = evdev 3
+    assert seat.keys == [(3, True), (3, False)]

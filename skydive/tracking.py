@@ -1330,7 +1330,18 @@ class MultiObjectMotionTracker:
             for j, (dx, dy, sc) in enumerate(dets):
                 dp = math.hypot(dx - px, dy - py)
                 if dp <= gate:
-                    cost[i, j] = dp + (1.0 - sc) * 3.0
+                    # Prefer smooth Newtonian momentum & vertical-arc separation during fast crossings
+                    # so an occluded track does not steal a peer moving in the opposite direction.
+                    mvx = dx - tr["cx"]
+                    mvy = dy - tr["cy"]
+                    vel_pen = 0.0
+                    if spd >= 4.0:
+                        dv = math.hypot(mvx - tr["vx"], mvy - tr["vy"])
+                        vel_pen = 0.25 * dv
+                        if tr["vx"] * mvx < -12.0:
+                            vel_pen += 14.0
+                    y_pen = 0.35 * abs(dy - py)
+                    cost[i, j] = dp + y_pen + vel_pen + (1.0 - sc) * 3.0
 
         pairs = _hungarian_min_cost(cost)
         matched: set[int] = set()

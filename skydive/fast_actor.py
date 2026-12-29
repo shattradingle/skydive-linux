@@ -180,6 +180,7 @@ class ActorStep:
     repeat: int = 1
     idle_timeout_ms: float = 8000.0
     points: list[tuple[float, float]] = field(default_factory=list)
+    paths: list[list[tuple[float, float]]] = field(default_factory=list)
     cues: list[dict[str, Any]] = field(default_factory=list)
     color: tuple[int, int, int] | None = None
     threshold: float = 0.08
@@ -189,6 +190,7 @@ class ActorStep:
     stop_keys: str = ""
     release_on: str = ""
     voice_targets: list[str] = field(default_factory=list)
+    black_keys: str = ""
     sample_notes: int = 0
     transpose: bool = False
     reset_on_pause_ms: int = 0
@@ -260,9 +262,11 @@ class FastActor:
         scope_active_monitor: bool = True,
         guard_session_chrome: bool = True,
         audio_source: Any = None,
+        classifier_fn: Any = None,
     ) -> None:
         self.client = client
         self.audio_source = audio_source
+        self.classifier_fn = classifier_fn
         self.overlay = overlay
         self.safety = safety or ActionSafetyGuard(review_mode="block")
         self.pointing_url = pointing_url

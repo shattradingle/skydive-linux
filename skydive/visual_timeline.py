@@ -37,12 +37,13 @@ _NEGATED = re.compile(r"\b(?:not|never|don'?t|ignore|skip|except|neither)\b")
 
 def relative_offset(text: str) -> int | None:
     """Resolve temporal deixis. Later corrections keep the original time anchor."""
-    words = re.sub(r"[^a-z0-9']+", " ", text.lower().replace("’", "'")).strip()
-    if not words:
-        return None
-    clauses = re.split(r"\b(?:actually|instead|rather|sorry|correction|i mean|no|but)\b", words)
+    raw = text.lower().replace("’", "'")
+    clauses = re.split(r"[,;]+|\b(?:actually|instead|rather|sorry|correction|i mean|no|but)\b", raw)
     answer = None
-    for clause in clauses:
+    for raw_clause in clauses:
+        clause = re.sub(r"[^a-z0-9']+", " ", raw_clause).strip()
+        if not clause:
+            continue
         if _NEGATED.search(clause):
             answer = None
             continue
