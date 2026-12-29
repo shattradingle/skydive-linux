@@ -809,18 +809,20 @@ class ReactiveControl:
                 sat = patch.max(axis=2) - patch.min(axis=2)
                 valid = sat > 50
                 col = patch[valid].mean(axis=0) if valid.any() else patch.mean(axis=(0, 1))
-                # Normalize brightness so specular glare on large bulbs never skews color matching
-                col_n = col / max(1.0, float(np.linalg.norm(col)))
+                # Store normalized circular HSV hue [0..180) so bulb glow/specular whiteness never skews matching
+                hsv_p = cv2.cvtColor(np.uint8([[col.clip(0, 255).astype(np.uint8)]]), cv2.COLOR_RGB2HSV)[0, 0]
+                hue_v = float(hsv_p[0])
                 if 320 <= area <= 2200:
-                    small.append((cx, cy, col_n))
+                    small.append((cx, cy, hue_v))
                 elif area >= 2800:
-                    big.append((cx, cy, col_n))
+                    big.append((cx, cy, hue_v))
             small.sort(key=lambda t: t[0])
             big.sort(key=lambda t: t[0])
             return small, big
 
-        def _color_match(a: Any, b: Any) -> bool:
-            return float(np.dot(a, b)) >= 0.965
+        def _color_match(a: float, b: float) -> bool:
+            d = abs(float(a) - float(b)) % 180.0
+            return min(d, 180.0 - d) <= 12.0
 
         clicks = 0
         max_clicks = 32
@@ -851,7 +853,8 @@ class ReactiveControl:
                 await client.button("left", False)
                 clicks += 1
                 attempts += 1
-                await asyncio.sleep(0.11)
+                # Wait for Wayland compositor + CSS glow transition so we never read a stale pre-click bulb color
+                await asyncio.sleep(0.24)
                 rgb_n, _, _ = await self.capture_rgb()
                 tgts_n, bulbs_n = _detect_row(rgb_n)
                 if len(tgts_n) != len(targets) or len(bulbs_n) != len(bulbs):

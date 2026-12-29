@@ -816,12 +816,16 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         self._response_started_s: float = 0.0
         self._last_activity_s: float = 0.0
         self._last_nudge_s: float = 0.0
+        self._last_tool_call_s: float = 0.0
+        self._last_cc_nudge_s: float = 0.0
 
     def reset_connection_state(self) -> None:
         self.response_in_flight = False
         self._response_started_s = 0.0
         self._last_activity_s = 0.0
         self._last_nudge_s = 0.0
+        self._last_tool_call_s = 0.0
+        self._last_cc_nudge_s = 0.0
 
     def on_inbound_event(self, ev: _InboundEvent) -> None:
         now = monotonic_s()
@@ -832,7 +836,10 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             else:
                 self._response_started_s = 0.0
             self._last_activity_s = now
-        elif isinstance(ev, (_ToolCallEvent, _ServerTextEvent)):
+        elif isinstance(ev, _ToolCallEvent):
+            self._last_activity_s = now
+            self._last_tool_call_s = now
+        elif isinstance(ev, _ServerTextEvent):
             self._last_activity_s = now
 
     def build_connect_spec(self, config: LiveOmniConfig) -> ConnectSpec:
@@ -956,7 +963,16 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             is_idle_hb = bool(
                 nudge_text.startswith("Check the current screen and audio")
             )
-            if is_urgent_retry or is_idle_hb:
+            # Continuous animations (countdown bars) keep firing significant_delta, which previously
+            # prevented idle_heartbeat_s from ever escalating to clientContent. Wake stalled sessions
+            # directly whenever no real tool call has arrived for >=6s (rate-limited >=4s).
+            is_stalled_cc = (
+                self._last_tool_call_s > 0.0
+                and (ts - self._last_tool_call_s) >= 6.0
+                and (self._last_cc_nudge_s <= 0.0 or (ts - self._last_cc_nudge_s) >= 4.0)
+            )
+            if is_urgent_retry or is_idle_hb or is_stalled_cc:
+                self._last_cc_nudge_s = ts
                 msgs.append(
                     {
                         "clientContent": {
