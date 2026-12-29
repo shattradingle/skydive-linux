@@ -71,7 +71,7 @@ LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation ag
 Use the provided tools to control the desktop cleanly and efficiently:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Key step kinds:
-  - `{"kind": "click", "target": "@xy:500,740"}` (prefer direct `@xy:X,Y` 0..1000 normalized coordinates for ALL visible buttons/canvas controls; avoid text OCR labels for buttons with icons!) / `click_many` (`targets: [...]`)
+  - `{"kind": "click", "target": "@xy:500,740"}` (use the cyan 0..1000 grid — major lines every 100, faint minor lines every 50 — for exact `@xy:X,Y` coordinates on ALL visible buttons/canvas controls; avoid text OCR labels for buttons with icons!) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
@@ -95,6 +95,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
 
 Rules:
 - On Turn 1, bundle `[click Start, matching controller]` in the SAME `act` call whenever a task matches one of the real-time local controllers above. Do NOT click Start alone first and wait!
+- While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes all levels!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
 - In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position) and NEVER overwrite Row 1 headers or Column A labels.
@@ -946,11 +947,24 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         return msgs
 
     def encode_video_frame(self, jpeg_bytes: bytes) -> dict[str, Any]:
+        out_bytes = jpeg_bytes
+        if jpeg_bytes:
+            try:
+                from PIL import Image as _PILImage
+
+                with _PILImage.open(io.BytesIO(jpeg_bytes)) as _im:
+                    _w, _h = _im.size
+                if _w >= 400 and _h >= 300:
+                    from .chunk_planner import draw_coordinate_grid
+
+                    out_bytes = draw_coordinate_grid(jpeg_bytes)
+            except Exception:
+                out_bytes = jpeg_bytes
         return {
             "realtimeInput": {
                 "video": {
                     "mimeType": "image/jpeg",
-                    "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+                    "data": base64.b64encode(out_bytes).decode("ascii"),
                 }
             }
         }

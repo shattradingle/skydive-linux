@@ -494,6 +494,65 @@ class ReactiveControl:
         last_draw_s = 0.0
         # Keep short per-gap cooldown so compositor renders each new bridge before re-checking
         recent_mid_xs: deque[tuple[float, float]] = deque(maxlen=16)
+        last_gap_mid_x: float | None = None
+        same_gap_attempts = 0
+        last_erase_s = -10.0
+
+        async def _erase_behind_strokes(rgb: Any, gx0_norm: float) -> bool:
+            """Reclaim spent ink by erasing old cyan strokes located safely behind the current gap."""
+            h, w = rgb.shape[:2]
+            x_limit = max(60, int(round((gx0_norm - 35.0) * (w - 1) / 1000.0)))
+            y_lo, y_hi = int(h * 0.25), int(h * 0.80)
+            sub = rgb[y_lo:y_hi, 12:x_limit]
+            if not sub.size:
+                return False
+            st_m = (sub[:, :, 0] > 195) & (sub[:, :, 1] > 220) & (sub[:, :, 2] > 235)
+            ys_s, xs_s = np.nonzero(st_m)
+            if xs_s.size < 80:
+                return False
+            # Group stroke pixels into coarse horizontal sweeps along existing old strokes
+            x_min_px = 12 + int(xs_s.min())
+            x_max_px = 12 + int(xs_s.max())
+            if x_max_px - x_min_px < 24:
+                return False
+            y_bins: list[float] = []
+            for frac in (0.2, 0.5, 0.8):
+                q_x = int(xs_s.min() + (xs_s.max() - xs_s.min()) * frac)
+                band = ys_s[np.abs(xs_s - q_x) <= 25]
+                if band.size:
+                    y_bins.append(float(y_lo + np.median(band)))
+            if not y_bins:
+                return False
+            y_start = y_bins[0] * 1000.0 / max(1, h - 1)
+            y_end = y_bins[-1] * 1000.0 / max(1, h - 1)
+            x0_n = max(12.0, float(x_min_px) * 1000.0 / max(1, w - 1))
+            x1_n = min(max(20.0, gx0_norm - 30.0), float(x_max_px) * 1000.0 / max(1, w - 1))
+            if x1_n - x0_n < 15.0:
+                return False
+            await self.actor._press_chord("e", hold_ms=14.0)
+            await asyncio.sleep(0.05)
+            try:
+                for sweep_i in range(2):
+                    ya = y_start + (y_end - y_start) * (0.0 if sweep_i == 0 else 1.0)
+                    yb = y_end if sweep_i == 0 else y_start
+                    p_a = self.actor._norm_to_screen((x0_n, ya), self.region)
+                    p_b = self.actor._norm_to_screen((x1_n, yb), self.region)
+                    await self.move(p_a)
+                    await client.button("left", True)
+                    try:
+                        for k in range(1, 5):
+                            if self.interrupted():
+                                break
+                            u = k / 4.0
+                            await self.move((int(round(p_a[0] + (p_b[0] - p_a[0]) * u)), int(round(p_a[1] + (p_b[1] - p_a[1]) * u))))
+                            await asyncio.sleep(0.025)
+                    finally:
+                        await client.button("left", False)
+            finally:
+                await asyncio.sleep(0.04)
+                await self.actor._press_chord("e", hold_ms=14.0)
+                await asyncio.sleep(0.05)
+            return True
 
         def _detect_shield_bars(rgb: Any) -> list[tuple[float, float, float, float]]:
             """Detect thin horizontal glowing warm/orange warning bars (e.g. falling-hazard shields)."""
@@ -652,7 +711,7 @@ class ReactiveControl:
                 rgb, _, _ = await self.capture_rgb()
                 now = time.monotonic()
                 frames += 1
-                while recent_mid_xs and (now - recent_mid_xs[0][0]) > 1.2:
+                while recent_mid_xs and (now - recent_mid_xs[0][0]) > 1.8:
                     recent_mid_xs.popleft()
                 if (now - last_draw_s) < 0.28:
                     await asyncio.sleep(0.03)
@@ -670,6 +729,19 @@ class ReactiveControl:
                 if any(abs(mid_x - pmx) < cooldown_x for _pt, pmx in recent_mid_xs):
                     await asyncio.sleep(0.04)
                     continue
+                # If the exact same bridge gap failed to fill twice in a row (likely out of ink),
+                # toggle Erase ('e'), clear spent strokes behind the left bank, and toggle back.
+                if not shields and last_gap_mid_x is not None and abs(mid_x - last_gap_mid_x) < 42.0:
+                    same_gap_attempts += 1
+                else:
+                    last_gap_mid_x = mid_x if not shields else last_gap_mid_x
+                    same_gap_attempts = 1 if not shields else 0
+                if not shields and same_gap_attempts >= 2 and (now - last_erase_s) >= 2.2:
+                    if await _erase_behind_strokes(rgb, gx0):
+                        last_erase_s = time.monotonic()
+                        same_gap_attempts = 0
+                        last_draw_s = last_erase_s - 0.10
+                        continue
                 n_pts = 5
                 pts = [
                     self.actor._norm_to_screen(
@@ -1248,8 +1320,8 @@ class ReactiveControl:
         n_lanes = len(lanes)
         kw = (x1 - x0) / float(len(white_keys))
         min_run_px = max(14, int(round(kw * 0.24)))
-        strip_y0 = max(0, strike_y - 12)
-        strip_y1 = max(strip_y0 + 4, strike_y - 1)
+        strip_y0 = max(0, strike_y - 18)
+        strip_y1 = max(strip_y0 + 4, strike_y - 2)
         base_strip = cal_rgb[strip_y0:strip_y1, x0:x1, :].astype(np.float32)
         key_base: list[Any] = [
             cal_rgb[ln["ky0"]:ln["ky1"], ln["kx0"]:ln["kx1"], :].astype(np.float32) for ln in lanes
