@@ -3169,6 +3169,8 @@ class ReactiveControl:
         if step.stop_keys and parse_key_spec(step.stop_keys)[1] is None:
             raise ValueError("unknown stop key")
         eff_addressee = str(step.addressee or "").strip()
+        if eff_addressee.casefold() in ("<your name>", "your name", "agent", "you", "player", "name", "none", ""):
+            eff_addressee = ""
         if not eff_addressee:
             goal_txt = str(getattr(self.actor, "_active_goal", "") or "")
             m_addr = _re.search(
@@ -3177,6 +3179,18 @@ class ReactiveControl:
             )
             if m_addr:
                 eff_addressee = m_addr.group(1)
+        if not eff_addressee:
+            try:
+                from .fast_ocr import get_fast_ocr
+                ocr_s = getattr(self.actor, "_fast_ocr", None) or (get_fast_ocr() if getattr(self.actor, "_use_fast_ocr", True) else None)
+                if ocr_s is not None and getattr(ocr_s, "available", False):
+                    rgb_i, _, _ = await self.capture_rgb()
+                    scr_txt = ocr_s.extract_text(self._encode_masked_jpeg(rgb_i, quality=85))
+                    m_scr = _re.search(r"\b(?:you are|you're|your name is)\s+([A-Z]?[a-z]{2,15})\b", scr_txt, _re.I)
+                    if m_scr:
+                        eff_addressee = m_scr.group(1).strip(".,!?;:").capitalize()
+            except Exception:
+                pass
         orig_partial = getattr(self.source, "partial_interval_s", None)
         if isinstance(orig_partial, (int, float)) and orig_partial > 0.12:
             self.source.partial_interval_s = 0.12
