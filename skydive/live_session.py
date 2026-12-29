@@ -78,12 +78,12 @@ Use the provided tools to control the desktop cleanly and efficiently:
   - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — ALWAYS arm the matching controller in the SAME Turn-1 `act` call right after clicking Start, with `track_timeout_ms: 300000`!):
     - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
     - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
-    - 3D manipulation / moving-belt color sorting with a right-side orthographic 'Top view · drag' viewport and A/B/C bins -> `{"kind": "sort_topview", "repeat": 60, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
+    - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 60, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
     - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
     - Triggering on a heard melody/phrase or beat -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length!).
-    - Repeated keypress while listening for an addressed direct stop command -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
-    - Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> `{"kind": "rhythm_lanes", "keys": "<comma-separated white/main keys>", "black_keys": "<idx:key,...>", "repeat": 500, "track_timeout_ms": 300000}`.
-    - Animated events with countdown cue bars ('Ready' -> 'Play now') -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
+    - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
+    - Falling notes onto a labeled piano keyboard (+ partner highlight echo; NEVER for Foley/sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
+    - Animated scene with numbered `1..5` sound-effect/action buttons and countdown cue bars (`'Ready'` -> `'Play now'`; NEVER use `rhythm_lanes`!) -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
     - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}`.
     - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
     - Visual impacts/color cues -> `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20, "track_timeout_ms": 300000}`.
@@ -98,7 +98,7 @@ Rules:
 - While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes all levels!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
-- In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position) and NEVER overwrite Row 1 headers or Column A labels.
+- In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); use `fill_cells` with `@xy:X,Y` targeting ONLY data columns (B, C, D, E, row >= 2) — NEVER click or overwrite Column A row labels or Row 1 headers!
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.
 """
@@ -788,9 +788,9 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     def __init__(
         self,
         *,
-        visual_nudge_min_interval_s: float = 1.2,
-        idle_heartbeat_s: float = 3.5,
-        response_timeout_s: float = 6.0,
+        visual_nudge_min_interval_s: float = 0.8,
+        idle_heartbeat_s: float = 1.8,
+        response_timeout_s: float = 3.0,
     ) -> None:
         self.visual_nudge_min_interval_s = max(0.0, float(visual_nudge_min_interval_s))
         self.idle_heartbeat_s = max(0.5, float(idle_heartbeat_s))
@@ -926,7 +926,14 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
                 motor_note
                 and any(
                     k in motor_note
-                    for k in ("not found", "Blocked", "timed out", "did not complete", "failed")
+                    for k in (
+                        "not found",
+                        "Blocked",
+                        "timed out",
+                        "did not complete",
+                        "failed",
+                        "Confirm their effect",
+                    )
                 )
             )
             if is_urgent_retry:

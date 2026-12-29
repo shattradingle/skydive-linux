@@ -736,12 +736,17 @@ class ReactiveControl:
                 else:
                     last_gap_mid_x = mid_x if not shields else last_gap_mid_x
                     same_gap_attempts = 1 if not shields else 0
-                if not shields and same_gap_attempts >= 2 and (now - last_erase_s) >= 2.2:
-                    if await _erase_behind_strokes(rgb, gx0):
-                        last_erase_s = time.monotonic()
-                        same_gap_attempts = 0
-                        last_draw_s = last_erase_s - 0.10
-                        continue
+                if not shields and same_gap_attempts >= 1 and (now - last_erase_s) >= 2.6:
+                    # Reclaim spent ink proactively when a gap stays open or top-left ink pill is low (<25%)
+                    h_i, w_i = rgb.shape[:2]
+                    bar = rgb[int(h_i * 0.172) : int(h_i * 0.185), int(w_i * 0.095) : int(w_i * 0.265)]
+                    low_bar = bool(bar.size and float(((bar[:, :, 2] > 180) & (bar[:, :, 1] > 160)).mean()) < 0.25)
+                    if same_gap_attempts >= 2 or low_bar:
+                        if await _erase_behind_strokes(rgb, gx0):
+                            last_erase_s = time.monotonic()
+                            same_gap_attempts = 0
+                            last_draw_s = last_erase_s - 0.10
+                            continue
                 n_pts = 5
                 pts = [
                     self.actor._norm_to_screen(
@@ -1124,8 +1129,8 @@ class ReactiveControl:
                     status_open = True
                     await asyncio.sleep(0.06)
 
-                # Approach with small lead along belt direction
-                lead_px = min(20.0, est_vx_px_s * 0.35)
+                # Approach with belt-velocity lead along belt direction
+                lead_px = min(28.0, est_vx_px_s * 0.55 + 10.0)
                 tx = min(float(bx1 - 6), cx + lead_px)
                 await _drag_topview(tx, belt_mid_y, steps=2)
                 if self.interrupted():
@@ -1137,18 +1142,19 @@ class ReactiveControl:
                 await client.key(s_key, True)
                 s_down = True
                 try:
-                    while time.monotonic() - t_low0 < 1.55 and not self.interrupted():
+                    while time.monotonic() - t_low0 < 1.75 and not self.interrupted():
                         _consume_speech()
                         rgb2, _, _ = await self.capture_rgb()
                         if _crosshair_green(rgb2, geom["panel"]):
                             break
                         its2 = _detect_items(rgb2, geom["belt"])
-                        cands = [it for it in its2 if it[0] == cname and abs(it[1] - track_x) <= 45.0]
+                        cands = [it for it in its2 if it[0] == cname and abs(it[1] - track_x) <= 50.0]
                         if cands:
                             match2 = min(cands, key=lambda it: abs(it[1] - track_x))
                             track_x = match2[1]
-                            await _drag_topview(min(float(bx1 - 6), match2[1] + 4.0), belt_mid_y, steps=1)
-                        await asyncio.sleep(0.05)
+                            desc_lead = min(22.0, est_vx_px_s * 0.35 + 10.0)
+                            await _drag_topview(min(float(bx1 - 6), match2[1] + desc_lead), belt_mid_y, steps=1)
+                        await asyncio.sleep(0.045)
                 finally:
                     await client.key(s_key, False)
                     s_down = False
@@ -1937,8 +1943,9 @@ class ReactiveControl:
                 return None
             cx_px = x0 + 0.5 * float(bx0 + bx1)
             ys = np.nonzero(match[:, bx0 : bx1 + 1].sum(axis=1) >= 10)[0]
-            cy_px = y0 + 0.5 * (float(ys[0]) + float(ys[-1])) if ys.size else float(py)
-            return (cx_px * 1000.0 / max(1, w - 1), cy_px * 1000.0 / max(1, h - 1))
+            # Add +38px header-to-body offset (same as _find_card_by_color) so mask stays centered on value body
+            cy_px = (y0 + 0.5 * (float(ys[0]) + float(ys[-1])) + 38.0) if ys.size else float(py)
+            return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _locate_label_field(rgb: Any, label: str) -> tuple[float, float] | None:
             ocr_inst = self.actor._fast_ocr
