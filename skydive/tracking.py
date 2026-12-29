@@ -1333,14 +1333,14 @@ class MultiObjectMotionTracker:
                 if dp <= gate:
                     c = dp + (1.0 - sc) * 3.0
                     # Protect stationary peers from having their detection stolen during merged crossings
-                    if spd > 18.0:
+                    if merged and spd > 18.0:
                         for k, o in enumerate(self._tracks):
                             if k != i and math.hypot(o["vx"], o["vy"]) < 6.0 and math.hypot(dx - o["cx"], dy - o["cy"]) < 14.0:
-                                c += 180.0
+                                c += 60.0
                                 break
-                    # Guard against backward opposite-direction snaps while emerging from occlusion
-                    if tr["occ"] > 0.0 and abs(tr["vx"]) > 12.0 and (dx - tr["cx"]) * tr["vx"] < 0.0:
-                        c += 180.0
+                    # Guard against large backward opposite-direction snaps while emerging from occlusion
+                    if tr["occ"] >= 2.0 and abs(tr["vx"]) > 16.0 and (dx - tr["cx"]) * tr["vx"] < -150.0:
+                        c += 90.0
                     cost[i, j] = c
 
         pairs = _hungarian_min_cost(cost)

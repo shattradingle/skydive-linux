@@ -200,3 +200,38 @@ async def test_gemini_openai_url_uses_native_generate_content_and_keeps_key_out_
     assert data["usage"]["prompt_tokens"] == 120
     assert data["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
     assert vt.last["transport"] == "gemini_native"
+
+
+async def test_gemini_minimal_thinking_400_retries_once_at_low():
+    levels: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        lvl = body["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+        levels.append(lvl)
+        if lvl == "minimal":
+            return httpx.Response(400, json={"error": {"code": 400, "message": "thinkingLevel minimal is not supported"}})
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-3.8-flash",
+                "candidates": [{"content": {"parts": [{"text": '{"steps":[],"done":true}'}]}}],
+            },
+        )
+
+    payload = {
+        "model": "gemini-3.8-flash",
+        "reasoning_effort": "minimal",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    vt = VisionTransport(stream=False, timeout_s=10.0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resp, data = await vt.send(
+            client,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            {"Authorization": "Bearer secret", "Content-Type": "application/json"},
+            payload,
+        )
+    assert resp.status_code == 200
+    assert levels == ["minimal", "low"]
+    assert data["choices"][0]["message"]["content"] == '{"steps":[],"done":true}'

@@ -757,7 +757,7 @@ class ChunkPlanner:
             m for m in self.planner_fallback_models if m != self.planner_model
         ]
         ready = [m for m in model_chain if self._model_cooldowns.get(m, 0.0) <= now_t]
-        ordered = ready + [m for m in model_chain if m not in ready]
+        ordered = ready if ready else model_chain
         img_uri = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.planner_api_key:

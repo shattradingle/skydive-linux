@@ -222,6 +222,13 @@ class VisionTransport:
                 if _is_gemini_openai_url(url):
                     g_url, g_headers, g_payload = _openai_to_gemini_request(url, headers, payload)
                     resp = await http.post(g_url, headers=g_headers, json=g_payload, timeout=self.timeout_s)
+                    # Some Gemini 3.7+/3.8 models reject thinkingLevel="minimal" with HTTP 400; retry once at "low".
+                    tc = (g_payload.get("generationConfig") or {}).get("thinkingConfig")
+                    if resp.status_code == 400 and isinstance(tc, dict) and tc.get("thinkingLevel") == "minimal":
+                        err_low = resp.text.lower()
+                        if "thinkinglevel" in err_low or "thinking" in err_low or "minimal" in err_low:
+                            tc["thinkingLevel"] = "low"
+                            resp = await http.post(g_url, headers=g_headers, json=g_payload, timeout=self.timeout_s)
                     stats["transport"] = "gemini_native"
                     if resp.is_error:
                         data = {}

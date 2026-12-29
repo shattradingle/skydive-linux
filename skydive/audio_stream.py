@@ -328,6 +328,9 @@ class SeatAudioTranscriber:
         min_dur = min(self.min_utterance_s, self.partial_interval_s) if partial else self.min_utterance_s
         if np is None or len(samples) < int(_SAMPLE_RATE * min_dur):
             return "", ()
+        dur_s = len(samples) / float(_SAMPLE_RATE)
+        # Bound token budget + disable temperature fallback retries to prevent 6s+ Whisper decode stalls on short clips.
+        max_toks = max(24, min(96, int(dur_s * 18.0) + 16))
         model = _get_whisper_model(self.model_name, self.device, self.compute_type)
         with _MODEL_LOCK:
             try:
@@ -335,6 +338,9 @@ class SeatAudioTranscriber:
                     samples,
                     language="en",
                     beam_size=1,
+                    temperature=0.0,
+                    max_new_tokens=max_toks,
+                    without_timestamps=partial,
                     vad_filter=not partial,
                     condition_on_previous_text=False,
                     word_timestamps=not partial,
