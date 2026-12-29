@@ -31,21 +31,34 @@ _REFERENCE = re.compile(
     rf"\b(?:(?P<count>{_NUMBER})\s+(?:(?:items?|images?|ones?|slides?|pictures?|steps?|places?)\s+)?)?"
     r"(?P<direction>ago|back(?:wards?)?|earlier|before|previous|prior|last|next|ahead|after|later|forward|"
     r"current|this|that|here|now)\b"
+    rf"(?:\s+(?P<count_after>{_NUMBER})\b)?"
 )
-_NEGATED = re.compile(r"\b(?:not|never|don'?t|ignore|skip|except|neither)\b")
+_NEGATED = re.compile(r"\b(?:not|never|don'?t|ignore|skip(?!\s+(?:ahead|forward|back|to)\b)|except|neither)\b")
+_CORRECTION_SEP = re.compile(r"\b(?:actually|instead|rather|sorry|correction|i mean|no|but|wait)\b")
 
 
 def relative_offset(text: str) -> int | None:
     """Resolve temporal deixis. Later corrections keep the original time anchor."""
     raw = text.lower().replace("’", "'")
-    clauses = re.split(r"[,;]+|\b(?:actually|instead|rather|sorry|correction|i mean|no|but)\b", raw)
+    # Split on explicit correction markers (which may overwrite any previous offset) or punctuation
+    # (where a bare trailing demonstrative is anaphoric rather than resetting the offset to 0).
+    tokens = re.split(r"([,;]+|\b(?:actually|instead|rather|sorry|correction|i mean|no|but|wait)\b)", raw)
     answer = None
-    for raw_clause in clauses:
-        clause = re.sub(r"[^a-z0-9']+", " ", raw_clause).strip()
+    is_correction = False
+    for tok in tokens:
+        if not tok:
+            continue
+        if re.fullmatch(r"[,;\s]+", tok):
+            continue
+        if _CORRECTION_SEP.fullmatch(tok.strip()):
+            is_correction = True
+            continue
+        clause = re.sub(r"[^a-z0-9']+", " ", tok).strip()
         if not clause:
             continue
         if _NEGATED.search(clause):
             answer = None
+            is_correction = True
             continue
         matches = list(_REFERENCE.finditer(clause))
         if not matches:
@@ -55,7 +68,7 @@ def relative_offset(text: str) -> int | None:
         choices = []
         for m in matches:
             d = m["direction"]
-            n = m["count"] or "one"
+            n = m["count"] or (m["count_after"] if d in ("back", "backward", "backwards", "ahead", "forward", "earlier", "later", "before", "after") else None) or "one"
             count = int(n) if n.isdigit() else _COUNTS[n]
             if d in ("current", "this", "that", "here", "now"):
                 choices.append(0)
@@ -63,7 +76,10 @@ def relative_offset(text: str) -> int | None:
                 choices.append(count)
             else:
                 choices.append(-count)
-        answer = next((v for v in reversed(choices) if v), 0)
+        cand = next((v for v in reversed(choices) if v), 0)
+        if cand != 0 or answer is None or is_correction:
+            answer = cand
+        is_correction = False
     return answer
 
 

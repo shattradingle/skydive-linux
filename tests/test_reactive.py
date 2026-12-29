@@ -285,3 +285,80 @@ async def test_watch_cue_bars_classifies_async_and_fires_on_completion():
     assert res.ok
     # Key '2' = evdev 3
     assert seat.keys == [(3, True), (3, False)]
+
+
+async def test_invalid_hotkey_returns_invalid_without_raising():
+    seat = Seat(frame())
+    res = await FastActor(seat).run_chunk([ActorStep("hotkey", keys="8,8,8,9,8")])
+    assert not res.ok
+    assert res.status == "escalate_planner"
+    assert res.steps[0].status == "invalid"
+    assert seat.keys == []
+
+
+async def test_rhythm_lanes_separates_warm_partner_blocks_from_cool_play_blocks():
+    def _kb_frame(cool_lane: int | None = None, warm_lane: int | None = None, echo_line: bool = False) -> SimpleNamespace:
+        im = Image.new("RGB", (640, 400), (24, 16, 40))
+        dr = ImageDraw.Draw(im)
+        # Side borders + 4 bright white keys x=120..520, y=280..370
+        dr.rectangle((0, 0, 118, 400), fill=(95, 18, 28))
+        dr.rectangle((522, 0, 640, 400), fill=(95, 18, 28))
+        dr.rectangle((120, 280, 520, 370), fill=(230, 226, 215))
+        if cool_lane is not None:
+            cx = 120 + int((cool_lane + 0.5) * 100)
+            dr.rectangle((cx - 28, 248, cx + 28, 279), fill=(110, 210, 255))
+        if warm_lane is not None:
+            cx = 120 + int((warm_lane + 0.5) * 100)
+            dr.rectangle((cx - 28, 248, cx + 28, 279), fill=(250, 190, 80))
+        if echo_line:
+            dr.rectangle((120, 266, 520, 270), fill=(120, 95, 155))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    seat = Seat(
+        _kb_frame(),
+        _kb_frame(warm_lane=2),  # partner 'd' -> record only, do NOT press!
+        _kb_frame(),
+        _kb_frame(cool_lane=0),  # player 'a' -> press immediately!
+        _kb_frame(),
+        _kb_frame(echo_line=True),  # echo line -> replay 'd'!
+        _kb_frame(),
+    )
+    seat.width, seat.height = 640, 400
+    step = ActorStep("rhythm_lanes", keys="a,s,d,f", repeat=2, cooldown_ms=10, track_timeout_ms=1000)
+    res = await FastActor(seat).run_chunk([step])
+    assert res.ok
+    assert seat.keys == [(30, True), (30, False), (32, True), (32, False)]
+    assert res.steps[0].detail.get("echoed") == 1
+
+
+async def test_watch_cue_bars_two_phase_warm_to_cyan_onset():
+    def _phase_frame(warm_w: int = 0, cyan_w: int = 0) -> SimpleNamespace:
+        im = Image.new("RGB", (640, 400), (28, 22, 18))
+        dr = ImageDraw.Draw(im)
+        if warm_w > 0:
+            dr.rectangle((220, 100, 220 + warm_w, 106), fill=(245, 205, 100))
+        if cyan_w > 0:
+            dr.rectangle((220, 100, 220 + cyan_w, 106), fill=(110, 240, 215))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    frames = (
+        [_phase_frame()]
+        + [_phase_frame(warm_w=20 + i * 18) for i in range(8)]
+        + [_phase_frame(cyan_w=160), _phase_frame(cyan_w=140), _phase_frame(cyan_w=120)]
+    )
+    seat = Seat(*frames)
+    seat.width, seat.height = 640, 400
+
+    async def fake_clf(jpeg: bytes, prompt: str):
+        return {"key": "3"}
+
+    actor = FastActor(seat, classifier_fn=fake_clf)
+    step = ActorStep("watch_cue_bars", keys="1,2,3", watch_box=(200, 220, 800, 290), repeat=1, track_timeout_ms=1500)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    # Key '3' = evdev 4
+    assert seat.keys == [(4, True), (4, False)]

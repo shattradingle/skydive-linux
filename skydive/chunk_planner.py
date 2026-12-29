@@ -274,8 +274,16 @@ def draw_coordinate_grid(jpeg: bytes, *, step: int = 100) -> bytes:
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         line_col = (0, 230, 255, 58)
+        minor_col = (0, 230, 255, 24)
         badge_bg = (0, 0, 0, 150)
         text_col = (0, 245, 255, 230)
+        if step >= 100:
+            half = step // 2
+            for v in range(half, 1000, step):
+                x = int(round(v * (w - 1) / 1000.0))
+                y = int(round(v * (h - 1) / 1000.0))
+                draw.line([(x, 0), (x, h)], fill=minor_col, width=1)
+                draw.line([(0, y), (w, y)], fill=minor_col, width=1)
         for v in range(step, 1000, step):
             x = int(round(v * (w - 1) / 1000.0))
             y = int(round(v * (h - 1) / 1000.0))
@@ -368,17 +376,20 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
 
 LIVE_PROMPT = """Control the visible desktop in real time. Emit one terse JSON object, no markdown:
 {"steps":[{"kind":"click","target":"@xy:500,650"}],"memory_set":{"fact":"value"},"done":false}.
-Use the cyan 0..1000 grid. Prefer direct "@xy:X,Y" coordinates for visible buttons/canvas elements to avoid OCR misses. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
-Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
+Use the cyan 0..1000 grid (major lines every 100, faint minor lines every 50). Prefer direct "@xy:X,Y" coordinates for visible buttons/canvas elements to avoid OCR misses. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
+Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys — single key or chord like "ctrl+s", NEVER comma-separated!), type_text(text).
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as clicking Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:<total rounds>, follow_cursor:true, click_after:true) (NEVER for slideshows, grids, drawing, or audio).
-- Remembering sequential image previews and selecting from thumbnails by spoken time references (including corrections) -> select_by_speech(repeat:15, track_timeout_ms:60000) (arm BEFORE the first preview in the same chunk as Start!).
-- Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
-- Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms:140, addressee, stop_keys, track_timeout_ms:50000).
-- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:20, track_timeout_ms:60000).
-- Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
-- Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, reacquire_label, track_timeout_ms).
+- Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> select_by_speech(repeat:30, track_timeout_ms:300000) (ONLY for single-image slideshow + thumbnail grid tasks — NEVER for sorting/order/table tasks!).
+- Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Draw ONLY across open gaps from bank to bank (do not waste ink over solid ground); if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
+- Repeated keypress while listening for an addressed direct stop command -> speech_loop(keys, interval_ms:140, addressee:"<your name>", stop_keys, repeat:10, track_timeout_ms:300000).
+- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:40, track_timeout_ms:300000).
+- Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> rhythm_lanes(keys:"<comma-separated white/main keys>", black_keys:"<idx:key,...>", repeat:500, track_timeout_ms:300000).
+- Animated events with countdown cue bars ('Ready' -> 'Play now') -> watch_cue_bars(keys:"1,2,3,4,5", repeat:60, track_timeout_ms:300000).
+- Triggering on visual impacts/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
+- Press-and-hold covering/following moving labeled fields with live voice target switching & release -> hold_and_track(voice_targets:["<field1>","<field2>",...], release_on:"show everything|let go", track_timeout_ms:300000).
 - Velocity-lead tracking & timed firing on moving target -> servo_target(target or start_xy, lead_ms, watch_box, trigger_color, trigger_keys, reacquire_label, repeat, track_timeout_ms).
+In spreadsheets: read column letters and row numbers with the cyan grid; NEVER overwrite Row 1 column headers or Column A row labels! Data cells start at row 2, column B.
 Pin facts, rules, and corrections in memory_set before they vanish. Pin visual regions across view changes with memory_pin_crop:[{"key","box":[x1,y1,x2,y2],"note"}] and focus them with memory_recall:["key"]. Use memory_delete for stale text or visual keys. Act on the latest request.
 Never operate page header controls (Records, Exit, Agent Guide, Sound on) unless explicitly asked. If header already shows "Sound on", do NOT click it (clicking mutes audio). Do not keep clicking Start. Wait silently during automatic transitions/countdowns. Only return done:true at the final result with no actions.
 """
@@ -1847,6 +1858,9 @@ class ChunkPlanner:
                     if self._visual_stream is not None:
                         self._visual_stream.resume()
                 total_clicks += run_res.clicks_executed
+                if run_res.clicks_executed > 0 and run_res.status == "completed" and not bool(plan_obj.get("done")):
+                    # Give compositor/browser >=1 frame to render UI transitions (e.g. dismissing Start modal)
+                    await asyncio.sleep(0.065)
                 self._trace("actions", status=run_res.status, clicks=run_res.clicks_executed,
                             steps=[{"kind": o.kind, "elapsed_ms": o.elapsed_ms, "status": o.status,
                                     "metrics": {k: v for k, v in o.detail.items() if isinstance(v, (int, float))}}

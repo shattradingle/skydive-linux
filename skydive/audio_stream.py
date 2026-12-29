@@ -335,16 +335,16 @@ class SeatAudioTranscriber:
                     samples,
                     language="en",
                     beam_size=1,
-                    vad_filter=True,
+                    vad_filter=not partial,
                     condition_on_previous_text=False,
-                    word_timestamps=True,
+                    word_timestamps=not partial,
                 )
             except TypeError:
                 segs, _info = model.transcribe(
                     samples,
                     language="en",
                     beam_size=1,
-                    vad_filter=True,
+                    vad_filter=not partial,
                     condition_on_previous_text=False,
                 )
             seg_list = list(segs)
@@ -411,9 +411,10 @@ class SeatAudioTranscriber:
 
     def _enqueue(self, onset: float, samples: Any, *, partial: bool) -> None:
         with self._ready:
-            # Supersede queued partials. Never drop a final to make room for one.
-            if self._pending and self._pending[-1][2]:
-                self._pending.pop()
+            # Drop all stale queued partials so the decoder never falls behind live speech.
+            if self._pending:
+                kept = deque((item for item in self._pending if not item[2]), maxlen=self._pending.maxlen)
+                self._pending = kept
             if len(self._pending) == self._pending.maxlen:
                 if partial:
                     return

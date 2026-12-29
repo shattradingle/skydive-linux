@@ -276,6 +276,7 @@ class AudioDSP:
                 is_harmonic_of_clean_bass = (
                     has_full_support
                     and 0.0 < hz_full < 235.0
+                    and hp_rms < 0.85 * full_rms
                     and conf_full >= 0.88
                     and conf_full >= conf_hp - 0.05
                     and harm_k >= 2

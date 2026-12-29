@@ -1181,7 +1181,7 @@ class MultiObjectMotionTracker:
         for dx, dy, sc in peaks:
             if len(self._tracks) >= max_peers:
                 break
-            if math.hypot(dx - cx0, dy - cy0) >= r * 1.4:
+            if all(math.hypot(dx - tr["cx"], dy - tr["cy"]) >= r * 1.6 for tr in self._tracks):
                 self._tracks.append(
                     {"cx": dx, "cy": dy, "sx": dx, "sy": dy, "vx": 0.0, "vy": 0.0, "occ": 0.0, "score": sc}
                 )
@@ -1258,7 +1258,7 @@ class MultiObjectMotionTracker:
             return []
         sh, sw = scores.shape
         th2, tw2 = self._t2.shape
-        nms_r = max(4, int(round(self._r * (0.38 if self._step > 1 else 0.72))))
+        nms_r = max(5, int(round(self._r * (0.90 if self._step > 1 else 1.8))))
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
         for _ in range(max_peaks):
@@ -1330,18 +1330,7 @@ class MultiObjectMotionTracker:
             for j, (dx, dy, sc) in enumerate(dets):
                 dp = math.hypot(dx - px, dy - py)
                 if dp <= gate:
-                    # Prefer smooth Newtonian momentum & vertical-arc separation during fast crossings
-                    # so an occluded track does not steal a peer moving in the opposite direction.
-                    mvx = dx - tr["cx"]
-                    mvy = dy - tr["cy"]
-                    vel_pen = 0.0
-                    if spd >= 4.0:
-                        dv = math.hypot(mvx - tr["vx"], mvy - tr["vy"])
-                        vel_pen = 0.25 * dv
-                        if tr["vx"] * mvx < -12.0:
-                            vel_pen += 14.0
-                    y_pen = 0.35 * abs(dy - py)
-                    cost[i, j] = dp + y_pen + vel_pen + (1.0 - sc) * 3.0
+                    cost[i, j] = dp + (1.0 - sc) * 3.0
 
         pairs = _hungarian_min_cost(cost)
         matched: set[int] = set()
@@ -1359,8 +1348,8 @@ class MultiObjectMotionTracker:
             if i == 0:
                 tgt_mv = mv
                 self._target_last_score = sc
-            tr["vx"] = 0.70 * mvx + 0.30 * tr["vx"]
-            tr["vy"] = 0.70 * mvy + 0.30 * tr["vy"]
+            tr["vx"] = 0.80 * mvx + 0.20 * tr["vx"]
+            tr["vy"] = 0.80 * mvy + 0.20 * tr["vy"]
             tr["cx"] = dx
             tr["cy"] = dy
             tr["occ"] = 0.0

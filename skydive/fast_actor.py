@@ -648,6 +648,8 @@ class FastActor:
             if matched_low.startswith("sound"):
                 if "off" in matched_low and any(k in goal_low for k in ("sound", "unmute", "audio")):
                     return ""
+                if any(k in goal_low for k in ("mute", "silence", "turn off sound", "sound off")):
+                    return ""
                 return matched
             # Allow if the user goal explicitly asks for this control
             tok = matched_low.split()[0]
@@ -1205,7 +1207,20 @@ class FastActor:
                     non_vis = is_non_visual_hotkey(step.keys)
                     if want_verify and not non_vis and not self._last_hash:
                         await self._capture_masked(region=eff_region)
-                    await self._press_chord(step.keys)
+                    try:
+                        await self._press_chord(step.keys)
+                    except ValueError as exc:
+                        outcomes.append(StepOutcome(
+                            index=idx, kind=step.kind, status="invalid",
+                            elapsed_ms=round(monotonic_ms() - t_step, 2),
+                            detail={"keys": step.keys, "reason": str(exc)[:100]},
+                        ))
+                        return ActorRunResult(
+                            ok=False, status="escalate_planner", steps=outcomes,
+                            total_ms=round(monotonic_ms() - t_start, 2),
+                            clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
+                            privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                        )
                     if non_vis:
                         verify_info: dict[str, Any] = {"effect_verified": True, "verify_skipped": "non_visual_hotkey"}
                     else:

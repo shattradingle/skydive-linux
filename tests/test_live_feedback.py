@@ -43,8 +43,7 @@ class Modal:
     ("Start review", "Review all sections", True),
 ])
 async def test_modal_session_control_ocr(label, goal, allowed):
-    if not get_fast_ocr().available:
-        pytest.skip("Requires local Tesseract")
+    assert get_fast_ocr().available
     seat = Modal(label)
     actor = FastActor(seat, takeover_policy="off", privacy_masking=False)
     actor._active_goal = goal
