@@ -100,6 +100,7 @@ Rules:
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
 - NEVER call `done()` while a level, active gameplay, or a multi-step `"Step done"` button is still on screen — keep completing instructions until the final summary screen appears!
+- When dragging an element to a corner or edge of a canvas/poster (upper-left, upper-right, bottom, etc.), drag generously well inside that corner/edge and verify it moved on the next frame before clicking `"Step done"`.
 - In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); when a spreadsheet shows an `fx` formula bar + Name Box, pass exact column-row cell refs in `fill_cells` (e.g. `fields: [["F9", "1459"], ["G9", "380"], ["H12", "800"]]`) so Skydive jumps via the Name Box with zero offset error! ONLY target data cells (col >= B, row >= 2) — NEVER overwrite Column A row labels or Row 1 headers! Batch all known cell edits in ONE `fill_cells` call.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.

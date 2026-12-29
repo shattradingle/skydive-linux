@@ -845,11 +845,11 @@ class ReactiveControl:
                 attempts += 1
                 await asyncio.sleep(0.11)
                 rgb_n, _, _ = await self.capture_rgb()
-                t2, b2 = _detect_row(rgb_n)
-                if len(t2) != len(targets) or len(b2) != len(bulbs):
+                tgts_n, bulbs_n = _detect_row(rgb_n)
+                if len(tgts_n) != len(targets) or len(bulbs_n) != len(bulbs):
                     break
-                t_col = t2[idx][2]
-                bx, by, b_col = b2[idx]
+                t_col = tgts_n[idx][2]
+                bx, by, b_col = bulbs_n[idx]
         self.result.metrics.update(matched=len(targets), clicks=clicks)
 
     async def sort_topview(self) -> None:
@@ -1003,15 +1003,15 @@ class ReactiveControl:
                     if xs.size < 45:
                         continue
                     cy, cx = int(np.median(ys)), int(np.median(xs))
-                    x0 = min(rcrop.shape[1] - 8, cx + 8)
-                    x1 = rcrop.shape[1]
-                    y0 = max(0, cy - 14)
-                    y1 = min(rcrop.shape[0], cy + 14)
+                    x0 = min(rcrop.shape[1] - 8, cx + 10)
+                    x1 = min(rcrop.shape[1], cx + 110)
+                    y0 = max(0, cy - 13)
+                    y1 = min(rcrop.shape[0], cy + 13)
                     sub = rcrop[y0:y1, x0:x1]
                     if sub.size == 0:
                         continue
                     txt = ocr_inst.extract_text(_crop_jpeg(sub, scale=3)).strip().lower()
-                    m_let = _re.search(r"(?:->|:|\s|^)([abc])\s*$", txt) or _re.search(r"([abc])\s*$", txt)
+                    m_let = _re.search(r"([abc])\s*$", txt)
                     if m_let:
                         rules[cname] = m_let.group(1).upper()
             return lvl, rules
@@ -2332,7 +2332,8 @@ class ReactiveControl:
             masked = rgb.copy()
             masked[:y_cut, :, :] = 18
             jpeg2 = self._encode_masked_jpeg(masked, quality=85)
-            res2 = ocr_inst.locate_targets(jpeg2, [label])
+            # Card headers have a value line directly underneath; disable paragraph-wrap rejection here.
+            res2 = ocr_inst.locate_targets(jpeg2, [label], require_isolated_single=False)
             hit2 = res2[0] if res2 else None
             if hit2 is not None and hit2.status == "found" and hit2.point is not None and hit2.point[1] > 190.0:
                 nx, ny = hit2.point
