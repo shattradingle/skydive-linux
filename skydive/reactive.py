@@ -1015,7 +1015,7 @@ class ReactiveControl:
                 t = raw_t.lower()
                 if not t:
                     continue
-                if any(p in t for p in ("hang on", "wait a second", "wait a sec", "wait a moment", "hold on", "hold it", "hold that", "keep holding", "don't drop", "do not drop", "wait for", "wait until", "pause")):
+                if any(p in t for p in ("hang on", "wait a second", "wait a sec", "wait a moment", "hold on", "hold it", "hold that", "keep holding", "keep the grip", "gripper closed", "grip or closed", "don't drop", "do not drop", "wait for", "wait until", "pause")):
                     await_override = True
                     override_bin = None
                     override_wait_started = time.monotonic()
@@ -1027,8 +1027,28 @@ class ReactiveControl:
                     " ",
                     t,
                 )
+                m_pos = _re.search(
+                    r"\b(left|far\s+left|first|middle|center|centre|second|right|far\s+right|third)\s+(?:bin|bay|slot|box|one)\b",
+                    t_clean,
+                )
+                m_pos_in = _re.search(
+                    r"\b(?:in|into|to|put\s+in|place.*?\bin|send\s+to|drop\s+in)\s+(?:the\s+)?(left|middle|center|centre|right)\b",
+                    t_clean,
+                )
                 m_bin = _re.search(r"\b(?:bin|bay|slot|box|to|in|into|put\s+in|send\s+to|drop\s+in)\s+(?:bin\s+)?([abc]|alpha|bravo|charlie)\b", t_clean)
-                if m_bin:
+                _POS_BIN = {
+                    "left": "A", "far left": "A", "first": "A",
+                    "middle": "B", "center": "B", "centre": "B", "second": "B",
+                    "right": "C", "far right": "C", "third": "C",
+                }
+                if m_pos:
+                    pk = _re.sub(r"\s+", " ", m_pos.group(1))
+                    override_bin = _POS_BIN[pk]
+                    await_override = False
+                elif m_pos_in:
+                    override_bin = _POS_BIN[m_pos_in.group(1)]
+                    await_override = False
+                elif m_bin:
                     tok = m_bin.group(1)
                     override_bin = {"alpha": "A", "bravo": "B", "charlie": "C"}.get(tok, tok.upper())
                     await_override = False
@@ -1816,6 +1836,7 @@ class ReactiveControl:
                 chosen_k = ""
                 if isinstance(raw_keys, list) and raw_keys:
                     cands = [str(x).strip().lower() for x in raw_keys if str(x).strip().lower() in valid_set]
+                    entry["all_yes"] = cands
                     non_excl = [x for x in cands if x not in exclude_keys]
                     chosen_k = (non_excl or cands)[0] if (non_excl or cands) else ""
                 if not chosen_k:
@@ -1903,7 +1924,11 @@ class ReactiveControl:
                             if diff_mean < 1.5:
                                 continue
                         entry["launched"] = True
-                        excl = [e["key"] for e in ready_queue if e is not entry and e.get("key")]
+                        excl = [
+                            e["key"]
+                            for e in list(ready_queue) + [x[1] for x in awaiting_fire]
+                            if e is not entry and e.get("key")
+                        ]
                         t = asyncio.create_task(_classify_cue(entry, entry["rgb_start"], rgb.copy(), excl))
                         pending_tasks.add(t)
                         t.add_done_callback(pending_tasks.discard)
@@ -1927,7 +1952,12 @@ class ReactiveControl:
                             ent = ready_queue.popleft()
                             if not ent["launched"]:
                                 ent["launched"] = True
-                                t = asyncio.create_task(_classify_cue(ent, ent["rgb_start"], rgb.copy(), []))
+                                excl = [
+                                    e["key"]
+                                    for e in list(ready_queue) + [x[1] for x in awaiting_fire]
+                                    if e is not ent and e.get("key")
+                                ]
+                                t = asyncio.create_task(_classify_cue(ent, ent["rgb_start"], rgb.copy(), excl))
                                 pending_tasks.add(t)
                                 t.add_done_callback(pending_tasks.discard)
                                 ent["rgb_start"] = None
@@ -1941,7 +1971,12 @@ class ReactiveControl:
                                 "key": None,
                                 "done": asyncio.Event(),
                             }
-                            t = asyncio.create_task(_classify_cue(ent, rgb.copy(), rgb.copy(), []))
+                            excl = [
+                                e["key"]
+                                for e in list(ready_queue) + [x[1] for x in awaiting_fire]
+                                if e is not ent and e.get("key")
+                            ]
+                            t = asyncio.create_task(_classify_cue(ent, rgb.copy(), rgb.copy(), excl))
                             pending_tasks.add(t)
                             t.add_done_callback(pending_tasks.discard)
                             awaiting_fire.append((now, ent))
@@ -1966,8 +2001,20 @@ class ReactiveControl:
                     onset_s, ent = awaiting_fire.popleft()
                     if ent["done"].is_set():
                         chosen = ent.get("key")
+                        all_yes = ent.get("all_yes") or []
+                        if (
+                            chosen
+                            and chosen == getattr(self, "_last_cue_key", "")
+                            and (now - getattr(self, "_last_cue_key_s", 0.0)) < 0.90
+                            and len(all_yes) > 1
+                        ):
+                            alt = next((k for k in all_yes if k != chosen and k in valid_set), None)
+                            if alt:
+                                chosen = alt
                         if chosen and chosen in valid_set and (now - onset_s) <= 1.25:
                             await self.actor._press_chord(chosen, hold_ms=16.0)
+                            self._last_cue_key = chosen
+                            self._last_cue_key_s = now
                             hits += 1
                             if hits >= max_hits:
                                 break
@@ -2062,6 +2109,26 @@ class ReactiveControl:
                         if any(neg in pre for neg in _NEG_OR_REL_RE):
                             continue
                         best_pos, best_kind, best_val = pos, "target", tgt
+            # Also learn newly spoken target fields dynamically if omitted from initial voice_targets
+            if best_kind != "target":
+                _FILLER_TGT = {
+                    "it", "that", "this", "them", "everything", "all", "both", "none",
+                    "nothing", "screen", "camera", "view", "feed", "stream", "video", "audio",
+                    "field", "card", "box", "one", "up", "now", "again",
+                }
+                for m_dyn in _re.finditer(
+                    r"\b(?:hide|cover|mask|redact|protect|block|blur)\s+(?:the\s+|my\s+|their\s+|that\s+|this\s+)?([a-z][a-z ]{2,22}?)(?=[.,!?;:]|\s+(?:now|please|again|and|or|then|too|for|from|on|in|quickly|fast)\b|$)",
+                    low,
+                ):
+                    cand = _re.sub(r"\s+", " ", m_dyn.group(1)).strip()
+                    if not cand or cand in _FILLER_TGT or any(w in _FILLER_TGT for w in cand.split() if len(cand.split()) == 1):
+                        continue
+                    pos = m_dyn.start(1)
+                    if pos > best_pos:
+                        pre = low[max(0, pos - 28) : pos]
+                        if any(neg in pre for neg in _NEG_OR_REL_RE):
+                            continue
+                        best_pos, best_kind, best_val = pos, "target", cand.capitalize()
             return best_kind, best_val
 
         def _find_card_by_color(rgb: Any, ref_col: Any, label_key: str) -> tuple[float, float] | None:

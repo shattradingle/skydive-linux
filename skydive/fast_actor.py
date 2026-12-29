@@ -1071,7 +1071,7 @@ class FastActor:
                                         )
                                         break
                                 if name_box_pt is None and fx_hits:
-                                    # Anchor directly left of the formula bar `fx` icon even if Name Box text OCR drops/garbles "A1"
+                                    # Anchor directly left of the formula bar `fx` icon even if Name Box text OCR drops/garbles the cell ref
                                     fx0 = min(fx_hits, key=lambda w: w.y1)
                                     est_x_px = max(4.0, fx0.x1 - 165.0 * (nw_im / 1280.0))
                                     est_y_px = (fx0.y1 + fx0.y2) * 0.5
