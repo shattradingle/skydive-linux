@@ -1,4 +1,4 @@
-"""Tests for seatbox doctor v2 (all 9 capability groups), packaging extras, wheel & clean-venv install."""
+"""Tests for seatbox doctor capability groups, packaging extras, wheel, and clean-venv install."""
 from __future__ import annotations
 
 import json

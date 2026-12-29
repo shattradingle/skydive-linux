@@ -1,4 +1,4 @@
-"""tests: Security & Policy Hardening v2 (visual password black-box masking, scoped allowlists, 100+ HTTP/WS auth/origin/fuzz)."""
+"""Security and policy hardening tests (visual password masking, scoped allowlists, HTTP/WS auth/origin fuzz)."""
 from __future__ import annotations
 
 import base64

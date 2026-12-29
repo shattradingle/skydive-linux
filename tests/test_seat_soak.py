@@ -1,4 +1,4 @@
-"""Phase 2 Integration Gate — Parallel isolated-seat 50-job soak & lock-race guard."""
+"""Parallel isolated-seat soak and lock-race guard tests."""
 from __future__ import annotations
 
 import asyncio
@@ -197,7 +197,7 @@ def _run_seat_atspi_set_and_read(seat_env: dict[str, str], value: str) -> dict[s
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_phase2_lock_race_blocked_without_interference():
+async def test_seat_lock_race_blocked_without_interference():
     if not shutil.which("sway") or not find_wl_binary()[0].exists():
         pytest.skip("sway or seatbox_wl unavailable")
 
@@ -230,7 +230,7 @@ async def test_phase2_lock_race_blocked_without_interference():
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_phase2_parallel_isolated_seat_50_job_soak():
+async def test_parallel_isolated_seat_50_job_soak():
     sway_bin = shutil.which("sway")
     chromium_bin = find_chromium_binary()
     zenity_bin = shutil.which("zenity")

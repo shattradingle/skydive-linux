@@ -1,4 +1,4 @@
-"""Phase 5 Integration Gate: 100-Job 4-App Mixed Stress Suite across 2 Concurrent SwarmSeatHub Seats.
+"""Concurrent multi-app stress suite across isolated headless Sway seats.
 
 Executes 100 seeded jobs concurrently across 2 isolated headed Sway seats:
   - Seat 1 (50 jobs): 25 Chromium (Shadow DOM, iframe, React controlled, Unicode, workspace upload)
@@ -250,7 +250,7 @@ asyncio.run(main())
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_LIVE_DEPS, reason="sway/dbus/terminal not installed")
 @pytest.mark.asyncio
-async def test_phase5_100_job_4_app_concurrent_stress_gate(tmp_path: Path):
+async def test_concurrent_100_job_4_app_stress(tmp_path: Path):
     """Phase 5 Gate: 100 seeded jobs (25 Chromium, 25 Electron, 25 GTK4, 25 Terminal) across 2 concurrent SwarmSeatHub seats."""
     t_start = monotonic_ms()
     before_sway = _sway_pids()
@@ -475,7 +475,7 @@ async def test_phase5_100_job_4_app_concurrent_stress_gate(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_phase5_negative_broken_paste_rejected_by_independent_oracle(tmp_path):
+async def test_concurrent_broken_paste_rejected_by_independent_oracle(tmp_path):
     """Negative: injecting a broken/corrupted paste value is caught and rejected by the independent oracle (zero self-grading)."""
     electron = ElectronHybridHelper(paste_settle_max_ms=60.0, paste_poll_ms=10.0)
     clip = {"v": "PRIOR"}

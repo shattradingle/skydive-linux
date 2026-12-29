@@ -1,4 +1,4 @@
-"""Regression tests for the 2026-12-24 audit fixes across MCP, runtime, executor, agent, AX, pointing, server, and CLI."""
+"""Regression tests across MCP, runtime, executor, agent, AX, pointing, server, and CLI."""
 from __future__ import annotations
 
 import argparse

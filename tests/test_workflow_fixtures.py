@@ -39,11 +39,11 @@ from seatbox.router import ActionContext, ActionRouter
 from seatbox.seat import SeatConfig
 from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
 from seatbox.timing import FrameSubmissionFence, monotonic_ms
-from tests.fixtures_heldout20.gtk_apps import GTK_PREFS_APP_SRC
-from tests.fixtures_heldout20.web_pages import HeldOutWebServer
+from tests.fixtures_workflows.gtk_apps import GTK_PREFS_APP_SRC
+from tests.fixtures_workflows.web_pages import HeldOutWebServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MANIFEST_PATH = Path(__file__).resolve().parent / "fixtures_heldout20" / "manifest.json"
+MANIFEST_PATH = Path(__file__).resolve().parent / "fixtures_workflows" / "manifest.json"
 
 HAS_LIVE_DEPS = bool(
     shutil.which("sway")
@@ -279,7 +279,7 @@ asyncio.run(main())
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_LIVE_DEPS, reason="sway/dbus/chromium/terminal not installed")
 @pytest.mark.asyncio
-async def test_heldout20_real_world_benchmark(tmp_path: Path):
+async def test_workflow_fixtures_suite(tmp_path: Path):
     """Runs all 20 frozen unseen held-out workflows across 2 isolated seats and enforces /targets."""
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert len(manifest["workflows"]) == 20
@@ -820,7 +820,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
     tmp_out.replace(tmp_path / "score.json")
 
 
-def test_heldout20_negative_oracle_mutation_drops_verified_rate(tmp_path):
+def test_workflow_fixtures_oracle_mutation_drops_verified_rate(tmp_path):
     """Negative: modifying 1 workflow's expected oracle output accurately drops verified_rate (no self-grading/inflation)."""
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     synthetic_20 = [

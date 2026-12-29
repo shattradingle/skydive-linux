@@ -1,4 +1,4 @@
-"""tests: Verification Predicate Library v2 (AX, DOM, File, Process, Clipboard, all_of/any_of)."""
+"""Verification predicate tests (AX, DOM, File, Process, Clipboard, all_of/any_of)."""
 from __future__ import annotations
 
 import asyncio

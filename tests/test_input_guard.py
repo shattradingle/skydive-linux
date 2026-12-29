@@ -1,4 +1,4 @@
-"""Tests for InputGuard v2 (mid-drag contention, focus watch, keyboard takeover, capabilities)."""
+"""Tests for InputGuard (mid-drag contention, focus watch, keyboard takeover, capabilities)."""
 from __future__ import annotations
 
 import time

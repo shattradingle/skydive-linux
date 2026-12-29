@@ -1,4 +1,4 @@
-"""Security, Privacy & Secret-Redaction Final Audit."""
+"""Secret-redaction, privacy, and policy enforcement tests."""
 from __future__ import annotations
 
 import base64
@@ -65,7 +65,7 @@ def _scan_repo_for_shell_true() -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcement(tmp_path: Path, monkeypatch):
+async def test_secret_redaction_zero_canary_leaks_and_policy_enforcement(tmp_path: Path, monkeypatch):
     """End-to-end adversarial audit across password masking, executor, traces, procedures, HTTP/WS, CLI serve, and static scan."""
     collected_artifacts: dict[str, str] = {}
     policy_checks_passed = 0
@@ -282,7 +282,7 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     )
 
 
-def test_security_final_audit_negative_leak_detector_catches_unredacted_canary(tmp_path):
+def test_secret_redaction_negative_leak_detector_catches_unredacted_canary(tmp_path):
     """Negative: verifies the audit's leak detector immediately catches an intentionally unredacted canary secret."""
     bad_artifacts = {
         "clean_log": "redacted=<REDACTED>",

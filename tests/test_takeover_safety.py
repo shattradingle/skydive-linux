@@ -1,6 +1,6 @@
-"""Live Human-Takeover & Shared-Desktop Safety Certification.
+"""Live human-takeover and shared-desktop safety tests.
 
-Certifies 70 automated takeover & baton-pass trials inside an isolated headed Sway seat
+Runs 70 automated takeover and baton-pass trials inside an isolated headed Sway seat
 with real `NativeWaylandClient` (`seatbox_wl`) + `SeatboxMCPServer`:
   - 20 pointer-drift takeovers
   - 20 focus-steal takeovers (10 Hyprland `.socket2.sock` event lines + 10 focus-poll steals)

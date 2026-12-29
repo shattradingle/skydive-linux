@@ -100,7 +100,7 @@ echo "=== [6/6] Running display-free unit tests & private headless-Sway smoke fr
   cd "$CLEAN_DIR"
   env -u PYTHONPATH SEATBOX_WL_BIN="$CLEAN_DIR/native/seatbox_wl" \
     "$VENV_DIR/bin/python" -m pytest -q -m "not integration" \
-    tests/test_doctor_v2.py tests/test_contract_v3.py tests/test_upgrade_migration.py tests/test_security_v2.py
+    tests/test_doctor.py tests/test_contract_v3.py tests/test_upgrade_migration.py tests/test_security_policy.py
   env -u PYTHONPATH SEATBOX_WL_BIN="$CLEAN_DIR/native/seatbox_wl" \
     "$VENV_DIR/bin/python" -m pytest -q -m integration tests/test_seat_manager.py
 )
