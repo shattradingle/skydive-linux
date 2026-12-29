@@ -75,24 +75,30 @@ Use the provided tools to control the desktop cleanly and efficiently:
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
-  - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — use whenever a task requires fast visual/audio tracking or timing):
-    - `{"kind": "watch_and_track", "click_after": true, "repeat": 1}`: track a highlighted/moving object across swaps and click its final location.
-    - `{"kind": "hold_and_track", "target": "@xy:X,Y", "track_timeout_ms": 15000, "reacquire_label": "..."}`: hold mouse button while smoothly tracking a moving target.
-    - `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space"}`: track target velocity and trigger with lead compensation.
-    - `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20}`: react immediately to visual appearance/motion inside regions.
-    - `{"kind": "audio_trigger", "keys": "space", "sample_notes": 4, "on_beat": false, "repeat": 20}`: react in <25 ms to audio onsets, melodies, or beats.
-    - `{"kind": "select_by_speech", "repeat": 3, "track_timeout_ms": 60000}`: remember image previews and select from thumbnails by spoken time references, including corrections. Use from before the first preview.
-    - `{"kind": "speech_loop", "keys": "enter", "addressee": "name", "stop_keys": "space"}`: react immediately to addressed spoken commands.
+  - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — ALWAYS arm the matching controller in the SAME Turn-1 `act` call right after clicking Start, with `track_timeout_ms: 300000`!):
+    - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
+    - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
+    - 3D manipulation / moving-belt color sorting with a right-side orthographic 'Top view · drag' viewport and A/B/C bins -> `{"kind": "sort_topview", "repeat": 60, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
+    - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
+    - Triggering on a heard melody/phrase or beat -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length!).
+    - Repeated keypress while listening for an addressed direct stop command -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
+    - Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> `{"kind": "rhythm_lanes", "keys": "<comma-separated white/main keys>", "black_keys": "<idx:key,...>", "repeat": 500, "track_timeout_ms": 300000}`.
+    - Animated events with countdown cue bars ('Ready' -> 'Play now') -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
+    - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}`.
+    - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
+    - Visual impacts/color cues -> `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20, "track_timeout_ms": 300000}`.
+    - Multi-stroke drawing -> `{"kind": "draw_paths", "paths": [[[x,y], ...]], "drag_duration_ms": 220}`.
 - `stop_current_action(reason)`: immediately stop the active background action and release all held buttons/keys.
 - `memory_set(key, value)` / `memory_delete(key)`: persist or remove key facts across view changes.
 - `memory_pin_crop(key, box, note)` / `memory_recall(keys)`: pin a 0..1000 `[x1, y1, x2, y2]` visual crop from the latest screen frame and recall pinned crops as a labeled contact sheet when needed.
 - `done(summary)`: call ONLY after visually confirming a final completion/summary screen with no remaining interactive rounds, levels, or prompts.
 
 Rules:
+- On Turn 1, bundle `[click Start, matching controller]` in the SAME `act` call whenever a task matches one of the real-time local controllers above. Do NOT click Start alone first and wait!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
-- Never click page/app header chrome controls (sound/mute, exit, help) unless explicitly requested.
+- Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
+- In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position) and NEVER overwrite Row 1 headers or Column A labels.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
-- Arm real-time local controllers (`watch_and_track`, `hold_and_track`, `watch_trigger`, `servo_target`, `draw_path`, `speech_loop`, `audio_trigger`) in the same `act` call as clicking Start when rapid tracking/reaction begins immediately.
 - Act immediately on new spoken instructions heard in the live audio stream.
 """
 
@@ -402,6 +408,15 @@ def live_tool_declarations() -> list[dict[str, Any]]:
                                 "trigger_keys": {"type": "string"},
                                 "addressee": {"type": "string"},
                                 "stop_keys": {"type": "string"},
+                                "black_keys": {"type": "string"},
+                                "voice_targets": {"type": "array", "items": {"type": "string"}},
+                                "paths": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "array",
+                                        "items": {"type": "array", "items": {"type": "number"}},
+                                    },
+                                },
                                 "sample_notes": {"type": "integer"},
                                 "transpose": {"type": "boolean"},
                                 "reset_on_pause_ms": {"type": "integer"},
@@ -706,6 +721,11 @@ _REACTIVE_STEP_KINDS = frozenset(
         "watch_and_track",
         "hold_and_track",
         "watch_trigger",
+        "watch_cue_bars",
+        "rhythm_lanes",
+        "bridge_gaps",
+        "sort_topview",
+        "draw_paths",
         "servo_target",
         "audio_trigger",
         "speech_loop",
