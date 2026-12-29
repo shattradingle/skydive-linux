@@ -132,3 +132,71 @@ async def test_abort_while_planning_discards_late_actions():
         planner = ChunkPlanner(Screen(), http_client=client, planner_url="http://localhost", planner_api_key="")
         r = await planner.execute("Inspect the current arrangement and report.")
         assert not r.ok and r.status == "aborted"
+
+
+async def test_gemini_openai_url_uses_native_generate_content_and_keeps_key_out_of_url():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), dict(request.headers), json.loads(request.content.decode())))
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-3.1-flash-lite",
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {"text": '{"steps":[{"kind":"click","target":"Start"}],"done":false}'},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 120,
+                    "cachedContentTokenCount": 40,
+                    "candidatesTokenCount": 18,
+                },
+            },
+        )
+
+    payload = {
+        "model": "gemini-3.1-flash-lite",
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "reasoning_effort": "none",
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": "Be terse."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                    {"type": "text", "text": "Click Start"},
+                ],
+            },
+        ],
+    }
+    vt = VisionTransport(stream=False, timeout_s=10.0)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resp, data = await vt.send(
+            client,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            {"Authorization": "Bearer secret-test-key", "Content-Type": "application/json"},
+            payload,
+        )
+    assert resp.status_code == 200
+    assert len(seen) == 1
+    req_url, req_headers, req_body = seen[0]
+    assert req_url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"
+    assert "secret-test-key" not in req_url
+    assert req_headers.get("x-goog-api-key") == "secret-test-key"
+    assert req_body["generationConfig"]["responseMimeType"] == "application/json"
+    assert req_body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert req_body["generationConfig"]["maxOutputTokens"] >= 2048
+    assert req_body["contents"][0]["parts"][0]["inlineData"] == {"mimeType": "image/jpeg", "data": "AAAA"}
+    assert data["choices"][0]["message"]["content"] == '{"steps":[{"kind":"click","target":"Start"}],"done":false}'
+    assert data["usage"]["prompt_tokens"] == 120
+    assert data["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
+    assert vt.last["transport"] == "gemini_native"

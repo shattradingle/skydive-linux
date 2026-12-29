@@ -369,6 +369,7 @@ Use the cyan 0..1000 grid. Image 1 is NOW. Extra images follow the turn text lab
 Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat according to the instructions) (NEVER for slideshows, grids, drawing, or audio).
+- Remembering sequential image previews and selecting from thumbnails by spoken time references (including corrections) -> select_by_speech(repeat, track_timeout_ms) (arm BEFORE the first preview).
 - Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
 - Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, reset_on_pause_ms, on_beat, repeat, track_timeout_ms).
