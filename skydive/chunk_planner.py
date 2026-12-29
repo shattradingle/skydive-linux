@@ -383,7 +383,7 @@ Choose the right local real-time control for fast tasks (arm it in the SAME chun
 - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> select_by_speech(repeat:30, track_timeout_ms:300000) (ONLY for single-image slideshow + thumbnail grid tasks — NEVER for sorting/order/table tasks!).
 - Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Prefer flat low-ink bridges across open gaps from bank to bank (do not waste ink over solid ground or tall arcs); if 'Eraser on' is shown, press E once to switch back to draw mode first; if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
 - Repeated keypress while listening for an addressed direct stop command -> speech_loop(keys, interval_ms:140, addressee:"<your name>", stop_keys, repeat:10, track_timeout_ms:300000).
-- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:40, track_timeout_ms:300000).
+- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:60, track_timeout_ms:300000).
 - Falling notes onto labeled piano/rhythm keys (+ partner highlight echo) -> rhythm_lanes(keys:"<comma-separated white/main keys>", black_keys:"<idx:key,...>", repeat:500, track_timeout_ms:300000).
 - Animated events with countdown cue bars ('Ready' -> 'Play now') -> watch_cue_bars(keys:"1,2,3,4,5", repeat:60, track_timeout_ms:300000).
 - Triggering on visual impacts/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
@@ -617,7 +617,7 @@ _TURN1_STRATEGY_CHECKLIST = (
     "- Sequential single-image previews + spoken relative time reference ('previous', 'two before', corrections) "
     "to pick from a later thumbnail grid (NEVER for parcel/order/sorting tasks) -> select_by_speech (repeat:30, track_timeout_ms:300000).\n"
     "- Sample melody/notes followed by matching motifs (possibly transposed or mid-track change) -> "
-    "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:40, track_timeout_ms:300000).\n"
+    "audio_trigger (keys:'space', sample_notes:-1, transpose:true, reset_on_pause_ms:1000, repeat:60, track_timeout_ms:300000).\n"
     "- Repeated keypress while listening for an addressed direct stop command (ignoring quotes/negations/other names) -> "
     "speech_loop (keys:'enter', interval_ms:140, addressee:'<your name>', stop_keys:'space', repeat:10, track_timeout_ms:300000).\n"
     "- Press-and-hold covering/following moving labeled fields with live voice target switching & release -> "
@@ -627,7 +627,7 @@ _TURN1_STRATEGY_CHECKLIST = (
     "- Animated events with shrinking countdown cue bars ('Ready' -> 'Play now') -> "
     "watch_cue_bars(keys:'1,2,3,4,5', repeat:60, track_timeout_ms:300000).\n"
     "- Freehand drawing bridges/curves/shields -> click Start, then emit ALL needed strokes in one draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
-    "- Velocity-lead pick/alignment on moving targets -> click Start, then servo_target.\n"
+    "- Velocity-lead firing/clicking on a single fast 2D target (NOT 3D robot/conveyor/drag-sorting tasks) -> click Start, then servo_target.\n"
     "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "
     "click_many, drag_many, fill_cells, hotkey, memory_set, and memory_pin_crop. "
     "For spreadsheets: NEVER overwrite header row 1; aim strictly at row 2+ cell centers, match rows by label name (NOT position), and check the active Name Box.\n"
@@ -779,7 +779,7 @@ class ChunkPlanner:
             try:
                 resp, data = await self.transport.send(http, endpoint, headers, payload)
                 if resp.status_code == 429:
-                    self._model_cooldowns[m] = time.monotonic() + 45.0
+                    self._model_cooldowns[m] = time.monotonic() + 12.0
                     continue
                 if resp.status_code in (500, 502, 503, 504):
                     if attempt_i < 2:
@@ -1836,24 +1836,27 @@ class ChunkPlanner:
                     )
 
                 if not steps and self.realtime and not bool(plan_obj.get("done")) and not self._has_fresh_pending_visual_recall():
-                    # Event-driven wait on no-op turns: avoid tight-loop API polling during slideshows/transitions.
+                    # Event-driven wait on no-op turns: avoid tight-loop API polling during animations/transitions/partner turns.
                     base_vis = self._visual_stream.events_recorded if self._visual_stream is not None else 0
                     base_aud = (
-                        len(self.audio_source.speech_since(0))
+                        len([e for e in self.audio_source.speech_since(0) if not getattr(e, "partial", False)])
                         if self.audio_source is not None and hasattr(self.audio_source, "speech_since")
                         else 0
                     )
-                    wait_end = time.monotonic() + 1.6
+                    wait_start = time.monotonic()
+                    min_wait_end = wait_start + 1.2
+                    wait_end = wait_start + 6.0
                     while time.monotonic() < wait_end and not self._cancel.is_set():
-                        if self._visual_stream is not None and self._visual_stream.events_recorded > base_vis:
-                            break
-                        if (
-                            self.audio_source is not None
-                            and hasattr(self.audio_source, "speech_since")
-                            and len(self.audio_source.speech_since(0)) > base_aud
-                        ):
-                            break
-                        await asyncio.sleep(0.05)
+                        if time.monotonic() >= min_wait_end:
+                            if self._visual_stream is not None and (self._visual_stream.events_recorded - base_vis) >= 4:
+                                break
+                            if (
+                                self.audio_source is not None
+                                and hasattr(self.audio_source, "speech_since")
+                                and len([e for e in self.audio_source.speech_since(0) if not getattr(e, "partial", False)]) > base_aud
+                            ):
+                                break
+                        await asyncio.sleep(0.08)
 
                 if self._visual_stream is not None:
                     self._visual_stream.pause()

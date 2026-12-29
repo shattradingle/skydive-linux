@@ -40,6 +40,10 @@ _CORRECTION_SEP = re.compile(r"\b(?:actually|instead|rather|sorry|correction|i m
 def relative_offset(text: str) -> int | None:
     """Resolve temporal deixis. Later corrections keep the original time anchor."""
     raw = text.lower().replace("’", "'")
+    # Normalize common ASR count homophones immediately preceding plural sequence nouns
+    # (e.g. fast Whisper decoding "go back two pictures" as "go back to pictures").
+    raw = re.sub(r"\b(?:to|too)\s+(?=(?:pictures?|images?|items?|slides?|ones?|steps?|places?)\b)", "two ", raw)
+    raw = re.sub(r"\bfor\s+(?=(?:pictures?|images?|items?|slides?|ones?|steps?|places?)\b)", "four ", raw)
     # Split on explicit correction markers (which may overwrite any previous offset) or punctuation
     # (where a bare trailing demonstrative is anaphoric rather than resetting the offset to 0).
     tokens = re.split(r"([,;]+|\b(?:actually|instead|rather|sorry|correction|i mean|no|but|wait)\b)", raw)

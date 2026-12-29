@@ -1080,9 +1080,9 @@ class FastActor:
                             )
                         clicks += 1
                         await asyncio.sleep(0.025)
-                        if str(val) == "":
-                            await self._press_chord("backspace", hold_ms=4.0)
-                        else:
+                        # Clear existing cell value safely without Ctrl+A sheet-wipe (prevents concatenation like "800100")
+                        await self._press_chord("backspace", hold_ms=4.0)
+                        if str(val) != "":
                             await self._type_text(str(val), instant_paste=False)
                         await self._press_chord("return", hold_ms=5.0)
                         await asyncio.sleep(max(0.025, step.click_delay_ms / 1000.0))

@@ -605,12 +605,13 @@ class ReactiveControl:
         part_off_frames = [3] * n_lanes
         key_lit_armed = [True] * n_lanes
         echo_armed = True
-        echo_off_frames = 3
+        echo_off_frames = 5
         echo_last_fire = 0.0
         echo_queue: deque[str] = deque(maxlen=64)
         echo_played_since_partner = False
         last_part_s = 0.0
         min_gap_s = max(0.13, min(0.22, float(step.cooldown_ms or 140.0) / 1000.0))
+        echo_min_gap_s = max(0.21, min_gap_s)
         max_hits = max(1, min(1000, int(step.repeat or 500)))
 
         def _nearest_lane_idx(cx_rel: float) -> int:
@@ -652,7 +653,7 @@ class ReactiveControl:
                     part_armed[i] = True
                     part_off_frames[i] = 3
                 echo_armed = True
-                echo_off_frames = 3
+                echo_off_frames = 5
                 await asyncio.sleep(0.02)
                 continue
 
@@ -686,7 +687,7 @@ class ReactiveControl:
             max_cov = float(row_cov.max()) if row_cov.size else 0.0
             if max_cov >= 0.65:
                 echo_off_frames = 0
-                if echo_armed and echo_queue and not listen_active and (now - echo_last_fire) >= min_gap_s:
+                if echo_armed and echo_queue and not listen_active and (now - echo_last_fire) >= echo_min_gap_s:
                     echo_armed = False
                     echo_last_fire = now
                     ek = echo_queue.popleft()
@@ -698,9 +699,9 @@ class ReactiveControl:
                         break
                 await asyncio.sleep(0.002)
                 continue
-            elif max_cov < 0.22:
+            elif max_cov < 0.20:
                 echo_off_frames += 1
-                if echo_off_frames >= 3:
+                if echo_off_frames >= 5:
                     echo_armed = True
 
             # 2. Color-separated contiguous falling blocks:
