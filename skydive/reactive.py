@@ -495,6 +495,47 @@ class ReactiveControl:
         # Keep short per-gap cooldown so compositor renders each new bridge before re-checking
         recent_mid_xs: deque[tuple[float, float]] = deque(maxlen=16)
 
+        def _detect_shield_bars(rgb: Any) -> list[tuple[float, float, float, float]]:
+            """Detect thin horizontal glowing warm/orange warning bars (e.g. falling-hazard shields)."""
+            import cv2
+
+            h, w = rgb.shape[:2]
+            if h < 120 or w < 200:
+                return []
+            r = rgb[:, :, 0].astype(np.int16)
+            g = rgb[:, :, 1].astype(np.int16)
+            b = rgb[:, :, 2].astype(np.int16)
+            # Warm amber/orange dashed warning line (excludes darker sky and cool ice)
+            warm = ((r > 190) & (g > 110) & ((r - b) > 75)).astype(np.uint8)
+            warm[: int(h * 0.24), :] = 0
+            warm[int(h * 0.68) :, :] = 0
+            closed = cv2.morphologyEx(warm, cv2.MORPH_CLOSE, np.ones((3, 18), np.uint8))
+            num, _lbl, stats, _cents = cv2.connectedComponentsWithStats(closed)
+            bars: list[tuple[float, float, float, float]] = []
+            min_w = max(75, int(round(w * 0.065)))
+            for idx in range(1, num):
+                x, y, cw, ch, _area = stats[idx]
+                if cw < min_w or ch > 22:
+                    continue
+                raw_cnt = int(warm[y : y + ch, x : x + cw].sum())
+                if raw_cnt < max(120, cw * 2):
+                    continue
+                cy = y + 0.5 * ch
+                # Skip if a bright cyan stroke already spans this warning line
+                sy0 = max(0, int(cy) - 14)
+                sy1 = min(h, int(cy) + 15)
+                patch = rgb[sy0:sy1, max(0, x) : min(w, x + cw)]
+                if patch.size:
+                    st_m = (patch[:, :, 0] > 195) & (patch[:, :, 1] > 220) & (patch[:, :, 2] > 235)
+                    if float(st_m.any(axis=0).mean()) >= 0.55:
+                        continue
+                ov = max(12, int(round(w * 0.012)))
+                x_s = max(10.0, float(x - ov)) * 1000.0 / max(1, w - 1)
+                x_e = min(float(w - 10), float(x + cw + ov)) * 1000.0 / max(1, w - 1)
+                y_n = float(max(20, cy)) * 1000.0 / max(1, h - 1)
+                bars.append((x_s, y_n, x_e, y_n))
+            return bars
+
         def _detect_unbridged_gaps(rgb: Any) -> list[tuple[float, float, float, float]]:
             h, w = rgb.shape[:2]
             if h < 120 or w < 200:
@@ -556,13 +597,33 @@ class ReactiveControl:
                 gw = rx0 - lx1
                 if gw < min_gap_w or gw > max_gap_w:
                     continue
-                # Check if a bright stroke already spans the gap near bank height
-                gy0 = max(0, min(ly, ry) - max(18, int(h * 0.05)))
-                gy1 = min(h, max(ly, ry) + max(10, int(h * 0.025)))
-                gp = rgb[gy0:gy1, lx1 + 2 : rx0 - 2]
-                if gp.size:
-                    st_m = (gp[:, :, 0] > 195) & (gp[:, :, 1] > 220) & (gp[:, :, 2] > 235)
-                    if float(st_m.any(axis=0).mean()) >= 0.58:
+                # Check if a bright stroke already spans the gap AND meets both bank lips within 20px
+                gx0_px = lx1 + 2
+                gx1_px = rx0 - 2
+                span_w = gx1_px - gx0_px
+                if span_w > 6:
+                    xs_line = np.arange(gx0_px, gx1_px, dtype=np.int32)
+                    frac = (xs_line - float(lx1)) / max(1.0, float(rx0 - lx1))
+                    ys_line = np.rint(ly + (ry - ly) * frac).astype(np.int32)
+                    half_band = max(18, int(round(h * 0.03)))
+                    cov = np.zeros(span_w, dtype=bool)
+                    end_ok = np.zeros(span_w, dtype=bool)
+                    for col_i, (xc, yc) in enumerate(zip(xs_line, ys_line)):
+                        y0c = max(0, int(yc) - half_band)
+                        y1c = min(h, int(yc) + half_band + 1)
+                        strip = rgb[y0c:y1c, int(xc)]
+                        if strip.size:
+                            sm = (strip[:, 0] > 195) & (strip[:, 1] > 220) & (strip[:, 2] > 235)
+                            if sm.any():
+                                cov[col_i] = True
+                                y_near = y0c + float(np.median(np.where(sm)[0]))
+                                end_ok[col_i] = abs(y_near - float(yc)) <= 20.0
+                    k_end = max(6, span_w // 5)
+                    if (
+                        float(cov.mean()) >= 0.58
+                        and float(end_ok[:k_end].mean()) >= 0.45
+                        and float(end_ok[-k_end:].mean()) >= 0.45
+                    ):
                         continue
                 # Overlap slightly onto both banks so walker never falls into seam
                 ov = max(8, int(round(w * 0.012)))
@@ -583,14 +644,17 @@ class ReactiveControl:
                 if (now - last_draw_s) < 0.28:
                     await asyncio.sleep(0.03)
                     continue
-                gaps = _detect_unbridged_gaps(rgb)
+                # Prioritize horizontal hazard-shield bars (falling ice warns ~3s ahead)
+                shields = _detect_shield_bars(rgb)
+                gaps = shields if shields else _detect_unbridged_gaps(rgb)
                 if not gaps:
                     await asyncio.sleep(0.04)
                     continue
-                # Draw the leftmost unbridged gap first (closest to the walker)
+                # Draw the leftmost unbridged gap (or active shield) first
                 gx0, gy0, gx1, gy1 = gaps[0]
                 mid_x = 0.5 * (gx0 + gx1)
-                if any(abs(mid_x - pmx) < 35.0 for _pt, pmx in recent_mid_xs):
+                cooldown_x = 35.0 if not shields else 22.0
+                if any(abs(mid_x - pmx) < cooldown_x for _pt, pmx in recent_mid_xs):
                     await asyncio.sleep(0.04)
                     continue
                 n_pts = 5
@@ -658,6 +722,7 @@ class ReactiveControl:
         last_ocr_s = 0.0
         last_status_s = 0.0
         status_open: bool | None = None
+        status_holding = False
         height_cm: int | None = None
         geom: dict[str, Any] | None = None
 
@@ -716,6 +781,14 @@ class ReactiveControl:
                         st_i = None
                 if st_i is not None and len(cs) - st_i >= 2:
                     runs.append((st_i + bx0, len(cs) - 1 + bx0))
+                # Merge split glyphs (e.g. faded "C" split into two strokes) within 8px
+                merged: list[tuple[int, int]] = []
+                for a, b in runs:
+                    if merged and a - merged[-1][1] <= 8:
+                        merged[-1] = (merged[-1][0], b)
+                    else:
+                        merged.append((a, b))
+                runs = merged
                 if len(runs) == 3:
                     ry_vals = np.where(dlet.any(axis=1))[0]
                     bin_y = bl_y0 + int(ry_vals.mean()) if len(ry_vals) else (by1 + py1) // 2
@@ -777,45 +850,54 @@ class ReactiveControl:
                         rules[cname] = m_let.group(1).upper()
             return lvl, rules
 
-        def _read_status(rgb: Any) -> tuple[bool | None, int | None]:
+        def _read_status(rgb: Any) -> tuple[bool | None, bool, int | None]:
             if ocr_inst is None or not getattr(ocr_inst, "available", False):
-                return None, None
+                return None, False, None
             h, w = rgb.shape[:2]
             scrop = rgb[int(h * 0.915) : int(h * 0.992), int(w * 0.70) : int(w * 0.99)]
             if scrop.size == 0:
-                return None, None
+                return None, False, None
             txt = ocr_inst.extract_text(_crop_jpeg(scrop)).lower()
-            is_open: bool | None = True if "open" in txt else (False if "closed" in txt else None)
+            holding = "holding" in txt
+            is_open: bool | None = True if "open" in txt else (False if ("closed" in txt or holding) else None)
             m_h = _re.search(r"height\s*(\d{1,3})", txt)
             h_cm = int(m_h.group(1)) if m_h else None
-            return is_open, h_cm
+            return is_open, holding, h_cm
 
         def _detect_items(rgb: Any, belt: tuple[int, int, int, int]) -> list[tuple[str, float, float, int, float]]:
+            import cv2
+
             bx0, by0, bx1, by1 = belt
             sx0 = bx0 + max(16, int((bx1 - bx0) * 0.13))
             sx1 = max(sx0 + 1, bx1 - 6)
-            sub = rgb[max(0, by0 - 2) : by1 + 2, sx0:sx1]
+            sy0 = max(0, by0 - 2)
+            sub = rgb[sy0 : by1 + 2, sx0:sx1]
             if sub.size == 0:
                 return []
             rr = sub[:, :, 0].astype(np.int16)
             gg = sub[:, :, 1].astype(np.int16)
             bb = sub[:, :, 2].astype(np.int16)
             luma = (rr + gg + bb).astype(np.float32) / 3.0
+            # Strict chromatic thresholds reject the cyan crosshair/robot-arm glare (b-g ~ 18 vs real blue ~ 88)
             masks = {
                 "red": (rr > 150) & ((rr - gg) > 60) & ((rr - bb) > 60),
-                "blue": (bb > 145) & ((bb - rr) > 55) & ((bb - gg) > 15),
+                "blue": (bb > 140) & ((bb - rr) > 65) & ((bb - gg) > 40),
                 "green": (gg > 130) & ((gg - rr) > 35) & ((gg - bb) > 30),
                 "yellow": (rr > 160) & (gg > 145) & (bb < 95),
             }
             out: list[tuple[str, float, float, int, float]] = []
             for cname, m in masks.items():
-                ys, xs = np.where(m)
-                if xs.size < 16:
-                    continue
-                cx = float(xs.mean()) + sx0
-                cy = float(ys.mean()) + max(0, by0 - 2)
-                lum = float(luma[ys, xs].mean())
-                out.append((cname, cx, cy, int(xs.size), lum))
+                num, lbl, stats, cents = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+                for idx in range(1, num):
+                    area = int(stats[idx, cv2.CC_STAT_AREA])
+                    cw = int(stats[idx, cv2.CC_STAT_WIDTH])
+                    ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
+                    if area < 24 or cw < 5 or ch < 5:
+                        continue
+                    cx = float(cents[idx, 0]) + sx0
+                    cy = float(cents[idx, 1]) + sy0
+                    lum = float(luma[lbl == idx].mean())
+                    out.append((cname, cx, cy, area, lum))
             out.sort(key=lambda it: it[1], reverse=True)
             return out
 
@@ -915,9 +997,10 @@ class ReactiveControl:
 
                 if (now - last_status_s) >= 0.40:
                     last_status_s = now
-                    so, hc = await asyncio.to_thread(_read_status, rgb)
+                    so, shold, hc = await asyncio.to_thread(_read_status, rgb)
                     if so is not None:
                         status_open = so
+                    status_holding = shold
                     if hc is not None:
                         height_cm = hc
 
@@ -963,20 +1046,23 @@ class ReactiveControl:
                 if self.interrupted():
                     break
 
-                # Descend with S while tracking the moving item until green lock or low height
+                # Descend with S while tracking the same moving item until green lock or low height
                 t_low0 = time.monotonic()
+                track_x = cx
                 await client.key(s_key, True)
                 s_down = True
                 try:
-                    while time.monotonic() - t_low0 < 1.35 and not self.interrupted():
+                    while time.monotonic() - t_low0 < 1.55 and not self.interrupted():
                         _consume_speech()
                         rgb2, _, _ = await self.capture_rgb()
                         if _crosshair_green(rgb2, geom["panel"]):
                             break
                         its2 = _detect_items(rgb2, geom["belt"])
-                        match2 = next((it for it in its2 if it[0] == cname), None)
-                        if match2 is not None:
-                            await _drag_topview(min(float(bx1 - 6), match2[1] + 5.0), belt_mid_y, steps=1)
+                        cands = [it for it in its2 if it[0] == cname and abs(it[1] - track_x) <= 45.0]
+                        if cands:
+                            match2 = min(cands, key=lambda it: abs(it[1] - track_x))
+                            track_x = match2[1]
+                            await _drag_topview(min(float(bx1 - 6), match2[1] + 4.0), belt_mid_y, steps=1)
                         await asyncio.sleep(0.05)
                 finally:
                     await client.key(s_key, False)
@@ -984,12 +1070,20 @@ class ReactiveControl:
                 if self.interrupted():
                     break
 
-                # Close gripper and lift cleanly above belt
+                # Close gripper and lift cleanly above belt, then confirm we actually grabbed an item
                 await self.actor._press_chord("space", hold_ms=30.0)
                 status_open = False
                 await _hold_key_s(w_key, 0.52)
                 if self.interrupted():
                     break
+                rgb_chk, _, _ = await self.capture_rgb()
+                so_chk, got_item, _hc_chk = await asyncio.to_thread(_read_status, rgb_chk)
+                status_holding = got_item
+                if so_chk is False and not got_item:
+                    # Confirmed empty closed grab: re-open and retry immediately instead of wasting a bin trip
+                    await self.actor._press_chord("space", hold_ms=25.0)
+                    status_open = True
+                    continue
 
                 # Wait briefly if a spoken hold/reroute instruction is pending
                 if await_override:
@@ -1602,8 +1696,8 @@ class ReactiveControl:
             if t.strip()
         ]
         orig_partial = getattr(self.source, "partial_interval_s", None)
-        if isinstance(orig_partial, (int, float)) and orig_partial > 0.22:
-            self.source.partial_interval_s = 0.22
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.14:
+            self.source.partial_interval_s = 0.14
 
         client = self.actor.client
         held = False
@@ -1692,21 +1786,28 @@ class ReactiveControl:
             if xs.size < 50:
                 return None
             cx_px = x0 + 0.5 * float(xs[0] + xs[-1])
-            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + 12.0
+            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + 38.0
             return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _measure_card_color(rgb: Any, nx: float, ny: float) -> Any:
+            """Sample the bright chromatic header band of a labeled card (never dark background or white body)."""
             h, w = rgb.shape[:2]
             px = int(round(nx * (w - 1) / 1000.0))
             py = int(round(ny * (h - 1) / 1000.0))
-            samples = []
-            for dx in (-95, 95):
-                sx = max(4, min(w - 5, px + dx))
-                sy = max(4, min(h - 5, py))
-                samples.append(rgb[sy - 4 : sy + 5, sx - 4 : sx + 5].reshape(-1, 3))
-            if not samples:
+            # Search upward from the white value body to hit the card's colored header stripe
+            y0 = max(int(h * 0.19), py - 78)
+            y1 = min(h - 2, py + 4)
+            x0 = max(4, px - 65)
+            x1 = min(w - 4, px + 65)
+            if y1 <= y0 or x1 <= x0:
                 return None
-            return np.median(np.concatenate(samples, axis=0), axis=0).astype(np.float32)
+            patch = rgb[y0:y1, x0:x1].astype(np.float32)
+            lum = patch.mean(axis=2)
+            sat = patch.max(axis=2) - patch.min(axis=2)
+            chrom = (lum > 115.0) & (sat > 22.0)
+            if int(np.count_nonzero(chrom)) < 25:
+                return None
+            return np.median(patch[chrom], axis=0).astype(np.float32)
 
         def _track_card_around_mask(rgb: Any, pred_x: float, pred_y: float, ref_col: Any) -> tuple[float, float] | None:
             """Locate a colored card horizontally even when a cursor-attached mask occludes its center."""
@@ -1715,8 +1816,9 @@ class ReactiveControl:
             h, w = rgb.shape[:2]
             px = int(round(pred_x * (w - 1) / 1000.0))
             py = int(round(pred_y * (h - 1) / 1000.0))
-            y0 = max(int(h * 0.19), py - 52)
-            y1 = min(h - 2, py + 52)
+            # Extend upward to capture the card header band even when pred_y sits on the white value body
+            y0 = max(int(h * 0.19), py - 78)
+            y1 = min(h - 2, py + 32)
             x0 = max(0, px - 260)
             x1 = min(w, px + 260)
             if y1 - y0 < 12 or x1 - x0 < 40:
@@ -1838,7 +1940,7 @@ class ReactiveControl:
                         if pt is None:
                             await asyncio.sleep(0.015)
                             continue
-                        card_rgb_ref = _measure_card_color(frame_rgb, pt[0], max(195.0, pt[1] - 42.0))
+                        card_rgb_ref = _measure_card_color(frame_rgb, pt[0], pt[1])
                         if card_rgb_ref is not None:
                             label_colors[lk] = card_rgb_ref
                     await asyncio.sleep(0.04)
@@ -1895,7 +1997,10 @@ class ReactiveControl:
                             ocr_in_flight = False
                             last_ocr_s = time.monotonic()
                         if pt is not None:
-                            card_rgb_ref = _measure_card_color(frame_rgb, pt[0], max(195.0, pt[1] - 42.0))
+                            new_col = _measure_card_color(frame_rgb, pt[0], pt[1])
+                            if new_col is not None:
+                                card_rgb_ref = new_col
+                                label_colors[active_label.casefold()] = new_col
                             cur_pt = pt
                             last_pt_t = time.monotonic()
                             lost = 0
