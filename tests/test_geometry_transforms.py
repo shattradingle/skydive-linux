@@ -273,7 +273,7 @@ async def test_live_sway_geometry_matrix():
                         if abs(rx_frac - 0.25) < 0.05 and abs(ry_frac - 0.75) < 0.05:
                             return last
                 await asyncio.sleep(0.15)
-            raise AssertionError(f"Red hitbox not found upright at (25%,75%) for {expect_w}x{expect_h}: last={last}")
+            raise AssertionError(f"Red hitbox not found upright at (25%,75%) for {expect_w}x{expect_h}: last={last[1:] if last else None}")
 
         configs = [
             {

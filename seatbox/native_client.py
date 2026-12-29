@@ -26,11 +26,11 @@ _SYSTEM_WL_BINS = (Path("/usr/local/bin/seatbox_wl"), Path("/usr/bin/seatbox_wl"
 _log = logging.getLogger(__name__)
 
 
-def find_wl_binary(binary_path: str | Path | None = None) -> tuple[Path, str]:
+def find_wl_binary(binary_path: str | Path | None = None, *, env: dict[str, str] | None = None) -> tuple[Path, str]:
     """Resolve the native `seatbox_wl` helper binary with deterministic precedence."""
     if binary_path is not None:
         return Path(binary_path), "explicit"
-    env_val = os.environ.get("SEATBOX_WL_BIN", "").strip()
+    env_val = (env if env is not None else os.environ).get("SEATBOX_WL_BIN", "").strip()
     if env_val:
         return Path(env_val), "env"
     if DEFAULT_WL_BIN.exists():
@@ -96,12 +96,13 @@ class NativeWaylandClient:
     """Persistent async bridge to the native C `seatbox_wl` process."""
 
     def __init__(self, binary_path: str | Path | None = None, *, env: dict[str, str] | None = None) -> None:
-        resolved, source = find_wl_binary(binary_path)
+        resolved, source = find_wl_binary(binary_path, env=env)
         self.binary_path = resolved
         self.binary_source = source
         self.env: dict[str, str] | None = dict(env) if env is not None else None
         self.proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._lifecycle = asyncio.Lock()
         self.width: int = 1920
         self.height: int = 1080
         self.buf_width: int = 1920
@@ -209,6 +210,10 @@ class NativeWaylandClient:
         return True, ""
 
     async def start(self) -> dict[str, Any]:
+        async with self._lifecycle:
+            return await self._start()
+
+    async def _start(self) -> dict[str, Any]:
         if self.proc and self.proc.returncode is None:
             return await self.ping()
         if not self.binary_path.exists():
@@ -231,7 +236,11 @@ class NativeWaylandClient:
         )
         if self.proc.stderr is not None:
             self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
-        info = await self.ping()
+        try:
+            info = await self.ping()
+        except BaseException:
+            await self._abort_proc()
+            raise
         self._apply_geometry_header(info, initial=True)
         self.has_screencopy = bool(info.get("has_screencopy"))
         self.has_pointer = bool(info.get("has_pointer"))
@@ -239,29 +248,33 @@ class NativeWaylandClient:
         return info
 
     async def close(self) -> None:
-        if self.proc and self.proc.returncode is None:
+        async with self._lifecycle:
+            proc = self.proc
             try:
-                await self._cmd("QUIT")
-            except (OSError, RuntimeError, ValueError) as exc:
-                _log.debug("QUIT failed during close: %s", exc)
-            try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=1.0)
-            except (OSError, TimeoutError) as exc:
-                _log.debug("terminate/wait failed during close, killing: %s", exc)
-                self.proc.kill()
-        await self._stop_stderr_drain()
-        self.proc = None
+                if proc and proc.returncode is None:
+                    with contextlib.suppress(OSError, RuntimeError, ValueError, TimeoutError):
+                        await self._cmd("QUIT")
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+            finally:
+                # Cancellation can also arrive while waiting for a capture to release the lock.
+                await self._abort_proc()
 
     async def _abort_proc(self) -> None:
         proc = self.proc
-        self.proc = None
         if proc and proc.returncode is None:
+            # Let the native helper release held keys and buttons before escalating.
             with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(OSError, TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
-        await self._stop_stderr_drain()
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+            except TimeoutError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        if self.proc is proc:
+            self.proc = None
+            await self._stop_stderr_drain()
 
     async def restart(self) -> dict[str, Any]:
         """Cleanly close and restart seatbox_wl, notifying listeners to retire stale frames."""
@@ -271,15 +284,26 @@ class NativeWaylandClient:
             self.on_restart()
         return info
 
+    @staticmethod
+    def _wire_line(line: str) -> bytes:
+        data = line.encode("utf-8")
+        if not data or len(data) > 510 or any(c in data for c in (b"\n", b"\r", b"\x00")):
+            raise ValueError("invalid_native_command")
+        return data + b"\n"
+
     async def _cmd(self, line: str) -> dict[str, Any]:
         async with self._lock:
-            if not self.proc or self.proc.returncode is not None:
+            proc = self.proc
+            if not proc or proc.returncode is not None:
                 raise RuntimeError("seatbox_wl process is not running")
-            assert self.proc.stdin and self.proc.stdout
+            assert proc.stdin and proc.stdout
             try:
-                self.proc.stdin.write((line + "\n").encode("utf-8"))
-                await asyncio.wait_for(self.proc.stdin.drain(), timeout=self.cmd_timeout_s)
-                raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=self.cmd_timeout_s)
+                proc.stdin.write(self._wire_line(line))
+                await asyncio.wait_for(proc.stdin.drain(), timeout=self.cmd_timeout_s)
+                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.cmd_timeout_s)
+            except asyncio.CancelledError:
+                await self._abort_proc()
+                raise
             except TimeoutError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"seatbox_wl command timeout (stalled): {line.split()[0]}") from exc
@@ -321,14 +345,15 @@ class NativeWaylandClient:
         req_quality: int = 75,
     ) -> FrameMeta:
         async with self._lock:
-            if not self.proc or self.proc.returncode is not None:
+            proc = self.proc
+            if not proc or proc.returncode is not None:
                 raise RuntimeError("seatbox_wl process is not running")
-            assert self.proc.stdin and self.proc.stdout
+            assert proc.stdin and proc.stdout
             t_mono = monotonic_ms()
             try:
-                self.proc.stdin.write((cmd + "\n").encode("utf-8"))
-                await asyncio.wait_for(self.proc.stdin.drain(), timeout=self.capture_timeout_s)
-                raw_hdr = await asyncio.wait_for(self.proc.stdout.readline(), timeout=self.capture_timeout_s)
+                proc.stdin.write(self._wire_line(cmd))
+                await asyncio.wait_for(proc.stdin.drain(), timeout=self.capture_timeout_s)
+                raw_hdr = await asyncio.wait_for(proc.stdout.readline(), timeout=self.capture_timeout_s)
                 if not raw_hdr:
                     await self._abort_proc()
                     raise RuntimeError(f"seatbox_wl closed stdout during {label}")
@@ -338,11 +363,14 @@ class NativeWaylandClient:
                 nbytes = int(hdr["bytes"])
                 if nbytes > 0:
                     jpg = await asyncio.wait_for(
-                        self.proc.stdout.readexactly(nbytes),
+                        proc.stdout.readexactly(nbytes),
                         timeout=self.capture_timeout_s,
                     )
                 else:
                     jpg = b""
+            except asyncio.CancelledError:
+                await self._abort_proc()
+                raise
             except TimeoutError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"seatbox_wl {label} timeout (stalled)") from exc
@@ -358,6 +386,15 @@ class NativeWaylandClient:
             diff_bbox = tuple(int(v) for v in raw_bbox) if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else None
             raw_lbbox = hdr.get("logical_bbox")
             logical_diff_bbox = tuple(int(v) for v in raw_lbbox) if isinstance(raw_lbbox, list) and len(raw_lbbox) == 4 else None
+            if "rx" in hdr and logical_diff_bbox is None:
+                # Older daemons only report the requested origin and actual JPEG size.
+                x = max(0, min(self.width - 1, int(hdr["rx"])))
+                y = max(0, min(self.height - 1, int(hdr["ry"])))
+                logical_diff_bbox = (
+                    x, y,
+                    min(self.width - x, max(1, round(hdr["w"] * self.width / hdr["src_w"]))),
+                    min(self.height - y, max(1, round(hdr["h"] * self.height / hdr["src_h"]))),
+                )
             return FrameMeta(
                 frame_id=frame_id,
                 generation=effective_gen,
@@ -464,6 +501,8 @@ class NativeWaylandClient:
             raise RuntimeError(f"REL failed: {res}")
 
     async def button(self, name: str, down: bool) -> None:
+        if not name or any(c.isspace() for c in name):
+            raise ValueError("invalid_button_name")
         res = await self._cmd(f"BTN {name} {1 if down else 0}")
         if not res.get("ok"):
             raise RuntimeError(f"BTN failed: {res}")

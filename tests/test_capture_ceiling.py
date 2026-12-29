@@ -18,31 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HAS_SWAY = bool(shutil.which("sway") and shutil.which("swaymsg") and shutil.which("dbus-run-session"))
 
 
-def _build_asan_binary(out_bin: Path) -> Path:
-    native_dir = REPO_ROOT / "native"
-    cmd = [
-        "cc", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-        f"-I{native_dir}",
-        str(native_dir / "seatbox_wl.c"),
-        str(native_dir / "gen/wlr-screencopy-unstable-v1-protocol.c"),
-        str(native_dir / "gen/wlr-virtual-pointer-unstable-v1-protocol.c"),
-        str(native_dir / "gen/virtual-keyboard-unstable-v1-protocol.c"),
-        str(native_dir / "gen/xdg-output-unstable-v1-protocol.c"),
-        "-lwayland-client", "-lxkbcommon", "-lturbojpeg", "-lm",
-        "-o", str(out_bin),
-    ]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    assert r.returncode == 0, f"ASan build failed:\n{r.stderr}"
-    return out_bin
-
-
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_SWAY, reason="sway/swaymsg not installed")
 @pytest.mark.asyncio
-async def test_capture_ceiling_asan_500_frames_with_resizes_and_ring_fast_reads(tmp_path: Path):
+async def test_capture_ceiling_asan_500_frames_with_resizes_and_ring_fast_reads(native_asan: Path):
     """500-frame ASan+UBSan soak across CAP (1:1 & 3:2), CAP_REGION, CAP_DIFF + 10 live resizes: 0 errors, ~0ms ring reads."""
-    asan_bin = _build_asan_binary(tmp_path / "seatbox_wl_asan")
+    asan_bin = native_asan
     mgr = SeatManager()
     seat_id = f"cap-ceil-{os.getpid()}"
     try:

@@ -277,16 +277,30 @@ def test_held_key_and_button_array_clamping_and_dedup():
 
         assert _send("PING")["ok"] is True
 
+        for invalid in (
+            "KEY 4294967326 1", "KEY 30 1 trailing", "KEY 30 -1", "KEY -1 0",
+            "MODS 4294967296", "MOVE 2147483648 0", "REL 1e999 0", "SCROLL 0 1 extra",
+            "BTN left 4294967297", "BTN left 1\x00suffix", " " * 511 + "KEY 30 1",
+            "CAP_REGION 0 0 99999999999999999999999 1", "CAP nan",
+        ):
+            assert not _send(invalid)["ok"], invalid
+        assert _send("PING")["ok"], "Each malformed command must consume exactly one line"
+        released = _send("RELEASE_ALL")
+        assert not released["keys_released"] and not released["buttons_released"] and not released["mods_cleared"]
+
         # Send 40 distinct key-down events (exceeding MAX_HELD_KEYS=32) + duplicates
         for code in range(2, 42):
-            assert _send(f"KEY {code} 1")["ok"] is True
+            assert _send(f"KEY {code} 1")["ok"] is (code < 34)
         for dup in (2, 3, 10, 30, 30):
             assert _send(f"KEY {dup} 1")["ok"] is True
 
         # Send 20 distinct button-down codes (exceeding MAX_HELD_BTNS=16) + duplicates
         for bcode in range(272, 292):
-            assert _send(f"BTN {bcode} 1")["ok"] is True
+            assert _send(f"BTN {bcode} 1")["ok"] is (bcode < 288)
         assert _send("BTN left 1")["ok"] is True  # duplicate of 272 (BTN_LEFT)
+        # Release one of each at capacity, then refill using previously refused codes.
+        assert _send("KEY 2 0")["ok"] and _send("KEY 34 1")["ok"]
+        assert _send("BTN left 0")["ok"] and _send("BTN 288 1")["ok"]
         assert _send("MODS 5 0 0 0")["ok"] is True
 
         rel = _send("RELEASE_ALL")
