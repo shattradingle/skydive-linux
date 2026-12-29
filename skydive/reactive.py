@@ -16,6 +16,7 @@ from .speech_control import addressed_stop
 KINDS = frozenset({
     "draw_path",
     "draw_paths",
+    "bridge_gaps",
     "hold_and_track",
     "watch_trigger",
     "watch_cue_bars",
@@ -216,7 +217,7 @@ class ReactiveControl:
             step = self.step
             if not math.isfinite(float(step.track_timeout_ms)):
                 raise ValueError("track_timeout_ms must be finite")
-            action = "drag" if step.kind in {"draw_path", "draw_paths", "hold_and_track"} else "key"
+            action = "drag" if step.kind in {"draw_path", "draw_paths", "bridge_gaps", "hold_and_track"} else "key"
             texts = [
                 step.target,
                 str(getattr(step, "reacquire_label", "") or ""),
@@ -473,6 +474,141 @@ class ReactiveControl:
             self.result.metrics["strokes"] = drawn
         finally:
             self.step.points = orig_points
+
+    async def bridge_gaps(self) -> None:
+        """60 FPS visual-servo bridge builder for scrolling platformers with open gaps.
+
+        Detects solid bright cool-toned lower-playfield platform columns vs dark open gaps,
+        traces upward from the lower body to find each bank's exact flat top lip (immune to
+        previously drawn strokes, airborne objects, or steep arcs), and draws a single flat
+        low-ink line (or gentle straight ramp when bank heights differ) across every unbridged
+        gap that has both left and right banks visible.
+        """
+        import numpy as np
+
+        step = self.step
+        client = self.actor.client
+        max_strokes = max(1, min(120, int(step.repeat or 40)))
+        frames = drawn = 0
+        last_draw_s = 0.0
+        # Keep short per-gap cooldown so compositor renders each new bridge before re-checking
+        recent_mid_xs: deque[tuple[float, float]] = deque(maxlen=16)
+
+        def _detect_unbridged_gaps(rgb: Any) -> list[tuple[float, float, float, float]]:
+            h, w = rgb.shape[:2]
+            if h < 120 or w < 200:
+                return []
+            r = rgb[:, :, 0].astype(np.int16)
+            g = rgb[:, :, 1].astype(np.int16)
+            b = rgb[:, :, 2].astype(np.int16)
+            # Solid lower platform fill (strictly below bridges, sprites, and floating pickups)
+            ice_fill = (b > 175) & (g > 155) & ((b - r) > 25) & (r < 210)
+            y_lo, y_hi = int(h * 0.74), int(h * 0.88)
+            col_ice = ice_fill[y_lo:y_hi, :].mean(axis=0) > 0.50
+            min_plat_w = max(14, int(round(w * 0.02)))
+            runs: list[tuple[int, int]] = []
+            st: int | None = None
+            for x in range(w):
+                if col_ice[x] and st is None:
+                    st = x
+                elif not col_ice[x] and st is not None:
+                    if x - st >= min_plat_w:
+                        runs.append((st, x - 1))
+                    st = None
+            if st is not None and w - st >= min_plat_w:
+                runs.append((st, w - 1))
+            if len(runs) < 2:
+                return []
+            scan_y0 = int(h * 0.45)
+            plats: list[tuple[int, int, int]] = []
+            for sx0, sx1 in runs:
+                pad = min(6, (sx1 - sx0) // 4)
+                mx0, mx1 = sx0 + pad, sx1 - pad
+                if mx1 <= mx0:
+                    continue
+                solid_row = (
+                    (b[scan_y0 : y_lo + 4, mx0:mx1] > 200) & (g[scan_y0 : y_lo + 4, mx0:mx1] > 185)
+                ).mean(axis=1) > 0.55
+                top_y = y_lo
+                for off_y in range(len(solid_row) - 1, -1, -1):
+                    if solid_row[off_y]:
+                        top_y = scan_y0 + off_y
+                    elif off_y < len(solid_row) - 2 and not solid_row[max(0, off_y - 1)]:
+                        break
+                plats.append((sx0, sx1, top_y))
+
+            min_gap_w = max(16, int(round(w * 0.02)))
+            max_gap_w = int(round(w * 0.48))
+            gaps: list[tuple[float, float, float, float]] = []
+            for (_a0, a1, ay), (b0, _b1, by) in zip(plats, plats[1:]):
+                gw = b0 - a1
+                if gw < min_gap_w or gw > max_gap_w:
+                    continue
+                # Check if a bright stroke already spans the gap near bank height
+                gy0 = max(0, min(ay, by) - max(18, int(h * 0.05)))
+                gy1 = min(h, max(ay, by) + max(10, int(h * 0.025)))
+                gp = rgb[gy0:gy1, a1 + 2 : b0 - 2]
+                if gp.size:
+                    st_m = (gp[:, :, 0] > 195) & (gp[:, :, 1] > 220) & (gp[:, :, 2] > 235)
+                    if float(st_m.any(axis=0).mean()) >= 0.58:
+                        continue
+                # Overlap slightly onto both banks so walker never falls into seam
+                ov = max(8, int(round(w * 0.012)))
+                x_start = max(10.0, float(a1 - ov)) * 1000.0 / max(1, w - 1)
+                x_end = min(float(w - 10), float(b0 + ov)) * 1000.0 / max(1, w - 1)
+                y_start = float(max(20, ay - 1)) * 1000.0 / max(1, h - 1)
+                y_end = float(max(20, by - 1)) * 1000.0 / max(1, h - 1)
+                gaps.append((x_start, y_start, x_end, y_end))
+            return gaps
+
+        try:
+            while time.monotonic() < self.deadline and not self.interrupted():
+                rgb, _, _ = await self.capture_rgb()
+                now = time.monotonic()
+                frames += 1
+                while recent_mid_xs and (now - recent_mid_xs[0][0]) > 1.2:
+                    recent_mid_xs.popleft()
+                if (now - last_draw_s) < 0.28:
+                    await asyncio.sleep(0.03)
+                    continue
+                gaps = _detect_unbridged_gaps(rgb)
+                if not gaps:
+                    await asyncio.sleep(0.04)
+                    continue
+                # Draw the leftmost unbridged gap first (closest to the walker)
+                gx0, gy0, gx1, gy1 = gaps[0]
+                mid_x = 0.5 * (gx0 + gx1)
+                if any(abs(mid_x - pmx) < 35.0 for _pt, pmx in recent_mid_xs):
+                    await asyncio.sleep(0.04)
+                    continue
+                n_pts = 5
+                pts = [
+                    self.actor._norm_to_screen(
+                        (gx0 + (gx1 - gx0) * i / (n_pts - 1), gy0 + (gy1 - gy0) * i / (n_pts - 1)),
+                        self.region,
+                    )
+                    for i in range(n_pts)
+                ]
+                await self.move(pts[0])
+                await client.button("left", True)
+                try:
+                    for p in pts[1:]:
+                        if self.interrupted():
+                            break
+                        await self.move(p)
+                        await asyncio.sleep(0.022)
+                finally:
+                    await client.button("left", False)
+                drawn += 1
+                last_draw_s = time.monotonic()
+                recent_mid_xs.append((last_draw_s, mid_x))
+                if drawn >= max_strokes:
+                    break
+        finally:
+            await client.button("left", False)
+            self.result.metrics.update(frames=frames, bridges=drawn)
+        if not drawn and self.result.status == "ok":
+            self.result.status = "timeout"
 
     async def rhythm_lanes(self) -> None:
         """High-FPS multi-lane visual arrival & key-highlight echo controller.
@@ -1080,9 +1216,14 @@ class ReactiveControl:
             for tgt in targets:
                 tl = tgt.casefold()
                 cand_phrases = [tl]
-                first_w = tl.split()[0] if tl.split() else ""
-                if len(first_w) >= 5 and first_w not in cand_phrases:
-                    cand_phrases.append(first_w)
+                parts_w = tl.split()
+                if parts_w:
+                    first_w = parts_w[0]
+                    last_w = parts_w[-1]
+                    if len(first_w) >= 5 and first_w not in cand_phrases:
+                        cand_phrases.append(first_w)
+                    if len(last_w) >= 5 and last_w not in cand_phrases:
+                        cand_phrases.append(last_w)
                 for ph in cand_phrases:
                     pos = low.rfind(ph)
                     if pos > best_pos:

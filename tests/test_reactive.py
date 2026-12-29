@@ -362,3 +362,26 @@ async def test_watch_cue_bars_two_phase_warm_to_cyan_onset():
     assert res.ok
     # Key '3' = evdev 4
     assert seat.keys == [(4, True), (4, False)]
+
+
+async def test_bridge_gaps_draws_flat_bridge_across_unbridged_gap():
+    im = Image.new("RGB", (640, 400), (22, 24, 52))
+    dr = ImageDraw.Draw(im)
+    # Two bright cool-toned ice platforms with an open dark gap x=220..360
+    dr.rectangle((20, 285, 220, 390), fill=(115, 195, 235))
+    dr.rectangle((20, 280, 220, 290), fill=(235, 245, 255))
+    dr.rectangle((360, 285, 620, 390), fill=(115, 195, 235))
+    dr.rectangle((360, 280, 620, 290), fill=(235, 245, 255))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    frame = SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+    seat = Seat(frame, frame)
+    seat.width, seat.height = 640, 400
+    step = ActorStep("bridge_gaps", repeat=1, track_timeout_ms=1000)
+    res = await FastActor(seat).run_chunk([step])
+    assert res.ok
+    assert res.steps[0].detail.get("bridges") == 1
+    assert seat.moves[0][0] < 220
+    assert seat.moves[-1][0] > 360
+    assert abs(seat.moves[0][1] - 280) <= 12
+    assert abs(seat.moves[-1][1] - 280) <= 12
