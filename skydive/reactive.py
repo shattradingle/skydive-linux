@@ -843,45 +843,30 @@ class ReactiveControl:
                     runs.append((x_off + st_i, x_off + end))
             return runs
 
-        def _make_pair_jpeg(rgb_a: Any, rgb_b: Any) -> bytes:
-            # 3-panel strip: [Earlier, Now, MotionHighlight] with top chrome cropped so moving silhouettes pop.
-            h_p = rgb_a.shape[0]
+        def _make_cue_jpeg(rgb_now: Any) -> bytes:
+            # Single crisp frame with top app chrome cropped so subtle anticipation cues remain razor-sharp.
+            h_p = rgb_now.shape[0]
             y_crop = int(h_p * 0.14)
-            crop_a = rgb_a[y_crop:]
-            crop_b = rgb_b[y_crop:]
-            im_a = Image.fromarray(crop_a, mode="RGB").resize((420, 228), Image.Resampling.BILINEAR)
-            im_b = Image.fromarray(crop_b, mode="RGB").resize((420, 228), Image.Resampling.BILINEAR)
-            arr_a = np.asarray(im_a, dtype=np.int16)
-            arr_b = np.asarray(im_b, dtype=np.int16)
-            diff_m = np.max(np.abs(arr_b - arr_a), axis=2) > 22
-            # Dim static background, glow changed silhouettes bright magenta
-            hi = (arr_b // 2).astype(np.uint8)
-            hi[diff_m, 0] = 255
-            hi[diff_m, 1] = 45
-            hi[diff_m, 2] = 220
-            im_d = Image.fromarray(hi, mode="RGB")
-            canvas = Image.new("RGB", (1260, 228))
-            canvas.paste(im_a, (0, 0))
-            canvas.paste(im_b, (420, 0))
-            canvas.paste(im_d, (840, 0))
+            im_b = Image.fromarray(rgb_now[y_crop:], mode="RGB").resize((768, 412), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
-            canvas.save(buf, format="JPEG", quality=74)
+            im_b.save(buf, format="JPEG", quality=76)
             raw_j = buf.getvalue()
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
 
-        async def _classify_cue(entry: dict[str, Any], rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
+        async def _classify_cue(entry: dict[str, Any], _rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
             excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
             prompt = (
                 f"Instructions:\n{goal_hint}\n\n"
-                f"Three panels show the same countdown event: Left=Earlier, Middle=Now, Right=MotionHighlight "
-                f"(bright MAGENTA marks the exact moving object/animation change between Earlier and Now). "
-                f"Look at the MAGENTA silhouette/motion in the Right panel, match it to the numbered action buttons "
-                f"at the bottom of the Middle panel, and pick the single key from {valid_keys}.{excl} "
+                f"This scene shows animated visual anticipation cues preparing an event right BEFORE its countdown triggers. "
+                f"Look closely for ALL active cue indicators (directional chevrons/arrows, emitted wave/speech lines, "
+                f"falling/tilting/approaching objects, ringing/vibration arcs, splash/ripple marks, or active glowing silhouettes). "
+                f"Ignore static background scenery and the top countdown progress bar.{excl} "
+                f"Match the preparing visual cue to the numbered action buttons at the bottom of the screen. "
                 f'Return ONLY JSON: {{"seen": "<4-6 words>", "key": "<one of {valid_keys} or none>"}}'
             )
             try:
-                jpeg = await asyncio.to_thread(_make_pair_jpeg, rgb_a, rgb_b)
+                jpeg = await asyncio.to_thread(_make_cue_jpeg, rgb_b)
                 ans = await clf(jpeg, prompt)
                 k = str((ans or {}).get("key") or "").strip().lower()
                 if k in valid_set:
