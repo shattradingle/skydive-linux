@@ -1029,7 +1029,7 @@ class ReactiveControl:
 
         last_drag_xy: list[int | None] = [None, None]
 
-        async def _drag_topview(tx: float, ty: float, steps: int = 5) -> None:
+        async def _drag_topview(tx: float, ty: float, steps: int = 5, dwell_s: float = 0.025) -> None:
             pt_end = (int(round(tx)), int(round(ty)))
             h_s = int(getattr(client, "height", 800) or 800)
             w_s = int(getattr(client, "width", 1280) or 1280)
@@ -1059,7 +1059,8 @@ class ReactiveControl:
                     my = int(round(y_prev + (sy - y_prev) * u))
                     await asyncio.sleep(0.016)
                     await self.move((mx, my))
-                await asyncio.sleep(0.025)
+                if dwell_s > 0.0:
+                    await self.delay(dwell_s)
             finally:
                 await client.button("left", False)
             last_drag_xy[0], last_drag_xy[1] = sx, sy
@@ -1146,20 +1147,25 @@ class ReactiveControl:
                     status_open = True
                     await asyncio.sleep(0.06)
 
-                # Approach with belt-velocity lead along belt direction
+                # Approach with belt-velocity lead along belt direction and let IK settle over target
                 lead_px = min(28.0, est_vx_px_s * 0.55 + 10.0)
                 tx = min(float(bx1 - 6), cx + lead_px)
-                await _drag_topview(tx, belt_mid_y, steps=2)
+                await _drag_topview(tx, belt_mid_y, steps=6, dwell_s=0.14)
                 if self.interrupted():
                     break
 
-                # Descend with S while tracking the same moving item until green lock or low height
+                # Descend with S while holding the top-view pointer continuously on the moving item until green lock
                 t_low0 = time.monotonic()
                 track_x = cx
+                px0_p, py0_p, px1_p, py1_p = geom["panel"]
+                cur_dx = int(round(max(px0_p + 4, min(px1_p - 4, tx))))
+                cur_dy = int(round(max(py0_p + 4, min(py1_p - 4, belt_mid_y))))
+                await self.move((cur_dx, cur_dy))
+                await client.button("left", True)
                 await client.key(s_key, True)
                 s_down = True
                 try:
-                    while time.monotonic() - t_low0 < 1.75 and not self.interrupted():
+                    while time.monotonic() - t_low0 < 2.25 and not self.interrupted():
                         _consume_speech()
                         rgb2, _, _ = await self.capture_rgb()
                         if _crosshair_green(rgb2, geom["panel"]):
@@ -1170,20 +1176,26 @@ class ReactiveControl:
                             match2 = min(cands, key=lambda it: abs(it[1] - track_x))
                             track_x = match2[1]
                             desc_lead = min(22.0, est_vx_px_s * 0.35 + 10.0)
-                            await _drag_topview(min(float(bx1 - 6), match2[1] + desc_lead), belt_mid_y, steps=1)
+                            ntx = int(round(max(px0_p + 4, min(px1_p - 4, min(float(bx1 - 6), match2[1] + desc_lead)))))
+                            if abs(ntx - cur_dx) >= 3:
+                                cur_dx = ntx
+                                await self.move((cur_dx, cur_dy))
                         await asyncio.sleep(0.045)
                 finally:
                     await client.key(s_key, False)
                     s_down = False
+                    await client.button("left", False)
+                last_drag_xy[0], last_drag_xy[1] = cur_dx, cur_dy
                 if self.interrupted():
                     break
 
                 # Close gripper and lift cleanly above belt, then confirm we actually grabbed an item
                 await self.actor._press_chord("space", hold_ms=30.0)
                 status_open = False
-                await _hold_key_s(w_key, 0.52)
+                await _hold_key_s(w_key, 0.58)
                 if self.interrupted():
                     break
+                await asyncio.sleep(0.06)
                 rgb_chk, _, _ = await self.capture_rgb()
                 so_chk, got_item, _hc_chk = await asyncio.to_thread(_read_status, rgb_chk)
                 status_holding = got_item
@@ -1207,12 +1219,14 @@ class ReactiveControl:
                     flash_first_color = None
                 bin_xy = geom["bins"].get(dest_lbl) or geom["bins"].get("B")
                 if bin_xy is not None:
-                    await _drag_topview(float(bin_xy[0]), float(bin_xy[1]), steps=3)
-                    await _hold_key_s(s_key, 0.30)
-                    await self.actor._press_chord("space", hold_ms=30.0)
+                    # Hold pointer over destination bin long enough for MuJoCo IK arm to finish traveling from belt
+                    await _drag_topview(float(bin_xy[0]), float(bin_xy[1]), steps=12, dwell_s=1.05)
+                    await _hold_key_s(s_key, 0.35)
+                    await self.actor._press_chord("space", hold_ms=35.0)
                     status_open = True
                     drops += 1
-                    await _hold_key_s(w_key, 0.45)
+                    await asyncio.sleep(0.08)
+                    await _hold_key_s(w_key, 0.52)
                 if drops >= max_drops:
                     break
         finally:
@@ -1656,7 +1670,7 @@ class ReactiveControl:
                 f"Look closely for ALL active cue indicators (directional chevrons/arrows, emitted wave/speech lines, "
                 f"falling/tilting/approaching objects, ringing/vibration arcs, splash/ripple marks, or active glowing silhouettes). "
                 f"Ignore static background scenery and the top countdown progress bar.{excl} "
-                f"Match the preparing visual cue to the numbered action buttons at the bottom of the screen. "
+                f"Read the exact text label on every numbered button at the bottom and match the event/sound about to happen when this cue completes. "
                 f'Return ONLY JSON: {{"seen": "<4-6 words>", "key": "<one of {valid_keys} or none>"}}'
             )
             try:
@@ -1698,6 +1712,18 @@ class ReactiveControl:
                 b_c = band[:, :, 2].astype(np.int16)
                 warm = (r_c > 185) & (g_c > 145) & (b_c < 165) & ((r_c - b_c) > 45)
                 cyan = (g_c > 180) & (b_c > 160) & (r_c < 175) & ((g_c - r_c) > 30)
+                # Reject full-screen warm/amber transition overlays (e.g. countdown leader cards)
+                if np.any(warm):
+                    ya_bg = max(0, y0 - 40)
+                    yb_bg = max(ya_bg + 1, y0 - 8)
+                    bg_strip = rgb[ya_bg:yb_bg, x0:x1]
+                    if bg_strip.size:
+                        br_c = bg_strip[:, :, 0].astype(np.int16)
+                        bg_c = bg_strip[:, :, 1].astype(np.int16)
+                        bb_c = bg_strip[:, :, 2].astype(np.int16)
+                        bg_warm = (br_c > 155) & (bg_c > 125) & (bb_c < 150) & ((br_c - bb_c) > 35)
+                        if float(np.mean(bg_warm)) > 0.35:
+                            warm = np.zeros_like(warm, dtype=bool)
                 warm_runs = _find_h_runs(warm, x0, min_w=10)
                 cyan_runs = _find_h_runs(cyan, x0, min_w=16)
                 warm_cnt = len(warm_runs)
@@ -1720,16 +1746,16 @@ class ReactiveControl:
                 if warm_cnt > 0 and ready_queue:
                     ready_queue[-1]["peak_w"] = max(ready_queue[-1]["peak_w"], max_warm_w)
 
-                # Launch async 2-frame motion classification ~0.26s into warm bar (earlier finish -> <16ms onset fire!)
+                # Launch async classification early (~0.18s into warm bar) so the result lands BEFORE cyan onset!
                 for entry in list(ready_queue):
                     shrinking_fast = warm_cnt > 0 and entry["peak_w"] >= 60 and max_warm_w < entry["peak_w"] * 0.85
                     elapsed_w = now - entry["started"]
-                    if not entry["launched"] and (elapsed_w >= 0.42 or shrinking_fast or (elapsed_w >= 0.26 and entry.get("rgb_start") is not None)):
-                        if elapsed_w < 0.42 and not shrinking_fast:
+                    if not entry["launched"] and (elapsed_w >= 0.32 or shrinking_fast or (elapsed_w >= 0.18 and entry.get("rgb_start") is not None)):
+                        if elapsed_w < 0.32 and not shrinking_fast:
                             # Check if clear scene motion is already visible between start and now
                             ha = entry["rgb_start"].shape[0]
                             diff_mean = float(np.mean(np.abs(rgb[int(ha*0.24):int(ha*0.72), ::4].astype(np.int16) - entry["rgb_start"][int(ha*0.24):int(ha*0.72), ::4].astype(np.int16))))
-                            if diff_mean < 1.8:
+                            if diff_mean < 1.5:
                                 continue
                         entry["launched"] = True
                         excl = [e["key"] for e in ready_queue if e is not entry and e.get("key")]
@@ -1789,18 +1815,18 @@ class ReactiveControl:
                 prev_cyan_count = cyan_cnt
                 prev_cyan_centers = cyan_centers
 
-                # Fire any cyan-triggered entries whose classification is ready (within 0.95s active window)
+                # Fire any cyan-triggered entries whose classification is ready (within 1.25s active window)
                 still_waiting: deque[tuple[float, dict[str, Any]]] = deque()
                 while awaiting_fire:
                     onset_s, ent = awaiting_fire.popleft()
                     if ent["done"].is_set():
                         chosen = ent.get("key")
-                        if chosen and chosen in valid_set and (now - onset_s) <= 1.05:
+                        if chosen and chosen in valid_set and (now - onset_s) <= 1.25:
                             await self.actor._press_chord(chosen, hold_ms=16.0)
                             hits += 1
                             if hits >= max_hits:
                                 break
-                    elif (now - onset_s) <= 0.95:
+                    elif (now - onset_s) <= 1.15:
                         still_waiting.append((onset_s, ent))
                 awaiting_fire = still_waiting
                 if hits >= max_hits:
@@ -1931,7 +1957,8 @@ class ReactiveControl:
             if xs.size < 50:
                 return None
             cx_px = x0 + 0.5 * float(xs[0] + xs[-1])
-            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + 38.0
+            card_h = float(best_y1 - best_y0)
+            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + min(14.0, max(6.0, 0.10 * card_h))
             return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _measure_card_color(rgb: Any, nx: float, ny: float) -> Any:
@@ -1997,8 +2024,11 @@ class ReactiveControl:
                 return None
             cx_px = x0 + 0.5 * float(bx0 + bx1)
             ys = np.nonzero(match[:, bx0 : bx1 + 1].sum(axis=1) >= 10)[0]
-            # Add +38px header-to-body offset (same as _find_card_by_color) so mask stays centered on value body
-            cy_px = (y0 + 0.5 * (float(ys[0]) + float(ys[-1])) + 38.0) if ys.size else float(py)
+            if ys.size:
+                card_h = float(ys[-1] - ys[0])
+                cy_px = y0 + 0.5 * (float(ys[0]) + float(ys[-1])) + min(14.0, max(6.0, 0.10 * card_h))
+            else:
+                cy_px = float(py)
             return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _locate_label_field(rgb: Any, label: str) -> tuple[float, float] | None:
@@ -2019,12 +2049,18 @@ class ReactiveControl:
                 nx, ny = hit2.point
                 px = int(round(nx * (w - 1) / 1000.0))
                 py = int(round(ny * (h - 1) / 1000.0))
-                y_lo = min(h - 1, py + max(10, int(h * 0.025)))
-                y_hi = min(h, py + max(30, int(h * 0.075)))
-                x_lo = max(0, px - max(20, int(w * 0.03)))
-                x_hi = min(w, px + max(20, int(w * 0.03)))
-                if y_hi > y_lo and x_hi > x_lo and float(np.mean(rgb[y_lo:y_hi, x_lo:x_hi])) > 190.0:
-                    ny = min(980.0, ny + 48.0)
+                y_lo = min(h - 1, py + max(8, int(h * 0.015)))
+                y_hi = min(h, py + max(48, int(h * 0.095)))
+                x_lo = max(0, px - max(30, int(w * 0.045)))
+                x_hi = min(w, px + max(30, int(w * 0.045)))
+                if y_hi > y_lo and x_hi > x_lo:
+                    sub_box = rgb[y_lo:y_hi, x_lo:x_hi]
+                    bright = (sub_box[:, :, 0] > 235) & (sub_box[:, :, 1] > 235) & (sub_box[:, :, 2] > 235)
+                    bys = np.nonzero(bright.sum(axis=1) >= max(12, sub_box.shape[1] // 3))[0]
+                    if bys.size >= 8:
+                        ny = min(980.0, (y_lo + 0.5 * (float(bys[0]) + float(bys[-1]))) * 1000.0 / max(1, h - 1))
+                    elif float(np.mean(sub_box)) > 190.0:
+                        ny = min(980.0, ny + 48.0)
                 return (nx, ny)
             return None
 

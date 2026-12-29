@@ -80,9 +80,9 @@ Use the provided tools to control the desktop cleanly and efficiently:
     - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
     - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
     - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
-    - Triggering on a heard melody/phrase or beat -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length!).
+    - Triggering on a heard melody/phrase or beat (no piano keyboard on screen) -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length! Use this — NEVER `rhythm_lanes` — whenever there is no piano keyboard on screen).
     - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
-    - Falling notes onto a labeled piano keyboard (+ partner highlight echo; NEVER for sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
+    - Falling notes onto a VISIBLE labeled piano keyboard (+ partner highlight echo; NEVER use without a visible piano keyboard, and NEVER for melody-trigger or sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
     - Animated scene with numbered `1..5` sound-effect/action buttons and countdown cue bars (`'Ready'` -> `'Play now'`; NEVER use `rhythm_lanes`!) -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
     - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}`.
     - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
@@ -1539,7 +1539,7 @@ class _GeminiLiveCueClassifier:
             return None
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         async with self._lock:
-            wait_s = 1.2 - (monotonic_s() - self._last_call_s)
+            wait_s = 0.15 - (monotonic_s() - self._last_call_s)
             if wait_s > 0.0:
                 await asyncio.sleep(wait_s)
             for attempt in range(2):
@@ -1595,6 +1595,7 @@ class _GeminiLiveCueClassifier:
                     await self.close()
                     if attempt == 1:
                         return None
+                    await asyncio.sleep(0.25)
         return None
 
     async def close(self) -> None:
