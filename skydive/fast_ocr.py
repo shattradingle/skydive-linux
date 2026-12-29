@@ -311,21 +311,25 @@ class FastOCR:
         if any(out[i] is None for i in text_indices):
             blur = img.filter(ImageFilter.BoxBlur(radius=9))
             if is_dark:
-                mask = blur.point(lambda p: 255 if p > 140 else 0)
-                second_img = Image.new("L", (iw, ih), 255)
-                second_img.paste(img, mask=mask)
+                mask = blur.point(lambda p: 255 if p > 110 else 0)
+                second_raw = Image.new("L", (iw, ih), 255)
+                second_raw.paste(img, mask=mask)
             else:
                 mask = blur.point(lambda p: 255 if p < 115 else 0)
-                second_img = Image.new("L", (iw, ih), 255)
-                second_img.paste(inv_img, mask=mask)
+                second_raw = Image.new("L", (iw, ih), 255)
+                second_raw.paste(inv_img, mask=mask)
             if ImageStat.Stat(mask).mean[0] >= 0.5:
-                if is_dark:
-                    # Suppress the edge/shadow of a pale button on dark surfaces.
-                    second_img = second_img.point(lambda p: 0 if p < 128 else 255)
+                second_img = second_raw.point(lambda p: 0 if p < 128 else 255) if is_dark else second_raw
                 words2 = self._scan_gray_bytes(second_img.tobytes(), iw, ih)
                 for i in text_indices:
                     if out[i] is None:
                         out[i] = _match_phrase(words2, token_sets[i], iw, ih, require_isolated_single=True)
+                # Retry unthresholded bright-button mask when hard binarization dropped a mid-tone gradient pill
+                if is_dark and any(out[i] is None for i in text_indices):
+                    words2_soft = self._scan_gray_bytes(second_raw.tobytes(), iw, ih)
+                    for i in text_indices:
+                        if out[i] is None:
+                            out[i] = _match_phrase(words2_soft, token_sets[i], iw, ih, require_isolated_single=True)
 
         return out
 

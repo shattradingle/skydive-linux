@@ -71,7 +71,7 @@ LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation ag
 Use the provided tools to control the desktop cleanly and efficiently:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Key step kinds:
-  - `{"kind": "click", "target": "@xy:500,740"}` (use the cyan 0..1000 grid — major lines every 100, faint minor lines every 50 — for exact `@xy:X,Y` coordinates on ALL visible buttons/canvas controls; avoid text OCR labels for buttons with icons!) / `click_many` (`targets: [...]`)
+  - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for labeled buttons like `"Start"` or `"Submit"`, ALWAYS pass the exact text label first so FastOCR hits it to 0.1 px on the first click! Use `@xy:X,Y` from the cyan 0..1000 grid for canvas/unlabeled elements or if OCR returns `not_found`.) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
@@ -1463,6 +1463,122 @@ def _compute_motion_delta(prev_small: Any | None, cur_small: Any | None) -> floa
     return float(np.mean(diff)) / 255.0
 
 
+class _GeminiLiveCueClassifier:
+    """Persistent lightweight Gemini Live WS tool-call classifier for reactive visual cue controllers."""
+
+    def __init__(self, url: str, model: str, api_key: str) -> None:
+        self._url = url
+        self._model = str(model or "gemini-4-live").strip().removeprefix("models/")
+        self._api_key = api_key
+        self._ws: Any = None
+        self._lock = asyncio.Lock()
+
+    async def _ensure_ws(self) -> Any:
+        if self._ws is not None:
+            return self._ws
+        import websockets
+
+        ws_url = (
+            f"{self._url}{'&' if '?' in self._url else '?'}key={quote(self._api_key, safe='')}"
+            if self._api_key and "key=" not in self._url
+            else self._url
+        )
+        ws = await websockets.connect(ws_url, open_timeout=6.0, max_size=4 * 1024 * 1024)
+        setup = {
+            "setup": {
+                "model": f"models/{self._model}",
+                "generationConfig": {"responseModalities": ["AUDIO"]},
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "report_cue",
+                                "description": "Report the single numbered button key matching the active visual cue right before countdown completion.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "seen": {"type": "string"},
+                                        "key": {"type": "string"},
+                                    },
+                                    "required": ["seen", "key"],
+                                },
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        await ws.send(json.dumps(setup))
+        await asyncio.wait_for(ws.recv(), timeout=5.0)
+        self._ws = ws
+        return ws
+
+    async def classify(self, jpeg_bytes: bytes, prompt: str) -> dict[str, Any] | None:
+        if not jpeg_bytes:
+            return None
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        async with self._lock:
+            for attempt in range(2):
+                try:
+                    ws = await self._ensure_ws()
+                    msg = {
+                        "clientContent": {
+                            "turns": [
+                                {
+                                    "role": "user",
+                                    "parts": [
+                                        {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+                                        {"text": f"{prompt}\nCall report_cue IMMEDIATELY with your answer."},
+                                    ],
+                                }
+                            ],
+                            "turnComplete": True,
+                        }
+                    }
+                    await ws.send(json.dumps(msg))
+                    deadline = monotonic_s() + 3.2
+                    while monotonic_s() < deadline:
+                        rem = max(0.2, deadline - monotonic_s())
+                        raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+                        data = json.loads(raw)
+                        tc = data.get("toolCall")
+                        if isinstance(tc, dict):
+                            fcs = tc.get("functionCalls") or []
+                            if fcs and isinstance(fcs[0], dict):
+                                fc = fcs[0]
+                                args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                                with contextlib.suppress(Exception):
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "toolResponse": {
+                                                    "functionResponses": [
+                                                        {
+                                                            "id": str(fc.get("id") or ""),
+                                                            "name": str(fc.get("name") or "report_cue"),
+                                                            "response": {"ok": True},
+                                                            "scheduling": "SILENT",
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        )
+                                    )
+                                return {"seen": str(args.get("seen") or ""), "key": str(args.get("key") or "")}
+                    return None
+                except Exception:
+                    await self.close()
+                    if attempt == 1:
+                        return None
+        return None
+
+    async def close(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            await _close_ws_bounded(ws, timeout=0.8)
+
+
 class LiveOmniSession:
     """Full-duplex streaming omni-modal desktop session over WebSocket + LiveMotorController."""
 
@@ -1510,6 +1626,17 @@ class LiveOmniSession:
         self._cancelled_call_ids: set[str] = set()
         self._active_reactive_job: tuple[str, str] | None = None
         self._active_ws: Any = None
+        self._cue_classifier: _GeminiLiveCueClassifier | None = None
+        if (
+            getattr(self.actor, "classifier_fn", None) is None
+            and self.config.protocol == "gemini_live"
+            and self.config.api_key
+            and "generativelanguage.googleapis.com" in str(self.config.url or "")
+        ):
+            self._cue_classifier = _GeminiLiveCueClassifier(
+                self.config.url, self.config.model, self.config.api_key
+            )
+            self.actor.classifier_fn = self._cue_classifier.classify
         self._ws_send_lock = asyncio.Lock()
         self._closed: bool = False
 
@@ -2640,6 +2767,9 @@ class LiveOmniSession:
             if self._active_ws is not None:
                 await _close_ws_bounded(self._active_ws, timeout=1.0)
                 self._active_ws = None
+            if self._cue_classifier is not None:
+                with contextlib.suppress(Exception):
+                    await self._cue_classifier.close()
             self.actor._active_goal = prev_goal
 
         elapsed_s = round(max(0.0, monotonic_s() - t_start), 4)
