@@ -1000,8 +1000,10 @@ class ReactiveControl:
             rr = sub[:, :, 0].astype(np.int16)
             gg = sub[:, :, 1].astype(np.int16)
             bb = sub[:, :, 2].astype(np.int16)
-            lime = (gg > 185) & ((gg - rr) > 65) & ((gg - bb) > 35)
-            return int(np.count_nonzero(lime)) >= 14
+            # Tight neon-lime crosshair threshold + reject large solid green blocks (which are ~200+ filled px)
+            lime = (gg > 205) & ((gg - rr) > 85) & ((gg - bb) > 55)
+            cnt = int(np.count_nonzero(lime))
+            return 14 <= cnt <= 190
 
         def _consume_speech() -> None:
             nonlocal await_override, override_bin, override_wait_started, last_speech_recv, flash_watch_until
@@ -1012,7 +1014,7 @@ class ReactiveControl:
                 t = str(ev.text or "").lower().strip()
                 if not t:
                     continue
-                if any(p in t for p in ("hang on", "wait a second", "hold on", "hold it", "wait for")):
+                if any(p in t for p in ("hang on", "wait a second", "hold on", "hold it", "hold that", "keep holding", "don't drop", "do not drop", "wait for", "wait until")):
                     await_override = True
                     override_bin = None
                     override_wait_started = time.monotonic()
@@ -1169,7 +1171,8 @@ class ReactiveControl:
                     while time.monotonic() - t_low0 < 2.25 and not self.interrupted():
                         _consume_speech()
                         rgb2, _, _ = await self.capture_rgb()
-                        if _crosshair_green(rgb2, geom["panel"]):
+                        # Require >=0.55s descent before trusting green lock so mid-air green objects never abort KeyS
+                        if (time.monotonic() - t_low0) >= 0.55 and _crosshair_green(rgb2, geom["panel"]):
                             break
                         its2 = _detect_items(rgb2, geom["belt"])
                         cands = [it for it in its2 if it[0] == cname and abs(it[1] - track_x) <= 50.0]
@@ -1208,7 +1211,7 @@ class ReactiveControl:
 
                 # Wait briefly if a spoken hold/reroute instruction is pending
                 if await_override:
-                    w_end = min(self.deadline, override_wait_started + 4.5)
+                    w_end = min(self.deadline, override_wait_started + 6.5)
                     while await_override and time.monotonic() < w_end and not self.interrupted():
                         _consume_speech()
                         await asyncio.sleep(0.05)
@@ -1619,13 +1622,18 @@ class ReactiveControl:
 
         def _make_cue_jpeg(rgb_now: Any) -> bytes:
             # Crop strictly to the main animated viewport (above bottom buttons, below app chrome)
-            # so subtle anticipation cues stay razor-sharp and local VLMs run faster.
+            # and apply mild auto-brightness lift for dark scenes so low-contrast silhouettes pop clearly.
+            from PIL import ImageEnhance
+
             h_p = rgb_now.shape[0]
             y_top = int(h_p * 0.14)
             y_bot = int(h_p * 0.76)
             im_b = Image.fromarray(rgb_now[y_top:y_bot], mode="RGB").resize((768, 340), Image.Resampling.BILINEAR)
+            if float(np.asarray(im_b).mean()) < 95.0:
+                im_b = ImageEnhance.Brightness(im_b).enhance(1.32)
+                im_b = ImageEnhance.Contrast(im_b).enhance(1.18)
             buf = io.BytesIO()
-            im_b.save(buf, format="JPEG", quality=82)
+            im_b.save(buf, format="JPEG", quality=84)
             raw_j = buf.getvalue()
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
@@ -1719,11 +1727,12 @@ class ReactiveControl:
             excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
             btns = f"Buttons: {cached_legend}." if cached_legend else f"Button keys: {valid_keys}."
             prompt = (
-                f"{btns} Ignore static background scenery and countdown header/bar. "
+                f"{btns}\n"
+                f"Ignore static background scenery and countdown header/bar. "
                 f"Look closely for the SINGLE active visual cue/anticipation indicator "
                 f"(directional chevrons/arrows, emitted wave/speech lines, falling/tilting/approaching objects, "
-                f"ringing/vibration arcs, splash/ripple marks, flashes, or active glowing silhouettes).{excl} "
-                f'Match it to one button key. Return ONLY JSON: {{"seen": "<2-4 words>", "key": "<one of {valid_keys} or none>"}}'
+                f"approaching rider/vehicle silhouettes, ground water puddle/splash/ripple, flashes, or active glowing silhouettes).{excl}\n"
+                f"Reply with ONLY the single matching button key ({', '.join(valid_keys)}) or 0 for none."
             )
             try:
                 jpeg = await asyncio.to_thread(_make_cue_jpeg, rgb_b)
@@ -2063,7 +2072,9 @@ class ReactiveControl:
                     gap = 0
                 elif st_i is not None:
                     gap += 1
-                    if gap > 16:
+                    # Bridge across a wide cursor-attached privacy mask (~240px) so the left/right card slivers
+                    # stay fused into ONE full-width span instead of ping-ponging between edges.
+                    if gap > 280:
                         runs.append((st_i, ci - gap))
                         st_i = None
                         gap = 0

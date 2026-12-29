@@ -98,7 +98,7 @@ Rules:
 - While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes all levels!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
-- In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); when a spreadsheet shows an `fx` formula bar + Name Box (`A1`), pass exact A1 cell refs in `fill_cells` (e.g. `fields: [["B2", "1459"], ["C2", "380"], ["D4", "800"]]`) so Skydive jumps via the Name Box with zero offset error! ONLY target data cells (B, C, D, E, row >= 2) — NEVER overwrite Column A row labels or Row 1 headers! Batch all known cell edits in ONE `fill_cells` call.
+- In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); when a spreadsheet shows an `fx` formula bar + Name Box, pass exact column-row cell refs in `fill_cells` (e.g. `fields: [["F9", "1459"], ["G9", "380"], ["H12", "800"]]`) so Skydive jumps via the Name Box with zero offset error! ONLY target data cells (col >= B, row >= 2) — NEVER overwrite Column A row labels or Row 1 headers! Batch all known cell edits in ONE `fill_cells` call.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.
 """
@@ -802,7 +802,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         self,
         *,
         visual_nudge_min_interval_s: float = 0.8,
-        idle_heartbeat_s: float = 1.8,
+        idle_heartbeat_s: float = 3.2,
         response_timeout_s: float = 3.0,
     ) -> None:
         self.visual_nudge_min_interval_s = max(0.0, float(visual_nudge_min_interval_s))
@@ -949,7 +949,10 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
                     )
                 )
             )
-            if is_urgent_retry:
+            is_idle_hb = bool(
+                nudge_text.startswith("Check the current screen and audio")
+            )
+            if is_urgent_retry or is_idle_hb:
                 msgs.append(
                     {
                         "clientContent": {
@@ -1632,7 +1635,7 @@ class _OpenAICompatCueClassifier:
         payload = {
             "model": self._model,
             "temperature": 0.0,
-            "max_tokens": 40,
+            "max_tokens": 8,
             "messages": [
                 {
                     "role": "user",
@@ -1652,16 +1655,19 @@ class _OpenAICompatCueClassifier:
                 data = resp.json()
                 txt = str(data["choices"][0]["message"]["content"] or "").strip()
                 m = re.search(r"\{.*?\}", txt, re.DOTALL)
-                if not m:
-                    return None
-                parsed = json.loads(m.group(0))
-                if not isinstance(parsed, dict):
-                    return None
-                k = parsed.get("key")
-                return {
-                    "seen": str(parsed.get("seen") or ""),
-                    "key": "" if k is None else str(k).strip().lower(),
-                }
+                if m:
+                    parsed = json.loads(m.group(0))
+                    if isinstance(parsed, dict):
+                        k = parsed.get("key")
+                        return {
+                            "seen": str(parsed.get("seen") or ""),
+                            "key": "" if k is None else str(k).strip().lower(),
+                        }
+                # Support ultra-fast single-digit/single-key responses (~240ms on local Vulkan VLM)
+                mk = re.search(r"\b([1-9])\b", txt)
+                if mk:
+                    return {"seen": txt[:24], "key": mk.group(1)}
+                return None
             except Exception:
                 return None
 

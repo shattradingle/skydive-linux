@@ -1035,7 +1035,7 @@ class FastActor:
                     cell_labels = [lbl for lbl, _ in step.fields]
                     if self.overlay is not None:
                         await self.overlay.status("working", f"Fill {len(cell_labels)} cells")
-                    jpeg = await self._capture_masked(region=eff_region)
+                    jpeg = await self._capture_masked(region=eff_region, scale=1.0, quality=88)
                     a1_re = re.compile(r"^[A-Za-z]{1,2}\d{1,3}$")
                     has_a1 = any(a1_re.match(lbl.strip()) for lbl in cell_labels)
                     name_box_pt: tuple[float, float] | None = None
