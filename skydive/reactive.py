@@ -19,6 +19,7 @@ KINDS = frozenset({
     "draw_paths",
     "bridge_gaps",
     "sort_topview",
+    "match_color_row",
     "hold_and_track",
     "watch_trigger",
     "watch_cue_bars",
@@ -777,6 +778,80 @@ class ReactiveControl:
         if not drawn and self.result.status == "ok":
             self.result.status = "timeout"
 
+    async def match_color_row(self) -> None:
+        """General visual matcher for a row of small target swatches above clickable color-cycling buttons.
+
+        Detects saturated circular target indicators (upper band) and larger clickable buttons (lower band)
+        left-to-right, then clicks each mismatched button until its core hue/RGB matches the corresponding target.
+        """
+        import cv2
+        import numpy as np
+
+        def _detect_row(rgb: Any) -> tuple[list[tuple[float, float, Any]], list[tuple[float, float, Any]]]:
+            h, w = rgb.shape[:2]
+            y0, y1, x0, x1 = int(h * 0.22), int(h * 0.78), int(w * 0.16), int(w * 0.84)
+            sub = rgb[y0:y1, x0:x1]
+            if sub.size == 0:
+                return [], []
+            hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
+            mask = ((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 155)).astype(np.uint8)
+            num, _lbl, stats, cents = cv2.connectedComponentsWithStats(mask)
+            small: list[tuple[float, float, Any]] = []
+            big: list[tuple[float, float, Any]] = []
+            for i in range(1, num):
+                area = int(stats[i, cv2.CC_STAT_AREA])
+                cw, ch = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
+                if cw < 12 or ch < 12 or abs(cw - ch) > max(cw, ch) * 0.45:
+                    continue
+                cx, cy = float(cents[i, 0]) + x0, float(cents[i, 1]) + y0
+                rr = max(4, min(cw, ch) // 3)
+                patch = rgb[max(0, int(cy - rr)) : min(h, int(cy + rr)), max(0, int(cx - rr)) : min(w, int(cx + rr))].astype(np.float32)
+                sat = patch.max(axis=2) - patch.min(axis=2)
+                valid = sat > 50
+                col = patch[valid].mean(axis=0) if valid.any() else patch.mean(axis=(0, 1))
+                # Normalize brightness so specular glare on large bulbs never skews color matching
+                col_n = col / max(1.0, float(np.linalg.norm(col)))
+                if 320 <= area <= 2200:
+                    small.append((cx, cy, col_n))
+                elif area >= 2800:
+                    big.append((cx, cy, col_n))
+            small.sort(key=lambda t: t[0])
+            big.sort(key=lambda t: t[0])
+            return small, big
+
+        def _color_match(a: Any, b: Any) -> bool:
+            return float(np.dot(a, b)) >= 0.965
+
+        clicks = 0
+        max_clicks = 32
+        rgb0, _, _ = await self.capture_rgb()
+        targets, bulbs = _detect_row(rgb0)
+        if not targets or len(targets) != len(bulbs):
+            self.result.status = "not_found"
+            self.result.metrics.update(targets=len(targets), bulbs=len(bulbs))
+            return
+
+        client = self.actor.client
+        for idx in range(len(targets)):
+            t_col = targets[idx][2]
+            bx, by, b_col = bulbs[idx]
+            attempts = 0
+            while not _color_match(t_col, b_col) and attempts < 6 and clicks < max_clicks and not self.interrupted():
+                await self.move((int(round(bx)), int(round(by))))
+                await client.button("left", True)
+                await asyncio.sleep(0.025)
+                await client.button("left", False)
+                clicks += 1
+                attempts += 1
+                await asyncio.sleep(0.11)
+                rgb_n, _, _ = await self.capture_rgb()
+                t2, b2 = _detect_row(rgb_n)
+                if len(t2) != len(targets) or len(b2) != len(bulbs):
+                    break
+                t_col = t2[idx][2]
+                bx, by, b_col = b2[idx]
+        self.result.metrics.update(matched=len(targets), clicks=clicks)
+
     async def sort_topview(self) -> None:
         """60 FPS orthographic top-view visual-servo pick-and-place sorting controller.
 
@@ -928,15 +1003,15 @@ class ReactiveControl:
                     if xs.size < 45:
                         continue
                     cy, cx = int(np.median(ys)), int(np.median(xs))
-                    x0 = min(rcrop.shape[1] - 8, cx + 10)
-                    x1 = min(rcrop.shape[1], cx + 110)
-                    y0 = max(0, cy - 13)
-                    y1 = min(rcrop.shape[0], cy + 13)
+                    x0 = min(rcrop.shape[1] - 8, cx + 8)
+                    x1 = rcrop.shape[1]
+                    y0 = max(0, cy - 14)
+                    y1 = min(rcrop.shape[0], cy + 14)
                     sub = rcrop[y0:y1, x0:x1]
                     if sub.size == 0:
                         continue
                     txt = ocr_inst.extract_text(_crop_jpeg(sub, scale=3)).strip().lower()
-                    m_let = _re.search(r"([abc])\s*$", txt)
+                    m_let = _re.search(r"(?:->|:|\s|^)([abc])\s*$", txt) or _re.search(r"([abc])\s*$", txt)
                     if m_let:
                         rules[cname] = m_let.group(1).upper()
             return lvl, rules

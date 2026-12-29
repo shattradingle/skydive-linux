@@ -84,7 +84,8 @@ Use the provided tools to control the desktop cleanly and efficiently:
     - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
     - Falling notes onto a VISIBLE labeled piano keyboard (+ partner highlight echo; NEVER use without a visible piano keyboard, and NEVER for melody-trigger or sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
     - Animated scene with numbered `1..5` sound-effect/action buttons and countdown cue bars (`'Ready'` -> `'Play now'`; NEVER use `rhythm_lanes`!) -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
-    - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}` (include ALL visible field labels on screen!).
+    - Press-and-hold covering/redacting moving labeled fields (e.g. hold-and-drag mask over live cards) with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}` (ALWAYS arm right after clicking Start in the SAME Turn-1 `act` call, and include ALL visible field labels on screen!).
+    - Row of small colored target swatches above larger clickable color-cycling light/bulb buttons -> `{"kind": "match_color_row", "track_timeout_ms": 12000}` (cycles every mismatched button until it matches its target above in ~1 s!).
     - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
     - Visual impacts/color cues -> `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20, "track_timeout_ms": 300000}`.
     - Multi-stroke drawing -> `{"kind": "draw_paths", "paths": [[[x,y], ...]], "drag_duration_ms": 220}`.
@@ -98,6 +99,7 @@ Rules:
 - While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes all levels!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
+- NEVER call `done()` while a level, active gameplay, or a multi-step `"Step done"` button is still on screen — keep completing instructions until the final summary screen appears!
 - In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); when a spreadsheet shows an `fx` formula bar + Name Box, pass exact column-row cell refs in `fill_cells` (e.g. `fields: [["F9", "1459"], ["G9", "380"], ["H12", "800"]]`) so Skydive jumps via the Name Box with zero offset error! ONLY target data cells (col >= B, row >= 2) — NEVER overwrite Column A row labels or Row 1 headers! Batch all known cell edits in ONE `fill_cells` call.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.
@@ -726,6 +728,7 @@ _REACTIVE_STEP_KINDS = frozenset(
         "rhythm_lanes",
         "bridge_gaps",
         "sort_topview",
+        "match_color_row",
         "draw_paths",
         "servo_target",
         "audio_trigger",
