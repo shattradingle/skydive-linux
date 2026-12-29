@@ -1326,8 +1326,8 @@ class ReactiveControl:
         n_lanes = len(lanes)
         kw = (x1 - x0) / float(len(white_keys))
         min_run_px = max(14, int(round(kw * 0.24)))
-        strip_y0 = max(0, strike_y - 18)
-        strip_y1 = max(strip_y0 + 4, strike_y - 2)
+        strip_y0 = max(0, strike_y - 22)
+        strip_y1 = max(strip_y0 + 4, strike_y - 6)
         base_strip = cal_rgb[strip_y0:strip_y1, x0:x1, :].astype(np.float32)
         key_base: list[Any] = [
             cal_rgb[ln["ky0"]:ln["ky1"], ln["kx0"]:ln["kx1"], :].astype(np.float32) for ln in lanes

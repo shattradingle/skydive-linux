@@ -82,7 +82,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
     - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
     - Triggering on a heard melody/phrase or beat -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length!).
     - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
-    - Falling notes onto a labeled piano keyboard (+ partner highlight echo; NEVER for Foley/sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
+    - Falling notes onto a labeled piano keyboard (+ partner highlight echo; NEVER for sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
     - Animated scene with numbered `1..5` sound-effect/action buttons and countdown cue bars (`'Ready'` -> `'Play now'`; NEVER use `rhythm_lanes`!) -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
     - Press-and-hold covering/following moving labeled fields with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}`.
     - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
@@ -728,6 +728,19 @@ _REACTIVE_STEP_KINDS = frozenset(
         "sort_topview",
         "draw_paths",
         "servo_target",
+        "audio_trigger",
+        "speech_loop",
+        "select_by_speech",
+    }
+)
+
+_AUTONOMOUS_CONTROLLER_KINDS = frozenset(
+    {
+        "watch_and_track",
+        "watch_cue_bars",
+        "rhythm_lanes",
+        "bridge_gaps",
+        "sort_topview",
         "audio_trigger",
         "speech_loop",
         "select_by_speech",
@@ -1634,14 +1647,15 @@ class LiveOmniSession:
         self._active_reactive_job: tuple[str, str] | None = None
         self._active_ws: Any = None
         self._cue_classifier: _GeminiLiveCueClassifier | None = None
+        eff_clf_url = str(self.config.url or (DEFAULT_GEMINI_LIVE_URL if self.config.protocol == "gemini_live" else ""))
         if (
             getattr(self.actor, "classifier_fn", None) is None
             and self.config.protocol == "gemini_live"
             and self.config.api_key
-            and "generativelanguage.googleapis.com" in str(self.config.url or "")
+            and "generativelanguage.googleapis.com" in eff_clf_url
         ):
             self._cue_classifier = _GeminiLiveCueClassifier(
-                self.config.url, self.config.model, self.config.api_key
+                eff_clf_url, self.config.model, self.config.api_key
             )
             self.actor.classifier_fn = self._cue_classifier.classify
         self._ws_send_lock = asyncio.Lock()
@@ -1818,17 +1832,34 @@ class LiveOmniSession:
                                 step_kinds = [s.kind for s in parsed_steps]
                                 has_reactive = any(k in _REACTIVE_STEP_KINDS for k in step_kinds)
                                 only_wait = all(k == "wait_settle" for k in step_kinds)
+                                autonomous_steps = [
+                                    s
+                                    for s in raw_steps
+                                    if isinstance(s, dict)
+                                    and (
+                                        s.get("kind") in _AUTONOMOUS_CONTROLLER_KINDS
+                                        or (s.get("kind") == "hold_and_track" and bool(s.get("voice_targets")))
+                                    )
+                                ]
+                                has_autonomous = bool(autonomous_steps)
                                 reactive_sig = (
-                                    json.dumps(raw_steps, sort_keys=True, default=str)
-                                    if (has_reactive and len(parsed_steps) == 1)
+                                    json.dumps(autonomous_steps, sort_keys=True, default=str)
+                                    if has_autonomous
                                     else ""
                                 )
                                 st_before = self.motor.active_state()
+                                active_is_autonomous = (
+                                    bool(st_before["running"])
+                                    and self._active_reactive_job is not None
+                                    and self._active_reactive_job[0] == st_before["job_id"]
+                                )
                                 if (
                                     replace
-                                    and st_before["running"]
-                                    and reactive_sig
-                                    and self._active_reactive_job == (st_before["job_id"], reactive_sig)
+                                    and active_is_autonomous
+                                    and (
+                                        (reactive_sig and self._active_reactive_job == (st_before["job_id"], reactive_sig))
+                                        or not has_autonomous
+                                    )
                                 ):
                                     latency_ms = round(monotonic_ms() - t0, 3)
                                     response = {
