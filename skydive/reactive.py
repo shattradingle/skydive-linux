@@ -921,7 +921,7 @@ class ReactiveControl:
                     "red": (rr > 165) & ((rr - gg) > 70) & ((rr - bb) > 70),
                     "blue": (bb > 165) & ((bb - rr) > 70) & ((bb - gg) > 15),
                     "green": (gg > 150) & ((gg - rr) > 45) & ((gg - bb) > 35),
-                    "yellow": (rr > 170) & (gg > 155) & (bb < 95),
+                    "yellow": (rr > 155) & (gg > 135) & (bb < 130) & ((rr - bb) > 55) & ((gg - bb) > 45),
                 }
                 for cname, m in masks.items():
                     ys, xs = np.where(m)
@@ -974,7 +974,7 @@ class ReactiveControl:
                 "red": (rr > 150) & ((rr - gg) > 60) & ((rr - bb) > 60),
                 "blue": (bb > 140) & ((bb - rr) > 65) & ((bb - gg) > 40),
                 "green": (gg > 130) & ((gg - rr) > 35) & ((gg - bb) > 30),
-                "yellow": (rr > 160) & (gg > 145) & (bb < 95),
+                "yellow": (rr > 155) & (gg > 135) & (bb < 130) & ((rr - bb) > 55) & ((gg - bb) > 45),
             }
             out: list[tuple[str, float, float, int, float]] = []
             for cname, m in masks.items():
@@ -1011,24 +1011,42 @@ class ReactiveControl:
                 if ev.received <= last_speech_recv:
                     continue
                 last_speech_recv = ev.received
-                t = str(ev.text or "").lower().strip()
+                raw_t = str(ev.text or "").strip()
+                t = raw_t.lower()
                 if not t:
                     continue
-                if any(p in t for p in ("hang on", "wait a second", "hold on", "hold it", "hold that", "keep holding", "don't drop", "do not drop", "wait for", "wait until")):
+                if any(p in t for p in ("hang on", "wait a second", "wait a sec", "wait a moment", "hold on", "hold it", "hold that", "keep holding", "don't drop", "do not drop", "wait for", "wait until", "pause")):
                     await_override = True
                     override_bin = None
                     override_wait_started = time.monotonic()
                 if "flash" in t or "flashed first" in t:
                     flash_watch_until = time.monotonic() + 8.0
-                m_bin = _re.search(r"\b(?:bin|to|in|into|put\s+in|send\s+to|drop\s+in)\s+(?:bin\s+)?([abc])\b", t)
+                # Strip filler phrases like "a second"/"a moment" so English article "a" never maps to Bin A
+                t_clean = _re.sub(
+                    r"\ba\s+(?:second|sec|moment|bit|min|minute|little|part|block|box|cyl|cylinder|item|drop|bin)\b",
+                    " ",
+                    t,
+                )
+                m_bin = _re.search(r"\b(?:bin|bay|slot|box|to|in|into|put\s+in|send\s+to|drop\s+in)\s+(?:bin\s+)?([abc]|alpha|bravo|charlie)\b", t_clean)
                 if m_bin:
-                    override_bin = m_bin.group(1).upper()
+                    tok = m_bin.group(1)
+                    override_bin = {"alpha": "A", "bravo": "B", "charlie": "C"}.get(tok, tok.upper())
                     await_override = False
                 elif await_override:
-                    m_lone = _re.search(r"\b([abc])\b", t)
-                    if m_lone:
-                        override_bin = m_lone.group(1).upper()
+                    m_phon = _re.search(r"\b(alpha|bravo|charlie|bee|see)\b", t_clean)
+                    if m_phon:
+                        override_bin = {"alpha": "A", "bravo": "B", "charlie": "C", "bee": "B", "see": "C"}[m_phon.group(1)]
                         await_override = False
+                    else:
+                        m_cap = _re.search(r"(?:^|[\s,])([ABC])(?:[\s,.\?!]|$)", raw_t)
+                        if m_cap:
+                            override_bin = m_cap.group(1).upper()
+                            await_override = False
+                        else:
+                            m_lone = _re.search(r"\b([bc])\b", t_clean)
+                            if m_lone:
+                                override_bin = m_lone.group(1).upper()
+                                await_override = False
 
         last_drag_xy: list[int | None] = [None, None]
 
@@ -1209,14 +1227,18 @@ class ReactiveControl:
                     status_open = True
                     continue
 
-                # Wait briefly if a spoken hold/reroute instruction is pending
-                if await_override:
-                    w_end = min(self.deadline, override_wait_started + 6.5)
-                    while await_override and time.monotonic() < w_end and not self.interrupted():
-                        _consume_speech()
-                        await asyncio.sleep(0.05)
-                    await_override = False
+                # Wait if a spoken hold/reroute instruction is pending (also re-check after moving over bin before releasing!)
+                async def _wait_hold_if_needed() -> None:
+                    nonlocal await_override
+                    _consume_speech()
+                    if await_override:
+                        w_end = min(self.deadline, override_wait_started + 7.5)
+                        while await_override and time.monotonic() < w_end and not self.interrupted():
+                            _consume_speech()
+                            await asyncio.sleep(0.05)
+                        await_override = False
 
+                await _wait_hold_if_needed()
                 dest_lbl = override_bin or cached_rules.get(cname, "B")
                 override_bin = None
                 if flash_first_color == cname:
@@ -1225,6 +1247,13 @@ class ReactiveControl:
                 if bin_xy is not None:
                     # Hold pointer over destination bin long enough for MuJoCo IK arm to finish traveling from belt
                     await _drag_topview(float(bin_xy[0]), float(bin_xy[1]), steps=12, dwell_s=1.05)
+                    await _wait_hold_if_needed()
+                    if override_bin and override_bin != dest_lbl:
+                        dest_lbl = override_bin
+                        override_bin = None
+                        new_xy = geom["bins"].get(dest_lbl)
+                        if new_xy is not None:
+                            await _drag_topview(float(new_xy[0]), float(new_xy[1]), steps=10, dwell_s=0.85)
                     await _hold_key_s(s_key, 0.35)
                     await self.actor._press_chord("space", hold_ms=35.0)
                     status_open = True
@@ -1621,19 +1650,21 @@ class ReactiveControl:
             return runs
 
         def _make_cue_jpeg(rgb_now: Any) -> bytes:
-            # Crop strictly to the main animated viewport (above bottom buttons, below app chrome)
-            # and apply mild auto-brightness lift for dark scenes so low-contrast silhouettes pop clearly.
+            # Crop tightly to the active animation stage (excludes top countdown bar, bottom filmstrip & buttons)
+            # and apply contrast/brightness lift for low-contrast silhouettes.
             from PIL import ImageEnhance
 
-            h_p = rgb_now.shape[0]
-            y_top = int(h_p * 0.14)
-            y_bot = int(h_p * 0.76)
-            im_b = Image.fromarray(rgb_now[y_top:y_bot], mode="RGB").resize((768, 340), Image.Resampling.BILINEAR)
-            if float(np.asarray(im_b).mean()) < 95.0:
-                im_b = ImageEnhance.Brightness(im_b).enhance(1.32)
-                im_b = ImageEnhance.Contrast(im_b).enhance(1.18)
+            h_p, w_p = rgb_now.shape[:2]
+            y_top = int(h_p * 0.265)
+            y_bot = int(h_p * 0.725)
+            x_left = int(w_p * 0.04)
+            x_right = int(w_p * 0.96)
+            im_b = Image.fromarray(rgb_now[y_top:y_bot, x_left:x_right], mode="RGB").resize((640, 224), Image.Resampling.BILINEAR)
+            if float(np.asarray(im_b).mean()) < 105.0:
+                im_b = ImageEnhance.Brightness(im_b).enhance(1.45)
+                im_b = ImageEnhance.Contrast(im_b).enhance(1.30)
             buf = io.BytesIO()
-            im_b.save(buf, format="JPEG", quality=84)
+            im_b.save(buf, format="JPEG", quality=86)
             raw_j = buf.getvalue()
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
@@ -1709,6 +1740,30 @@ class ReactiveControl:
 
         cue_sig_cache: list[tuple[Any, str]] = []
 
+        _GENERAL_ACTION_VISUAL_HINTS: dict[str, str] = {
+            "jump": "upward chevron/arrow above character",
+            "leap": "upward chevron/arrow above character",
+            "hop": "upward chevron/arrow above character",
+            "crash": "falling/tilting object in air",
+            "drop": "falling/tilting object in air",
+            "fall": "falling/tilting object in air",
+            "smash": "falling/tilting object in air",
+            "break": "falling/tilting object in air",
+            "meow": "radiating white sound/speech lines near mouth",
+            "bark": "radiating white sound/speech lines near mouth",
+            "talk": "radiating white sound/speech lines near mouth",
+            "shout": "radiating white sound/speech lines near mouth",
+            "call": "radiating white sound/speech lines near mouth",
+            "bell": "bicycle/rider/vehicle silhouette approaching",
+            "ring": "bicycle/rider/vehicle silhouette approaching",
+            "bike": "bicycle/rider/vehicle silhouette approaching",
+            "honk": "approaching vehicle/car silhouette",
+            "splash": "blue-grey water puddle/ripple on ground",
+            "water": "blue-grey water puddle/ripple on ground",
+            "puddle": "blue-grey water puddle/ripple on ground",
+            "step": "ground puddle or footstep marker",
+        }
+
         async def _classify_cue(entry: dict[str, Any], rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
             nonlocal cached_legend, last_legend_s
             sig = _cue_signature(rgb_a, rgb_b) if not exclude_keys else None
@@ -1724,24 +1779,53 @@ class ReactiveControl:
                 if leg:
                     cached_legend = leg
                 last_legend_s = now_l
-            excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
-            btns = f"Buttons: {cached_legend}." if cached_legend else f"Button keys: {valid_keys}."
-            prompt = (
-                f"{btns}\n"
-                f"Ignore static background scenery and countdown header/bar. "
-                f"Look closely for the SINGLE active visual cue/anticipation indicator "
-                f"(directional chevrons/arrows, emitted wave/speech lines, falling/tilting/approaching objects, "
-                f"approaching rider/vehicle silhouettes, ground water puddle/splash/ripple, flashes, or active glowing silhouettes).{excl}\n"
-                f"Reply with ONLY the single matching button key ({', '.join(valid_keys)}) or 0 for none."
-            )
+            parsed_pairs: list[tuple[str, str]] = []
+            if cached_legend:
+                for chunk in cached_legend.split(","):
+                    if ":" in chunk:
+                        kp, wp = chunk.split(":", 1)
+                        kp_c, wp_c = kp.strip().lower(), wp.strip().lower()
+                        if kp_c in valid_set and wp_c:
+                            parsed_pairs.append((kp_c, wp_c))
+            if parsed_pairs:
+                check_lines = []
+                for kp_c, wp_c in parsed_pairs:
+                    if kp_c in exclude_keys:
+                        continue
+                    hint = _GENERAL_ACTION_VISUAL_HINTS.get(wp_c, f"{wp_c} visual cue")
+                    check_lines.append(f"{kp_c}. {hint}: ?")
+                if not check_lines:
+                    check_lines = [f"{kp_c}. {_GENERAL_ACTION_VISUAL_HINTS.get(wp_c, wp_c)}: ?" for kp_c, wp_c in parsed_pairs]
+                prompt = (
+                    "Ignore flat static background scenery, windows, and sky. "
+                    "Multiple cues can appear together — answer YES or NO independently for EACH line:\n"
+                    + "\n".join(check_lines)
+                )
+            else:
+                excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
+                prompt = (
+                    f"Button keys: {valid_keys}. "
+                    f"Look for the active visual cue/anticipation indicator.{excl} "
+                    f"Reply with ONLY the single matching button key ({', '.join(valid_keys)}) or 0 for none."
+                )
             try:
                 jpeg = await asyncio.to_thread(_make_cue_jpeg, rgb_b)
                 ans = await clf(jpeg, prompt)
-                k = str((ans or {}).get("key") or "").strip().lower()
-                if k in valid_set:
-                    entry["key"] = k
+                ans_dict = ans if isinstance(ans, dict) else {}
+                raw_keys = ans_dict.get("keys")
+                chosen_k = ""
+                if isinstance(raw_keys, list) and raw_keys:
+                    cands = [str(x).strip().lower() for x in raw_keys if str(x).strip().lower() in valid_set]
+                    non_excl = [x for x in cands if x not in exclude_keys]
+                    chosen_k = (non_excl or cands)[0] if (non_excl or cands) else ""
+                if not chosen_k:
+                    k = str(ans_dict.get("key") or "").strip().lower()
+                    if k in valid_set:
+                        chosen_k = k
+                if chosen_k in valid_set:
+                    entry["key"] = chosen_k
                     if sig is not None and len(cue_sig_cache) < 24:
-                        cue_sig_cache.append((sig, k))
+                        cue_sig_cache.append((sig, chosen_k))
             except Exception:
                 pass
             finally:

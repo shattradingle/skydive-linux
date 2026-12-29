@@ -1635,7 +1635,7 @@ class _OpenAICompatCueClassifier:
         payload = {
             "model": self._model,
             "temperature": 0.0,
-            "max_tokens": 8,
+            "max_tokens": 48,
             "messages": [
                 {
                     "role": "user",
@@ -1663,6 +1663,10 @@ class _OpenAICompatCueClassifier:
                             "seen": str(parsed.get("seen") or ""),
                             "key": "" if k is None else str(k).strip().lower(),
                         }
+                # Support independent multi-cue YES/NO checklists (e.g. "1. NO\n2. YES\n...")
+                yes_hits = re.findall(r"(?m)^\s*([1-9])\s*[.):-].*?\byes\b", txt, re.IGNORECASE)
+                if yes_hits:
+                    return {"seen": txt[:80], "key": yes_hits[0], "keys": yes_hits}
                 # Support ultra-fast single-digit/single-key responses (~240ms on local Vulkan VLM)
                 mk = re.search(r"\b([1-9])\b", txt)
                 if mk:
@@ -2041,25 +2045,63 @@ class LiveOmniSession:
 
             elif name == "stop_current_action":
                 reason = str(args.get("reason") or "model_stop")
-                receipt = await self.motor.interrupt(reason)
-                self._active_reactive_job = None
-                if receipt.interrupted:
-                    self._barge_ins += 1
-                    self._trace(
-                        "live_barge_in",
-                        reason=receipt.reason,
-                        job_id=receipt.job_id,
-                        latency_ms=receipt.latency_ms,
-                        released=receipt.released,
+                reason_l = reason.lower()
+                st_cur = self.motor.active_state()
+                active_is_auto = (
+                    bool(st_cur["running"])
+                    and self._active_reactive_job is not None
+                    and self._active_reactive_job[0] == st_cur["job_id"]
+                )
+                explicit_stop = any(
+                    tok in reason_l
+                    for tok in (
+                        "user",
+                        "abort",
+                        "cancel",
+                        "barge",
+                        "emergency",
+                        "safety",
+                        "done",
+                        "complete",
+                        "finished",
+                        "exit",
+                        "error",
+                        "stuck",
                     )
-                response = {
-                    "ok": True,
-                    "interrupted": receipt.interrupted,
-                    "job_id": receipt.job_id,
-                    "reason": receipt.reason,
-                    "latency_ms": receipt.latency_ms,
-                    "released": receipt.released,
-                }
+                )
+                if active_is_auto and not explicit_stop:
+                    response = {
+                        "ok": True,
+                        "interrupted": False,
+                        "status": "already_running",
+                        "job_id": st_cur["job_id"],
+                        "reason": reason,
+                        "silent": True,
+                        "note": (
+                            "Autonomous reactive controller is still running across levels; "
+                            "let it finish silently unless the user asks to cancel."
+                        ),
+                    }
+                else:
+                    receipt = await self.motor.interrupt(reason)
+                    self._active_reactive_job = None
+                    if receipt.interrupted:
+                        self._barge_ins += 1
+                        self._trace(
+                            "live_barge_in",
+                            reason=receipt.reason,
+                            job_id=receipt.job_id,
+                            latency_ms=receipt.latency_ms,
+                            released=receipt.released,
+                        )
+                    response = {
+                        "ok": True,
+                        "interrupted": receipt.interrupted,
+                        "job_id": receipt.job_id,
+                        "reason": receipt.reason,
+                        "latency_ms": receipt.latency_ms,
+                        "released": receipt.released,
+                    }
 
             elif name == "memory_set":
                 ks = normalize_key(args.get("key"))

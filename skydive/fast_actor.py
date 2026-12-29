@@ -291,6 +291,7 @@ class FastActor:
         self._frame_seq = 1
         self._last_hash = ""
         self._privacy_masked_total = 0
+        self._cached_name_box_pt: tuple[float, float] | None = None
 
     def _next_frame_id(self) -> int:
         fid = self._frame_seq
@@ -1037,7 +1038,16 @@ class FastActor:
                         await self.overlay.status("working", f"Fill {len(cell_labels)} cells")
                     jpeg = await self._capture_masked(region=eff_region, scale=1.0, quality=88)
                     a1_re = re.compile(r"^[A-Za-z]{1,2}\d{1,3}$")
-                    has_a1 = any(a1_re.match(lbl.strip()) for lbl in cell_labels)
+                    a1_prefix_re = re.compile(r"^([A-Za-z]{1,2}\d{1,3})(?:\b|\s*[:(\-])")
+                    def _extract_a1(label_s: str) -> str | None:
+                        ls = label_s.strip()
+                        if a1_re.match(ls):
+                            return ls.upper()
+                        m_pre = a1_prefix_re.match(ls)
+                        if m_pre:
+                            return m_pre.group(1).upper()
+                        return None
+                    has_a1 = any(_extract_a1(lbl) is not None for lbl in cell_labels)
                     name_box_pt: tuple[float, float] | None = None
                     if has_a1 and self._use_fast_ocr:
                         ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
@@ -1060,10 +1070,23 @@ class FastActor:
                                             (w.y1 + w.y2) * 500.0 / nh_im,
                                         )
                                         break
+                                if name_box_pt is None and fx_hits:
+                                    # Anchor directly left of the formula bar `fx` icon even if Name Box text OCR drops/garbles "A1"
+                                    fx0 = min(fx_hits, key=lambda w: w.y1)
+                                    est_x_px = max(4.0, fx0.x1 - 165.0 * (nw_im / 1280.0))
+                                    est_y_px = (fx0.y1 + fx0.y2) * 0.5
+                                    name_box_pt = (
+                                        est_x_px * 1000.0 / nw_im,
+                                        est_y_px * 1000.0 / nh_im,
+                                    )
+                                if name_box_pt is not None:
+                                    self._cached_name_box_pt = name_box_pt
                             except Exception:
                                 name_box_pt = None
+                    if has_a1 and name_box_pt is None and self._cached_name_box_pt is not None:
+                        name_box_pt = self._cached_name_box_pt
 
-                    non_a1 = [lbl for lbl in cell_labels if not (name_box_pt is not None and a1_re.match(lbl.strip()))]
+                    non_a1 = [lbl for lbl in cell_labels if not (name_box_pt is not None and _extract_a1(lbl) is not None)]
                     non_a1_map: dict[str, PointingResult | None] = {}
                     if non_a1:
                         sub_res, dh_ocr, dh_vlm, dh_kv = await self._locate_batch(
@@ -1081,8 +1104,8 @@ class FastActor:
                                 total_ms=round(monotonic_ms() - t_start, 2),
                                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                             )
-                        lbl_s = lbl.strip()
-                        if name_box_pt is not None and a1_re.match(lbl_s):
+                        a1_ref = _extract_a1(lbl)
+                        if name_box_pt is not None and a1_ref is not None:
                             # Jump straight to exact cell via Name Box -> zero pixel-offset error!
                             nb_res = PointingResult(
                                 status="found",
@@ -1092,7 +1115,7 @@ class FastActor:
                                 match_count=1,
                             )
                             ok_nb, blocked_v = await self._execute_click(
-                                f"name_box:{lbl_s}", nb_res, eff_region, color="cyan",
+                                f"name_box:{a1_ref}", nb_res, eff_region, color="cyan",
                             )
                             if not ok_nb:
                                 rp = blocked_v.to_review_prompt() if blocked_v else None
@@ -1112,7 +1135,7 @@ class FastActor:
                             ocr_hits += 1
                             await asyncio.sleep(0.02)
                             await self._press_chord("ctrl+a", hold_ms=4.0)
-                            await self._type_text(lbl_s.upper(), instant_paste=False)
+                            await self._type_text(a1_ref, instant_paste=False)
                             await self._press_chord("return", hold_ms=5.0)
                             await asyncio.sleep(0.04)
                         else:
