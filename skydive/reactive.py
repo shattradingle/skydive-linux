@@ -2116,11 +2116,11 @@ class ReactiveControl:
                     "nothing", "screen", "camera", "view", "feed", "stream", "video", "audio",
                     "field", "card", "box", "one", "up", "now", "again",
                 }
-                for m_dyn in _re.finditer(
+                for m_dyn in re.finditer(
                     r"\b(?:hide|cover|mask|redact|protect|block|blur)\s+(?:the\s+|my\s+|their\s+|that\s+|this\s+)?([a-z][a-z ]{2,22}?)(?=[.,!?;:]|\s+(?:now|please|again|and|or|then|too|for|from|on|in|quickly|fast)\b|$)",
                     low,
                 ):
-                    cand = _re.sub(r"\s+", " ", m_dyn.group(1)).strip()
+                    cand = re.sub(r"\s+", " ", m_dyn.group(1)).strip()
                     if not cand or cand in _FILLER_TGT or any(w in _FILLER_TGT for w in cand.split() if len(cand.split()) == 1):
                         continue
                     pos = m_dyn.start(1)
