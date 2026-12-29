@@ -711,7 +711,7 @@ class ChunkPlanner:
         self._supports_reasoning_effort = True
         self._supports_json_mode = True
         self._model_cooldowns: dict[str, float] = {}
-        self.transport = VisionTransport(stream=stream_http, timeout_s=request_timeout_s or (12 if realtime else 60))
+        self.transport = VisionTransport(stream=stream_http, timeout_s=request_timeout_s or (7.5 if realtime else 60))
         self.trace_fn = trace_fn
         self.audio_source = audio_source
         self._cancel = asyncio.Event()
@@ -1484,9 +1484,9 @@ class ChunkPlanner:
                         if resp.status_code == 429:
                             ra_hdr = resp.headers.get("retry-after", "").strip()
                             try:
-                                cd = min(60.0, max(30.0, float(ra_hdr))) if ra_hdr else 45.0
+                                cd = min(30.0, max(8.0, float(ra_hdr))) if ra_hdr else 12.0
                             except ValueError:
-                                cd = 45.0
+                                cd = 12.0
                             self._model_cooldowns[payload["model"]] = time.monotonic() + cd
                         if model_idx + 1 < len(ordered_models):
                             model_idx += 1

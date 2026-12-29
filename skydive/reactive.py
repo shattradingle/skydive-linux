@@ -515,10 +515,23 @@ class ReactiveControl:
             min_w = max(75, int(round(w * 0.065)))
             for idx in range(1, num):
                 x, y, cw, ch, _area = stats[idx]
-                if cw < min_w or ch > 22:
+                if cw < min_w or ch > 16:
                     continue
-                raw_cnt = int(warm[y : y + ch, x : x + cw].sum())
+                sub_w = warm[y : y + ch, x : x + cw]
+                raw_cnt = int(sub_w.sum())
                 if raw_cnt < max(120, cw * 2):
+                    continue
+                # Reject fat orange object clusters (e.g. fish icons: h=21..30, raw/w=10..14, med_h=12..15, blobs=1..3)
+                # Real horizontal dashed warning bars are thin (raw/w ~4, med_h ~5-6) with >=5 dashes
+                if (raw_cnt / float(cw)) > 6.5:
+                    continue
+                col_sums = sub_w.sum(axis=0)
+                act = col_sums[col_sums > 0]
+                if act.size == 0 or float(np.median(act)) > 8.5:
+                    continue
+                n_raw, _rl, rs, _rc = cv2.connectedComponentsWithStats(sub_w)
+                n_dashes = sum(1 for k in range(1, n_raw) if int(rs[k, cv2.CC_STAT_AREA]) >= 15)
+                if n_dashes < 5:
                     continue
                 cy = y + 0.5 * ch
                 # Skip if a bright cyan stroke already spans this warning line
