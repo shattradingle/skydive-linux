@@ -71,7 +71,7 @@ _EARLY_EXIT_RE = re.compile(
     re.IGNORECASE,
 )
 _PROTECTED_CHROME_RE = re.compile(
-    r"\b(sound\s*(?:on|off)|muted?|unmute|exit|quit|leave\s+game|records|agent\s*guide)\b",
+    r"\b(sound(?:\s*(?:on|off|an))?|muted?|unmute|exit|quit|leave\s+game|records|agent\s*guide)\b",
     re.IGNORECASE,
 )
 
@@ -637,9 +637,16 @@ class FastActor:
             if not m:
                 return ""
             matched = m.group(1).strip()
+            matched_low = matched.lower()
+            # Never click a header audio toggle that is already on (clicking it mutes audio),
+            # even if instructions mention "turn on sound". Only allow when clearly off/muted.
+            if matched_low.startswith("sound"):
+                if "off" in matched_low and any(k in goal_low for k in ("sound", "unmute", "audio")):
+                    return ""
+                return matched
             # Allow if the user goal explicitly asks for this control
-            tok = matched.lower().split()[0]
-            if matched.lower() in goal_low or (tok in ("exit", "quit", "mute", "unmute", "records") and tok in goal_low):
+            tok = matched_low.split()[0]
+            if matched_low in goal_low or (tok in ("exit", "quit", "mute", "unmute", "records") and tok in goal_low):
                 return ""
             return matched
 

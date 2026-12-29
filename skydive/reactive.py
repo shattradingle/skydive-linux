@@ -849,91 +849,141 @@ class ReactiveControl:
             raise ValueError("speech_loop needs live audio and a key")
         if step.stop_keys and parse_key_spec(step.stop_keys)[1] is None:
             raise ValueError("unknown stop key")
+        orig_partial = getattr(self.source, "partial_interval_s", None)
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.18:
+            self.source.partial_interval_s = 0.18
         next_press = self.start
         count = 0
-        while time.monotonic() < self.deadline and not self.interrupted():
-            for event in self.speech():
-                # Avoid committing to unfinished negations or quotes.
-                if event.partial and not step.addressee:
-                    continue
-                if addressed_stop(event.text, step.addressee, require_name=False):
-                    delay = (time.monotonic() - event.received) * 1000
-                    if step.stop_keys:
-                        await self.actor._press_chord(step.stop_keys)
-                    self.result.status = "interrupted"
-                    self.result.metrics.update(reaction_ms=round(delay, 2), stopped=True, presses=count)
-                    return
-            if time.monotonic() >= next_press:
-                await self.actor._press_chord(step.keys)
-                count += 1
-                next_press = time.monotonic() + max(0.08, step.interval_ms / 1000)
-            await asyncio.sleep(0.01)
-        self.result.metrics.update(presses=count, stopped=False)
+        try:
+            while time.monotonic() < self.deadline and not self.interrupted():
+                for event in self.speech():
+                    # Avoid committing to unfinished negations or quotes.
+                    if event.partial and not step.addressee:
+                        continue
+                    if addressed_stop(event.text, step.addressee, require_name=False):
+                        delay = (time.monotonic() - event.received) * 1000
+                        if step.stop_keys:
+                            await self.actor._press_chord(step.stop_keys)
+                        self.result.status = "interrupted"
+                        self.result.metrics.update(reaction_ms=round(delay, 2), stopped=True, presses=count)
+                        return
+                if time.monotonic() >= next_press:
+                    await self.actor._press_chord(step.keys)
+                    count += 1
+                    next_press = time.monotonic() + max(0.08, step.interval_ms / 1000)
+                await asyncio.sleep(0.01)
+            self.result.metrics.update(presses=count, stopped=False)
+        finally:
+            if isinstance(orig_partial, (int, float)):
+                self.source.partial_interval_s = orig_partial
 
     async def audio_trigger(self) -> None:
-        from .audio_dsp import detect_reference_change, matches_phrase
+        import statistics
+
+        from .audio_dsp import matches_phrase
 
         dsp = getattr(self.source, "dsp", None)
         step = self.step
         if dsp is None or parse_key_spec(step.keys)[1] is None:
             raise ValueError("audio_trigger needs a DSP source and a key")
         length = int(step.sample_notes)
-        if not 0 <= length <= 32:
+        if not -1 <= length <= 32:
             raise ValueError("invalid sample length")
+        auto_length = length < 0
         reset_on_pause_ms = int(getattr(step, "reset_on_pause_ms", 0) or 0)
         if reset_on_pause_ms < 0:
             raise ValueError("invalid reset_on_pause_ms")
         pause_s = reset_on_pause_ms / 1000.0
         on_beat = bool(getattr(step, "on_beat", False))
         notes: list[int] = []
-        phrase_events: list[Any] = []
+        ref_levels: list[float] = []
         relearning = False
         resets = 0
         seq = hits = 0
         reference: list[int] = []
+        target_len = 0 if auto_length else length
+        last_ts: float | None = None
+        playback_seen = 0
         # Include notes from up to 2.5s before step start when learning a sample phrase so we don't miss its attack.
-        cutoff = self.start - 2.5 if length else self.start
+        cutoff = self.start - 2.5 if (length != 0) else self.start
         try:
             while time.monotonic() < self.deadline and not self.interrupted():
                 for event in dsp.since(seq):
                     seq = event.seq
                     if event.timestamp < cutoff:
                         continue
-                    if length:
-                        if event.midi is None:
-                            continue
-                        if pause_s > 0.0:
-                            if phrase_events:
-                                gap_s = float(event.timestamp) - float(phrase_events[-1].timestamp)
-                                if gap_s >= pause_s:
-                                    notes.clear()
-                                    if len(reference) < length:
-                                        reference.clear()
-                                        phrase_events.clear()
-                                    else:
-                                        relearning = True
-                                        phrase_events = [phrase_events[-1]]
-                                elif not relearning:
-                                    phrase_events = [phrase_events[-1]]
-                            phrase_events.append(event)
-                        if len(reference) < length:
-                            reference.append(int(event.midi))
-                            continue
-                        if relearning:
-                            new_ref = detect_reference_change(
-                                phrase_events,
-                                silence_gap_s=pause_s,
-                                min_notes=length,
-                            )
-                            if new_ref is not None:
-                                reference = new_ref[:length]
+                    if length != 0:
+                        ev_midi = getattr(event, "midi", None)
+                        ev_lvl = float(getattr(event, "level", 0.0) or 0.0)
+                        ev_ts = float(event.timestamp)
+                        learning = (target_len == 0) or (len(reference) < target_len) or relearning
+                        if learning:
+                            if ev_midi is None:
+                                # Non-tonal speech/noise clears any incomplete musical reference buffer.
+                                reference.clear()
+                                ref_levels.clear()
+                                last_ts = ev_ts
+                                continue
+                            gap = (ev_ts - last_ts) if last_ts is not None else 0.0
+                            if auto_length and len(reference) >= 3 and gap >= 0.90:
+                                # Silence gap after a clean tonal phrase locks in auto-detected phrase length.
+                                target_len = len(reference)
+                                if relearning:
+                                    resets += 1
+                                    self.result.metrics["reference_resets"] = resets
+                                    relearning = False
                                 notes.clear()
-                                phrase_events = [event]
-                                relearning = False
-                                resets += 1
-                                self.result.metrics["reference_resets"] = resets
+                                playback_seen = 0
+                                # Process this post-gap event as the first playback note below.
+                                learning = False
+                            else:
+                                if reference and gap >= 0.95:
+                                    reference.clear()
+                                    ref_levels.clear()
+                                reference.append(int(ev_midi))
+                                if ev_lvl > 0.0:
+                                    ref_levels.append(ev_lvl)
+                                last_ts = ev_ts
+                                if target_len > 0 and len(reference) == target_len:
+                                    if relearning:
+                                        resets += 1
+                                        self.result.metrics["reference_resets"] = resets
+                                        relearning = False
+                                    notes.clear()
+                                    playback_seen = 0
+                                continue
+
+                        # Playback phase
+                        gap = (ev_ts - last_ts) if last_ts is not None else 0.0
+                        # Only treat a silence pause or speech burst as a mid-stream reference change
+                        # once playback has actually started (so the post-sample silence gap never resets).
+                        if pause_s > 0.0 and playback_seen >= max(1, len(reference)) and (
+                            gap >= pause_s or ev_midi is None
+                        ):
+                            relearning = True
+                            reference.clear()
+                            ref_levels.clear()
+                            notes.clear()
+                            playback_seen = 0
+                            if auto_length:
+                                target_len = 0
+                            if ev_midi is not None:
+                                reference.append(int(ev_midi))
+                                if ev_lvl > 0.0:
+                                    ref_levels.append(ev_lvl)
+                            last_ts = ev_ts
                             continue
-                        notes.append(int(event.midi))
+                        last_ts = ev_ts
+                        if ev_midi is None:
+                            continue
+                        # General lead-melody level gating: ignore quiet background accompaniment notes
+                        # when lead amplitude was measured during the clean sample phrase.
+                        if ref_levels and ev_lvl > 0.0:
+                            ref_med = statistics.median(ref_levels)
+                            if ev_lvl < 0.45 * ref_med:
+                                continue
+                        notes.append(int(ev_midi))
+                        playback_seen += 1
                         if not matches_phrase(notes, reference, transpose=step.transpose):
                             continue
                         notes.clear()

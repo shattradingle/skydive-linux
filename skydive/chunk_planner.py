@@ -359,25 +359,25 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
 - select_by_speech: remember successive image previews and choose among thumbnails using live spoken relative references. Set repeat and track_timeout_ms.
 - speech_loop: keys (repeated), interval_ms, addressee (your name), stop_keys, track_timeout_ms.
   Use for repeated keypress work while listening for a direct stop command, ignoring negations, quotes and other names.
-- audio_trigger: keys, sample_notes:N (learn first N notes then trigger on exact pitch match, 0=each onset), transpose:bool, reset_on_pause_ms:N (relearn reference after pause), on_beat:bool (align press to next beat), repeat, track_timeout_ms.
+- audio_trigger: keys, sample_notes:N (learn first N tonal notes then trigger on exact pitch match; -1=auto-detect sample phrase length before silence gap; 0=each onset), transpose:bool, reset_on_pause_ms:N (relearn reference after mid-track pause or speech), on_beat:bool (align press to next beat), repeat, track_timeout_ms.
 - hold_key: keys:"s", hold_ms. All boxes and points use 0..1000. Use track_timeout_ms to bound listening.
 """
 
 LIVE_PROMPT = """Control the visible desktop in real time. Emit one terse JSON object, no markdown:
-{"steps":[{"kind":"click","target":"visible label or @xy:500,650"}],"memory_set":{"fact":"value"},"done":false}.
-Use the cyan 0..1000 grid. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
+{"steps":[{"kind":"click","target":"@xy:500,650"}],"memory_set":{"fact":"value"},"done":false}.
+Use the cyan 0..1000 grid. Prefer direct "@xy:X,Y" coordinates for visible buttons/canvas elements to avoid OCR misses. Image 1 is NOW. Extra images follow the turn text labels: a numbered timeline strip (#1..#N, T-X.Xs; amber [VOICE ONSET] marks speech start) when present (Image 2), and/or a [Pinned Visual Memory] contact sheet (Image 2, or Image 3 when a timeline strip is also attached).
 Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags:[[from,to]]), fill_cells(fields:[["@xy:x,y","val"]]), hotkey(keys), type_text(text).
-Choose the right local real-time control for fast tasks (arm it in the SAME chunk as Start, and re-arm on new rounds):
-- Identical objects physically shuffling/swapping -> watch_and_track(repeat according to the instructions) (NEVER for slideshows, grids, drawing, or audio).
-- Remembering sequential image previews and selecting from thumbnails by spoken time references (including corrections) -> select_by_speech(repeat, track_timeout_ms) (arm BEFORE the first preview).
+Choose the right local real-time control for fast tasks (arm it in the SAME chunk as clicking Start, and re-arm on new rounds):
+- Identical objects physically shuffling/swapping -> watch_and_track(repeat:<total rounds>, follow_cursor:true, click_after:true) (NEVER for slideshows, grids, drawing, or audio).
+- Remembering sequential image previews and selecting from thumbnails by spoken time references (including corrections) -> select_by_speech(repeat:15, track_timeout_ms:60000) (arm BEFORE the first preview in the same chunk as Start!).
 - Drawing curves/bridges/roofs -> draw_path(points:[[x,y],...], drag_duration_ms:220).
-- Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms, addressee, stop_keys, track_timeout_ms).
-- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes, transpose, reset_on_pause_ms, on_beat, repeat, track_timeout_ms).
+- Repeated keypress while listening for a direct stop command -> speech_loop(keys, interval_ms:140, addressee, stop_keys, track_timeout_ms:50000).
+- Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:20, track_timeout_ms:60000).
 - Triggering on visual impacts/falling notes/color cues -> watch_trigger(watch_box or cues, keys, color, baseline_mode, threshold, repeat, track_timeout_ms).
 - Press-and-hold tracking a moving box/element -> hold_and_track(target, release_on, reacquire_label, track_timeout_ms).
 - Velocity-lead tracking & timed firing on moving target -> servo_target(target or start_xy, lead_ms, watch_box, trigger_color, trigger_keys, reacquire_label, repeat, track_timeout_ms).
 Pin facts, rules, and corrections in memory_set before they vanish. Pin visual regions across view changes with memory_pin_crop:[{"key","box":[x1,y1,x2,y2],"note"}] and focus them with memory_recall:["key"]. Use memory_delete for stale text or visual keys. Act on the latest request.
-Never operate page header controls, mute, exit or navigate away, unless explicitly asked. Do not keep clicking Start. Only return done:true at the final result with no actions.
+Never operate page header controls (Records, Exit, Agent Guide, Sound on) unless explicitly asked. If header already shows "Sound on", do NOT click it (clicking mutes audio). Do not keep clicking Start. Wait silently during automatic transitions/countdowns. Only return done:true at the final result with no actions.
 """
 
 
@@ -1358,7 +1358,12 @@ class ChunkPlanner:
                         self._trace("request", **self.transport.last)
                     if resp.status_code in (429, 502, 503, 504) and http_try < 4:
                         if resp.status_code == 429:
-                            self._model_cooldowns[payload["model"]] = time.monotonic() + 20.0
+                            ra_hdr = resp.headers.get("retry-after", "").strip()
+                            try:
+                                cd = min(60.0, max(30.0, float(ra_hdr))) if ra_hdr else 45.0
+                            except ValueError:
+                                cd = 45.0
+                            self._model_cooldowns[payload["model"]] = time.monotonic() + cd
                         if model_idx + 1 < len(ordered_models):
                             model_idx += 1
                             payload["model"] = ordered_models[model_idx]

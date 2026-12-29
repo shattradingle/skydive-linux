@@ -342,8 +342,9 @@ class FastOCR:
         is_dark = float(ImageStat.Stat(img).mean[0]) < 128.0
         gray = ImageOps.invert(img) if is_dark else img
         if max(iw, ih) < 320:
-            iw, ih = iw * 2, ih * 2
-            gray = gray.resize((iw, ih), Image.Resampling.BILINEAR)
+            scale = 3 if max(iw, ih) <= 200 else 2
+            iw, ih = iw * scale, ih * scale
+            gray = gray.resize((iw, ih), Image.Resampling.BICUBIC)
         words = self._scan_gray_bytes(gray.tobytes(), iw, ih)
         return " ".join(w.word for w in words)
 

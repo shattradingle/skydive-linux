@@ -277,6 +277,62 @@ async def test_audio_trigger_detects_new_reference_phrase_after_pause():
     assert seat.keys == [(57, True), (57, False), (57, True), (57, False)]
 
 
+async def test_audio_trigger_lead_level_gating_speech_relearn_and_auto_length():
+    t0 = time.monotonic()
+    # Sample (5 lead notes, lvl=0.09), 1.8s post-sample gap (must NOT wipe sample!),
+    # playback with interleaved quiet bass notes (lvl=0.02 < 0.45*0.09) + transposed match,
+    # then spoken non-tonal burst + new 4-note sample + 1.5s post-sample gap + match!
+    timeline = [
+        SimpleNamespace(seq=1, timestamp=t0 + 0.00, midi=64, level=0.09),
+        SimpleNamespace(seq=2, timestamp=t0 + 0.30, midi=71, level=0.09),
+        SimpleNamespace(seq=3, timestamp=t0 + 0.60, midi=69, level=0.09),
+        SimpleNamespace(seq=4, timestamp=t0 + 0.90, midi=68, level=0.09),
+        SimpleNamespace(seq=5, timestamp=t0 + 1.20, midi=64, level=0.09),
+        # 1.8s silence gap before playback begins
+        SimpleNamespace(seq=6, timestamp=t0 + 3.00, midi=69, level=0.085),
+        SimpleNamespace(seq=7, timestamp=t0 + 3.15, midi=47, level=0.019),  # quiet bass filler
+        SimpleNamespace(seq=8, timestamp=t0 + 3.30, midi=76, level=0.085),
+        SimpleNamespace(seq=9, timestamp=t0 + 3.45, midi=52, level=0.018),  # quiet bass filler
+        SimpleNamespace(seq=10, timestamp=t0 + 3.60, midi=74, level=0.085),
+        SimpleNamespace(seq=11, timestamp=t0 + 3.90, midi=73, level=0.085),
+        SimpleNamespace(seq=12, timestamp=t0 + 4.20, midi=69, level=0.085),  # +5 transposed match #1!
+        # Spoken announcement (non-tonal + noisy speech)
+        SimpleNamespace(seq=13, timestamp=t0 + 5.00, midi=None, level=0.12),
+        SimpleNamespace(seq=14, timestamp=t0 + 5.20, midi=58, level=0.15),
+        SimpleNamespace(seq=15, timestamp=t0 + 5.40, midi=None, level=0.11),
+        # New 4-note sample phrase
+        SimpleNamespace(seq=16, timestamp=t0 + 6.00, midi=72, level=0.09),
+        SimpleNamespace(seq=17, timestamp=t0 + 6.30, midi=74, level=0.09),
+        SimpleNamespace(seq=18, timestamp=t0 + 6.60, midi=76, level=0.09),
+        SimpleNamespace(seq=19, timestamp=t0 + 6.90, midi=79, level=0.09),
+        # 1.5s silence gap before resumed playback
+        SimpleNamespace(seq=20, timestamp=t0 + 8.40, midi=70, level=0.085),
+        SimpleNamespace(seq=21, timestamp=t0 + 8.70, midi=72, level=0.085),
+        SimpleNamespace(seq=22, timestamp=t0 + 9.00, midi=74, level=0.085),
+        SimpleNamespace(seq=23, timestamp=t0 + 9.30, midi=77, level=0.085),  # -2 transposed match #2!
+    ]
+
+    class FeedDSP:
+        def since(self, seq: int = 0):
+            return [e for e in timeline if e.seq > seq]
+
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=FeedDSP()))
+    step = ActorStep(
+        "audio_trigger",
+        keys="space",
+        sample_notes=-1,
+        transpose=True,
+        reset_on_pause_ms=1000,
+        repeat=2,
+        track_timeout_ms=1000,
+    )
+    res = await actor.run_chunk([step])
+    assert res.ok
+    assert seat.keys == [(57, True), (57, False), (57, True), (57, False)]
+    assert res.steps[0].detail.get("reference_resets") == 1
+
+
 async def test_audio_trigger_on_beat_alignment_and_cancellation():
     # Verify _parse_steps_list wires reset_on_pause_ms and on_beat
     parsed = _parse_steps_list(

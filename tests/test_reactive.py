@@ -144,3 +144,26 @@ async def test_audio_trigger_from_live_events():
     actor = FastActor(seat, audio_source=SimpleNamespace(dsp=Source()))
     result = await actor.run_chunk([ActorStep("audio_trigger", keys="space", track_timeout_ms=100)])
     assert result.ok and seat.keys == [(57, True), (57, False)]
+
+
+async def test_chrome_guard_blocks_sound_on_even_when_goal_mentions_sound():
+    from skydive.pointing import PointingResult
+
+    seat = Seat()
+    actor = FastActor(seat, guard_session_chrome=True)
+    actor._active_goal = "1. Turn on sound. Watch the slideshow without clicking."
+    hit = PointingResult(status="found", point=(880.0, 35.0), bbox=(850.0, 20.0, 910.0, 50.0), source="direct_xy")
+    assert actor._check_chrome_guard("Sound on", hit)
+    assert not actor._check_chrome_guard("Sound off", hit)
+
+
+async def test_speech_loop_temporarily_tightens_partial_interval():
+    seat = Seat()
+    src = SeatAudioTranscriber("test", partial_interval_s=0.65)
+    actor = FastActor(seat, audio_source=src)
+    speech = ActorStep("speech_loop", keys="enter", addressee="Nova", stop_keys="space", track_timeout_ms=120)
+    task = asyncio.create_task(actor.run_chunk([speech]))
+    await asyncio.sleep(0.03)
+    assert src.partial_interval_s <= 0.18
+    await task
+    assert src.partial_interval_s == pytest.approx(0.65)
