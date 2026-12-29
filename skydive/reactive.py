@@ -824,8 +824,16 @@ class ReactiveControl:
 
         clicks = 0
         max_clicks = 32
-        rgb0, _, _ = await self.capture_rgb()
-        targets, bulbs = _detect_row(rgb0)
+        targets: list[tuple[float, float, Any]] = []
+        bulbs: list[tuple[float, float, Any]] = []
+        # Poll briefly in case match_color_row fired right during a fade/transition onto the color row
+        wait_end = min(self.deadline, time.monotonic() + 2.5)
+        while time.monotonic() < wait_end and not self.interrupted():
+            rgb0, _, _ = await self.capture_rgb()
+            targets, bulbs = _detect_row(rgb0)
+            if targets and len(targets) == len(bulbs) and len(targets) >= 2:
+                break
+            await asyncio.sleep(0.08)
         if not targets or len(targets) != len(bulbs):
             self.result.status = "not_found"
             self.result.metrics.update(targets=len(targets), bulbs=len(bulbs))
