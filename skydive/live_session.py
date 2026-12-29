@@ -71,7 +71,7 @@ LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation ag
 Use the provided tools to control the desktop cleanly and efficiently:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Key step kinds:
-  - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for ALL labeled buttons — e.g. `"Start"`, `"Submit"`, `"Step done"`, color/mode/option buttons — ALWAYS pass the EXACT visible button text label first! FastOCR automatically ignores wrapped paragraph/message text and hits the real button center to 0.1 px. ONLY use `@xy:X,Y` from the cyan 0..1000 grid for unlabeled canvas shapes/icons or if OCR returns `not_found` — if a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
+  - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for ALL labeled buttons — e.g. `"Start"`, `"Step done"`, color/mode/option buttons — ALWAYS pass the EXACT visible button text label first! FastOCR automatically ignores wrapped paragraph/message text and hits the real button center to 0.1 px. ONLY use `@xy:X,Y` from the cyan 0..1000 grid for unlabeled canvas shapes/icons or if OCR returns `not_found` — if a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
@@ -104,6 +104,7 @@ Rules:
 - In spreadsheets: read column letters, row numbers, and active Name Box; match rows by label name (NOT position); Row 1 is the header row and the FIRST data/item row is ALWAYS Row 2 (double-check the left row-number column before choosing cell refs!). When a spreadsheet shows an `fx` formula bar + Name Box, pass exact column-row cell refs in `fill_cells` (e.g. `fields: [["F9", "1459"], ["G9", "380"], ["H12", "800"]]`) so Skydive jumps via the Name Box with zero offset error! ONLY target data cells (col >= B, row >= 2) — NEVER overwrite Column A row labels or Row 1 headers! Batch all known cell edits in ONE `fill_cells` call.
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.
+- When assigning icons/items into a schedule grid with a corner checkmark button, click each item to inspect its notes/constraints, place ALL items into the grid (visually confirm the grid holds every item!), and ONLY THEN click the corner checkmark button.
 """
 
 _QUERY_SECRET_RE = re.compile(
@@ -2233,6 +2234,7 @@ class LiveOmniSession:
             tool=name,
             call_id=call_id,
             ok=bool(response.get("ok", False)),
+            error=str(response.get("error") or "")[:120],
             latency_ms=elapsed_ms,
         )
 
