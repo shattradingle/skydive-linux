@@ -77,6 +77,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
   - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — ALWAYS arm the matching controller in the SAME Turn-1 `act` call right after clicking Start, with `track_timeout_ms: 300000`!):
     - Row of small colored target dots/swatches directly above a row of larger clickable glowing color-cycling bulbs/buttons -> ALWAYS call `{"kind": "match_color_row", "track_timeout_ms": 12000}` immediately instead of clicking bulbs one by one!
+    - Row of dashed gray silhouette slots directly above a row of colored icon/poster cards -> ALWAYS call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` immediately instead of dragging cards one by one!
     - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
     - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
     - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
@@ -105,8 +106,8 @@ Rules:
 - Do NOT spam `wait_settle` — live video and audio already stream continuously; either take the concrete action or wait silently until it is time to act.
 - Act immediately on new spoken instructions heard in the live audio stream.
 - Whenever a row of small colored target dots/swatches appears directly above larger clickable glowing color-cycling bulbs (even mid-level after a transition), IMMEDIATELY call `{"kind": "match_color_row", "track_timeout_ms": 12000}` — do NOT click the bulbs manually one by one!
-- When matching colored icon cards onto gray silhouette slots, match every card directly by icon shape in a single batched `drag_many` call for zero mistakes.
-- When assigning icons/items into a schedule grid with a corner checkmark button, keep memory notes minimal (do NOT spam `memory_set`), click each icon briefly to check its arrival/stage constraints if unsure, place ALL icons into open slots (via `drag` or click-icon + click-slot) before the timer runs low, visually confirm the grid holds every icon, and ONLY THEN click the corner checkmark button.
+- Whenever dashed gray silhouette slots appear directly above colored icon/poster cards, IMMEDIATELY call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` for 100% accurate shape matching in one pass!
+- When assigning icons/items into a schedule grid with a corner checkmark button, keep memory notes minimal (do NOT spam `memory_set`), IMMEDIATELY place ALL unplaced icons into open stage/time slots (clicking an icon then clicking a slot, or dragging, until zero icons remain in the bottom tray!), visually confirm EVERY icon is inside the grid, and ONLY THEN click the corner checkmark button. Never stop early after placing just 1 icon!
 """
 
 _QUERY_SECRET_RE = re.compile(
@@ -733,6 +734,7 @@ _REACTIVE_STEP_KINDS = frozenset(
         "bridge_gaps",
         "sort_topview",
         "match_color_row",
+        "match_silhouettes",
         "draw_paths",
         "servo_target",
         "audio_trigger",

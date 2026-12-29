@@ -20,6 +20,7 @@ KINDS = frozenset({
     "bridge_gaps",
     "sort_topview",
     "match_color_row",
+    "match_silhouettes",
     "hold_and_track",
     "watch_trigger",
     "watch_cue_bars",
@@ -962,6 +963,131 @@ class ReactiveControl:
                 bx, by, b_col = bulbs_n[idx]
         self.result.metrics.update(matched=len(targets), clicks=clicks)
 
+    async def match_silhouettes(self) -> None:
+        """General visual matcher dragging colored bottom icon cards onto matching gray top silhouettes.
+
+        Detects saturated rectangular cards in the lower band, isolates each card icon against its
+        smooth gradient background, isolates each neutral-gray silhouette directly above it, solves
+        optimal one-to-one pairing via soft-blur IoU + cosine similarity (Hungarian assignment), and
+        drags every card onto its matched silhouette in a single fast pass.
+        """
+        import cv2
+        import numpy as np
+        from .tracking import _hungarian_min_cost
+
+        def _pad_sq(crop: Any, size: int = 48) -> Any:
+            ch, cw = crop.shape
+            side = max(ch, cw)
+            sq = np.zeros((side, side), np.uint8)
+            oy, ox = (side - ch) // 2, (side - cw) // 2
+            sq[oy : oy + ch, ox : ox + cw] = crop
+            return cv2.resize(sq.astype(np.float32), (size, size), interpolation=cv2.INTER_AREA)
+
+        def _extract_pairs(rgb: Any) -> tuple[list[tuple[int, int, int, int]], list[Any], list[Any]]:
+            h, w = rgb.shape[:2]
+            y0b, y1b, x0, x1 = int(h * 0.62), int(h * 0.89), int(w * 0.14), int(w * 0.86)
+            sub_b = rgb[y0b:y1b, x0:x1]
+            if sub_b.size == 0:
+                return [], [], []
+            hsv_b = cv2.cvtColor(sub_b, cv2.COLOR_RGB2HSV)
+            card_m = ((hsv_b[:, :, 1] > 70) & (hsv_b[:, :, 2] > 95)).astype(np.uint8)
+            card_m = cv2.morphologyEx(card_m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+            n, _lbl, st, _ct = cv2.connectedComponentsWithStats(card_m)
+            cards: list[tuple[int, int, int, int]] = []
+            for i in range(1, n):
+                a = int(st[i, cv2.CC_STAT_AREA])
+                cw, ch = int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT])
+                if a > 5000 and ch > 100 and cw > 60:
+                    cards.append((x0 + int(st[i, cv2.CC_STAT_LEFT]), y0b + int(st[i, cv2.CC_STAT_TOP]), cw, ch))
+            cards.sort(key=lambda b: b[0])
+            if len(cards) < 2:
+                return [], [], []
+            cm: list[Any] = []
+            sm: list[Any] = []
+            y0t, y1t = int(h * 0.345), int(h * 0.560)
+            for bx, by, bw, bh in cards:
+                px, py = max(6, bw // 10), max(12, bh // 7)
+                cp = rgb[by + py : by + bh - py, bx + px : bx + bw - px]
+                if cp.size == 0:
+                    return [], [], []
+                bg_row = np.median(np.concatenate([cp[:, :4, :], cp[:, -4:, :]], axis=1).astype(np.float32), axis=1)
+                diff = np.linalg.norm(cp.astype(np.float32) - bg_row[:, None, :], axis=2)
+                cmask = (diff > 36.0).astype(np.uint8)
+                cmask = cv2.morphologyEx(cmask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+                ys, xs = np.where(cmask > 0)
+                cm.append(_pad_sq(cmask[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]) if xs.size >= 50 else np.zeros((48, 48), np.float32))
+
+                spx = max(12, bw // 7)
+                sp = rgb[y0t:y1t, bx + spx : bx + bw - spx]
+                if sp.size == 0:
+                    return [], [], []
+                shsv = cv2.cvtColor(sp, cv2.COLOR_RGB2HSV)
+                slum = sp.mean(axis=2).astype(np.float32)
+                bg_l = float(np.percentile(slum, 25))
+                smask = ((shsv[:, :, 1] < 58) & (slum > bg_l + 18.0)).astype(np.uint8)
+                smask = cv2.morphologyEx(smask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+                sys_i, sxs_i = np.where(smask > 0)
+                sm.append(_pad_sq(smask[sys_i.min() : sys_i.max() + 1, sxs_i.min() : sxs_i.max() + 1]) if sxs_i.size >= 40 else np.zeros((48, 48), np.float32))
+            return cards, cm, sm
+
+        def _sim(a: Any, b: Any) -> float:
+            ab = cv2.GaussianBlur(a, (5, 5), 1.3)
+            bb = cv2.GaussianBlur(b, (5, 5), 1.3)
+            na, nb = float(np.linalg.norm(ab)), float(np.linalg.norm(bb))
+            cos = float(np.sum(ab * bb) / (na * nb)) if na > 1e-4 and nb > 1e-4 else 0.0
+            inter = float(np.sum(np.minimum(a, b)))
+            union = float(np.sum(np.maximum(a, b)))
+            iou = inter / union if union > 1e-4 else 0.0
+            return 0.50 * iou + 0.50 * cos
+
+        cards: list[tuple[int, int, int, int]] = []
+        cm: list[Any] = []
+        sm: list[Any] = []
+        slot_cy = 0
+        wait_end = min(self.deadline, time.monotonic() + 2.5)
+        while time.monotonic() < wait_end and not self.interrupted():
+            rgb0, _, _ = await self.capture_rgb()
+            slot_cy = int(round(rgb0.shape[0] * 0.452))
+            cards, cm, sm = _extract_pairs(rgb0)
+            if len(cards) >= 2:
+                break
+            await asyncio.sleep(0.08)
+        if len(cards) < 2:
+            self.result.status = "not_found"
+            self.result.metrics.update(cards=len(cards))
+            return
+
+        n = len(cards)
+        cost = np.zeros((n, n), dtype=np.float64)
+        for i in range(n):
+            for j in range(n):
+                cost[i, j] = 1.0 - _sim(cm[i], sm[j])
+        pairs = _hungarian_min_cost(cost)
+        client = self.actor.client
+        dragged = 0
+        for ci, sj in sorted(pairs):
+            if self.interrupted():
+                break
+            bx, by, bw, bh = cards[ci]
+            sx_b, _sy_b, sw_b, _sh_b = cards[sj]
+            p_src = (bx + bw // 2, by + bh // 2)
+            p_dst = (sx_b + sw_b // 2, slot_cy)
+            await self.move(p_src)
+            await client.button("left", True)
+            await asyncio.sleep(0.03)
+            try:
+                for step_i in range(1, 6):
+                    if self.interrupted():
+                        break
+                    u = step_i / 5.0
+                    await self.move((int(round(p_src[0] + (p_dst[0] - p_src[0]) * u)), int(round(p_src[1] + (p_dst[1] - p_src[1]) * u))))
+                    await asyncio.sleep(0.018)
+            finally:
+                await client.button("left", False)
+            dragged += 1
+            await asyncio.sleep(0.09)
+        self.result.metrics.update(matched=n, dragged=dragged)
+
     async def sort_topview(self) -> None:
         """60 FPS orthographic top-view visual-servo pick-and-place sorting controller.
 
@@ -1094,8 +1220,10 @@ class ReactiveControl:
             h, w = rgb.shape[:2]
             lvl_crop = rgb[int(h * 0.11) : int(h * 0.18), int(w * 0.02) : int(w * 0.20)]
             lvl_txt = ocr_inst.extract_text(_crop_jpeg(lvl_crop)) if lvl_crop.size else ""
-            m_lv = _re.search(r"\bl\s*([1-9])\b", lvl_txt, _re.I)
-            lvl = f"L{m_lv.group(1)}" if m_lv else ""
+            m_lv = _re.search(r"\bl\s*([1-9sio])\b", lvl_txt, _re.I)
+            _lv_map = {"s": "5", "i": "1", "o": "0"}
+            lv_ch = _lv_map.get(m_lv.group(1).lower(), m_lv.group(1)) if m_lv else ""
+            lvl = f"L{lv_ch}" if lv_ch in "123456789" else ""
             rcrop = rgb[py1 : min(int(h * 0.92), py1 + int(h * 0.19)), int(w * 0.70) : int(w * 0.99)]
             rules: dict[str, str] = {}
             if rcrop.size:
@@ -1355,17 +1483,20 @@ class ReactiveControl:
                     await asyncio.sleep(0.05)
                     continue
 
-                # Pick flashed-first item if active, otherwise rightmost known item
+                bx0, by0, bx1, by1 = geom["belt"]
+                belt_mid_y = 0.5 * (by0 + by1)
+                # Urgency-first: if any item approaches the right exit ledge, rescue it before mid-belt items
+                danger_x = bx0 + 0.62 * (bx1 - bx0)
                 chosen = None
-                if flash_first_color:
+                if items and items[0][1] >= danger_x:
+                    chosen = items[0]
+                if chosen is None and flash_first_color:
                     chosen = next((it for it in items if it[0] == flash_first_color), None)
                     if chosen is None:
                         flash_first_color = None
                 if chosen is None:
                     chosen = next((it for it in items if it[0] in cached_rules), items[0])
                 cname, cx, cy, _area, _lum = chosen
-                bx0, by0, bx1, by1 = geom["belt"]
-                belt_mid_y = 0.5 * (by0 + by1)
 
                 # Ensure gripper is open before descending onto belt
                 if status_open is False:
@@ -1402,7 +1533,7 @@ class ReactiveControl:
                         if cands:
                             match2 = min(cands, key=lambda it: abs(it[1] - track_x))
                             track_x = match2[1]
-                            desc_lead = min(22.0, est_vx_px_s * 0.35 + 10.0)
+                            desc_lead = min(14.0, est_vx_px_s * 0.25 + 3.0)
                             ntx = int(round(max(px0_p + 4, min(px1_p - 4, min(float(bx1 - 6), match2[1] + desc_lead)))))
                             if abs(ntx - cur_dx) >= 3:
                                 cur_dx = ntx
@@ -1946,31 +2077,34 @@ class ReactiveControl:
         cue_sig_cache: list[tuple[Any, str]] = []
 
         _GENERAL_ACTION_VISUAL_HINTS: dict[str, str] = {
-            "jump": "upward chevron/arrow above character",
-            "leap": "upward chevron/arrow above character",
-            "hop": "upward chevron/arrow above character",
-            "crash": "falling/tilting object in air",
-            "drop": "falling/tilting object in air",
-            "fall": "falling/tilting object in air",
-            "smash": "falling/tilting object in air",
-            "break": "falling/tilting object in air",
-            "meow": "radiating white sound/speech lines near mouth",
-            "bark": "radiating white sound/speech lines near mouth",
-            "talk": "radiating white sound/speech lines near mouth",
-            "shout": "radiating white sound/speech lines near mouth",
-            "call": "radiating white sound/speech lines near mouth",
-            "bell": "bicycle/rider/vehicle silhouette approaching",
-            "ring": "bicycle/rider/vehicle silhouette approaching",
-            "bike": "bicycle/rider/vehicle silhouette approaching",
+            "jump": "character leaping/airborne high above ground or upward chevron",
+            "leap": "character leaping/airborne high above ground or upward chevron",
+            "hop": "character leaping/airborne high above ground or upward chevron",
+            "crash": "falling object/pot mid-air or orange shatter starburst",
+            "drop": "falling object/pot mid-air or orange shatter starburst",
+            "fall": "falling object/pot mid-air or orange shatter starburst",
+            "smash": "falling object/pot mid-air or orange shatter starburst",
+            "break": "falling object/pot mid-air or orange shatter starburst",
+            "meow": "white sound/speech burst lines near character head or mouth",
+            "bark": "white sound/speech burst lines near character head or mouth",
+            "talk": "white sound/speech burst lines near character head or mouth",
+            "shout": "white sound/speech burst lines near character head or mouth",
+            "call": "white sound/speech burst lines near character head or mouth",
+            "bell": "bicycle/rider silhouette or concentric white ringing wave circles",
+            "ring": "bicycle/rider silhouette or concentric white ringing wave circles",
+            "bike": "bicycle/rider silhouette or concentric white ringing wave circles",
             "honk": "approaching vehicle/car silhouette",
-            "splash": "blue-grey water puddle/ripple on ground",
-            "water": "blue-grey water puddle/ripple on ground",
-            "puddle": "blue-grey water puddle/ripple on ground",
+            "splash": "flat blue-grey oval water puddle or splash on the ground",
+            "water": "flat blue-grey oval water puddle or splash on the ground",
+            "puddle": "flat blue-grey oval water puddle or splash on the ground",
             "step": "ground puddle or footstep marker",
         }
 
+        prev_yes_set: set[str] = set()
+        last_fired_at: dict[str, float] = {}
+
         async def _classify_cue(entry: dict[str, Any], rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
-            nonlocal cached_legend, last_legend_s
+            nonlocal cached_legend, last_legend_s, prev_yes_set
             sig = _cue_signature(rgb_a, rgb_b) if not exclude_keys else None
             if sig is not None and cue_sig_cache:
                 best_sim, best_key = max(((float(np.dot(sig, cs)), ck) for cs, ck in cue_sig_cache), default=(0.0, ""))
@@ -2023,7 +2157,13 @@ class ReactiveControl:
                     cands = [str(x).strip().lower() for x in raw_keys if str(x).strip().lower() in valid_set]
                     entry["all_yes"] = cands
                     non_excl = [x for x in cands if x not in exclude_keys]
-                    chosen_k = (non_excl or cands)[0] if (non_excl or cands) else ""
+                    pool = non_excl or cands
+                    # When multiple cues appear simultaneously, prefer newly-appearing ones (absent from prior frame),
+                    # breaking ties by least-recently-fired so overlapping cues don't collapse onto the lowest key number.
+                    fresh = [x for x in pool if x not in prev_yes_set]
+                    rank_pool = fresh or pool
+                    chosen_k = min(rank_pool, key=lambda x: last_fired_at.get(x, 0.0)) if rank_pool else ""
+                    prev_yes_set = set(cands)
                 if not chosen_k:
                     k = str(ans_dict.get("key") or "").strip().lower()
                     if k in valid_set:
@@ -2200,6 +2340,7 @@ class ReactiveControl:
                             await self.actor._press_chord(chosen, hold_ms=16.0)
                             self._last_cue_key = chosen
                             self._last_cue_key_s = now
+                            last_fired_at[chosen] = now
                             hits += 1
                             if hits >= max_hits:
                                 break

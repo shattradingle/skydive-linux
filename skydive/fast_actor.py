@@ -1556,7 +1556,9 @@ class FastActor:
                     wb = step.watch_box if step.watch_box is not None else (0.0, 0.0, 1000.0, 1000.0)
                     cycle_reports: list[dict[str, Any]] = []
 
-                    for cyc in range(1, cycles_req + 1):
+                    transient_skips = 0
+                    while len(cycle_reports) < cycles_req:
+                        cyc = len(cycle_reports) + 1
                         if self._check_external_abort():
                             return ActorRunResult(
                                 ok=False, status="aborted", steps=outcomes,
@@ -1680,6 +1682,10 @@ class FastActor:
                         # Never click a stale estimate after timeout, cancellation or capture failure.
                         if not settled or self._check_external_abort():
                             break
+                        if step.click_after and cycles_req > 1 and (monotonic_ms() - t_live0) < 900.0 and transient_skips < 20:
+                            # Skip transient reveal/lift bursts (<0.9s) so they never waste a round slot.
+                            transient_skips += 1
+                            continue
                         takeover = self.takeover.check()
                         if takeover.detected:
                             return _make_takeover_result(takeover)
