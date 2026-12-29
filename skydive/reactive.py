@@ -1222,13 +1222,14 @@ class ReactiveControl:
 
         def _parse_notes(rgb: Any, badge_vecs: list[Any]) -> dict[str, Any]:
             h, w = rgb.shape[:2]
-            notes = rgb[int(h * 0.31) : int(h * 0.65), int(w * 0.72) : int(w * 0.92)]
+            ny0, ny1, nx0, nx1 = int(h * 0.31), int(h * 0.74), int(w * 0.72), int(w * 0.92)
+            notes = rgb[ny0:ny1, nx0:nx1]
             res: dict[str, Any] = {
                 "req_times": set(),
                 "forb_times": set(),
                 "req_stages": set(),
                 "forb_stages": set(),
-                "rels": [],  # list of (direction, exact_k_or_None, target_badge_idx)
+                "rels": [],  # list of (direction, exact_k_or_None, target_badge_idx, negated)
             }
             if notes.size == 0:
                 return res
@@ -1249,6 +1250,11 @@ class ReactiveControl:
                     in_a = False
             if in_a and len(row_act) - a0 >= 14:
                 bands.append((a0, len(row_act)))
+
+            _hr_re = _re.compile(r"\b(18|20|22|00|02|16|14)\s*[:.]?\s*(?:00|50|60|80)\b", _re.I)
+
+            def _norm_digits(s: str) -> str:
+                return s.lower().translate(str.maketrans({"o": "0", "z": "2", "s": "5", "i": "1", "l": "1"}))
 
             for y0b, y1b in bands:
                 band = notes[y0b:y1b, :]
@@ -1274,46 +1280,67 @@ class ReactiveControl:
                 # Inpaint diagonal red slash cleanly to local pill background before 3x OCR,
                 # and match only the leading hour digits of HH:MM so ':00' is never parsed as midnight!
                 clean = cv2.inpaint(band, b_red.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA) if b_red.any() else band
-                _hr_re = _re.compile(r"\b(18|20|22|00|02|16|14)\s*[:.]?\s*(?:00|50|60|o0|0o|80)\b", _re.I)
-                txt = _ocr_crop(clean, scale=3)
-                hits_hr = _hr_re.findall(txt)
+                hits_hr = _hr_re.findall(_norm_digits(_ocr_crop(clean, scale=3)))
                 if not hits_hr and b_red.any():
-                    hits_hr = _hr_re.findall(_ocr_crop(band, scale=3))
+                    hits_hr = _hr_re.findall(_norm_digits(_ocr_crop(band, scale=3)))
                 for hr in hits_hr:
                     if has_slash:
                         res["forb_times"].add(hr)
                     else:
                         res["req_times"].add(hr)
 
-            # Parse relative constraints ('before'/'after'/'exactly K slot(s) before/after [badge icon]')
+            # Parse ALL relative constraints ('before'/'after'/'exactly K slot(s) before/after [badge icon]')
+            # by finding each circular badge icon blob inside notes (excluding header & stage pills),
+            # then OCR'ing the dark-background text strictly to its left or above it without icon glare.
             if badge_vecs:
-                notes_full = rgb[int(h * 0.31) : int(h * 0.72), int(w * 0.72) : int(w * 0.92)]
-                ntxt = _ocr_crop(notes_full, scale=2).replace("\n", " ").lower()
-                m_rel = _re.search(r"(?:ex\w*\s*(\d)\s*slot[\s()s]*)?(before|after)", ntxt)
-                if m_rel:
-                    exact_k = int(m_rel.group(1)) if m_rel.group(1) else None
-                    direction = m_rel.group(2)
-                    sub_i = rgb[int(h * 0.44) : int(h * 0.70), int(w * 0.74) : int(w * 0.90)]
-                    if sub_i.size:
-                        ihsv = cv2.cvtColor(sub_i, cv2.COLOR_RGB2HSV)
-                        cm = ((ihsv[:, :, 1] > 45) & (ihsv[:, :, 2] > 120)).astype(np.uint8)
-                        cm = cv2.morphologyEx(cm, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-                        ni, _il, ist, _ic = cv2.connectedComponentsWithStats(cm)
-                        best_i, best_a = -1, 0
-                        for ii in range(1, ni):
-                            a = int(ist[ii, cv2.CC_STAT_AREA])
-                            cw_i, ch_i = int(ist[ii, cv2.CC_STAT_WIDTH]), int(ist[ii, cv2.CC_STAT_HEIGHT])
-                            if 400 <= a <= 3000 and 22 <= cw_i <= 65 and 22 <= ch_i <= 65 and abs(cw_i - ch_i) <= 14:
-                                if a > best_a:
-                                    best_a = a
-                                    best_i = ii
-                        if best_i >= 0:
-                            icx = int(w * 0.74) + int(ist[best_i, 0]) + int(ist[best_i, 2]) // 2
-                            icy = int(h * 0.44) + int(ist[best_i, 1]) + int(ist[best_i, 3]) // 2
-                            ir = max(12, min(int(ist[best_i, 2]), int(ist[best_i, 3])) // 2)
-                            iv = _badge_vec(rgb, icx, icy, r=ir)
-                            best_j = int(np.argmin([float(np.mean(np.abs(iv - bv))) for bv in badge_vecs]))
-                            res["rels"].append((direction, exact_k, best_j))
+                rel_y0 = int(h * 0.36)
+                sub_i = rgb[rel_y0:ny1, nx0:nx1]
+                if sub_i.size:
+                    ihsv = cv2.cvtColor(sub_i, cv2.COLOR_RGB2HSV)
+                    cm = ((ihsv[:, :, 1] > 45) & (ihsv[:, :, 2] > 120)).astype(np.uint8)
+                    cm = cv2.morphologyEx(cm, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+                    ni, _il, ist, _ic = cv2.connectedComponentsWithStats(cm)
+                    icons: list[tuple[int, int, int, int]] = []
+                    for ii in range(1, ni):
+                        a = int(ist[ii, cv2.CC_STAT_AREA])
+                        cw_i, ch_i = int(ist[ii, cv2.CC_STAT_WIDTH]), int(ist[ii, cv2.CC_STAT_HEIGHT])
+                        if 400 <= a <= 3200 and 22 <= cw_i <= 65 and 22 <= ch_i <= 65 and abs(cw_i - ch_i) <= 14:
+                            icons.append((
+                                nx0 + int(ist[ii, 0]) + cw_i // 2,
+                                rel_y0 + int(ist[ii, 1]) + ch_i // 2,
+                                cw_i,
+                                ch_i,
+                            ))
+                    icons.sort(key=lambda it: it[1])
+                    for icx, icy, cw_i, ch_i in icons:
+                        ir = max(12, min(cw_i, ch_i) // 2)
+                        # Check red diagonal slash strictly over this relative-constraint card
+                        card = rgb[max(ny0, icy - ir - 52) : min(ny1, icy + ir + 8), nx0:nx1]
+                        cr, cg, cb = card[:, :, 0].astype(np.int16), card[:, :, 1].astype(np.int16), card[:, :, 2].astype(np.int16)
+                        c_red = (cr > 185) & ((cr - cg) > 95) & ((cr - cb) > 95)
+                        negated = int(np.count_nonzero(c_red)) >= 120
+                        # 1) Inline text strictly left of icon (e.g. "Before [icon]")
+                        left_crop = rgb[max(ny0, icy - ir - 4) : min(ny1, icy + ir + 4), nx0 : max(nx0 + 1, icx - ir - 4)]
+                        # 2) Stacked text strictly above icon (e.g. "Exactly 3 slot(s)\nbefore")
+                        above_crop = rgb[max(ny0, icy - ir - 56) : max(ny0 + 1, icy - ir - 2), nx0:nx1]
+                        txt_parts: list[str] = []
+                        if above_crop.shape[0] >= 12 and above_crop.shape[1] >= 20:
+                            txt_parts.append(_ocr_crop(above_crop, scale=3))
+                        if left_crop.shape[0] >= 12 and left_crop.shape[1] >= 24:
+                            txt_parts.append(_ocr_crop(left_crop, scale=3))
+                        ntxt = " ".join(txt_parts).replace("\n", " ").lower()
+                        m_dir = _re.search(r"\b(before|after|bef\w*|aft\w*)\b", ntxt)
+                        if not m_dir:
+                            continue
+                        direction = "before" if m_dir.group(1).startswith("bef") else "after"
+                        exact_k: int | None = None
+                        m_ex = _re.search(r"ex\w*\s*([1-9il|])", ntxt)
+                        if m_ex:
+                            ch_k = m_ex.group(1)
+                            exact_k = 1 if ch_k in ("i", "l", "|") else int(ch_k)
+                        iv = _badge_vec(rgb, icx, icy, r=ir)
+                        best_j = int(np.argmin([float(np.mean(np.abs(iv - bv))) for bv in badge_vecs]))
+                        res["rels"].append((direction, exact_k, best_j, negated))
             return res
 
         cols: list[tuple[int, int, int, str]] = []
@@ -1381,7 +1408,9 @@ class ReactiveControl:
                 return 0
             p = 0
             # Outgoing constraints from bi -> bj
-            for direction, exact_k, bj in constraints[bi].get("rels", []):
+            for rel_t in constraints[bi].get("rels", []):
+                direction, exact_k, bj = rel_t[0], rel_t[1], rel_t[2]
+                negated = bool(rel_t[3]) if len(rel_t) > 3 else False
                 if bj in cur_assign and bj != bi:
                     ri_j = row_idx_by_hr.get(slots[cur_assign[bj]][2], -1)
                     if ri_j >= 0:
@@ -1390,6 +1419,8 @@ class ReactiveControl:
                             ok = (diff_r == exact_k) if exact_k is not None else (diff_r > 0)
                         else:
                             ok = (-diff_r == exact_k) if exact_k is not None else (diff_r < 0)
+                        if negated:
+                            ok = not ok
                         if not ok:
                             p += 14
             # Incoming constraints from already-assigned bk -> bi
@@ -1399,13 +1430,17 @@ class ReactiveControl:
                 ri_k = row_idx_by_hr.get(slots[sk][2], -1)
                 if ri_k < 0:
                     continue
-                for direction, exact_k, bj in constraints[bk].get("rels", []):
+                for rel_t in constraints[bk].get("rels", []):
+                    direction, exact_k, bj = rel_t[0], rel_t[1], rel_t[2]
+                    negated = bool(rel_t[3]) if len(rel_t) > 3 else False
                     if bj == bi:
                         diff_r = ri_b - ri_k
                         if direction == "before":
                             ok = (diff_r == exact_k) if exact_k is not None else (diff_r > 0)
                         else:
                             ok = (-diff_r == exact_k) if exact_k is not None else (diff_r < 0)
+                        if negated:
+                            ok = not ok
                         if not ok:
                             p += 14
             return p
@@ -1469,27 +1504,35 @@ class ReactiveControl:
             await asyncio.sleep(0.04)
 
         placed = 0
-        # Because removing a badge re-centers the bottom tray, place in order 0..n_b-1 and always
-        # re-detect the tray so the next badge to place is strictly the leftmost remaining badge!
+        # Because removing a badge re-centers the bottom tray AND the DOM flight animation /
+        # screencopy can lag ~150-250 ms, poll until the tray badge count strictly drops to
+        # n_b - bi before picking the leftmost remaining badge!
         for bi in range(n_b):
             if self.interrupted():
                 break
-            rgb_p, _, _ = await self.capture_rgb()
-            _, _, rem_badges, _ = _detect_grid(rgb_p)
+            expected_rem = n_b - bi
+            rem_badges: list[tuple[int, int]] = []
+            poll_end = min(self.deadline, time.monotonic() + (0.20 if bi == 0 else 0.55))
+            while not self.interrupted():
+                rgb_p, _, _ = await self.capture_rgb()
+                _, _, rem_badges, _ = _detect_grid(rgb_p)
+                if len(rem_badges) <= expected_rem or time.monotonic() >= poll_end:
+                    break
+                await asyncio.sleep(0.035)
             if not rem_badges:
                 break
             bx, by = rem_badges[0]
             sx, sy = slots[best_assign[bi]][0], slots[best_assign[bi]][1]
             await self.move((bx, by))
             await client.button("left", True)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.030)
             await client.button("left", False)
-            await asyncio.sleep(0.065)
+            await asyncio.sleep(0.085)
             await self.move((sx, sy))
             await client.button("left", True)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.030)
             await client.button("left", False)
-            await asyncio.sleep(0.11)
+            await asyncio.sleep(0.18)
             placed += 1
 
         # Verify tray is empty before submitting; place any remaining unplaced badge into an open slot
@@ -1508,14 +1551,14 @@ class ReactiveControl:
             sx, sy = slots[open_si][0], slots[open_si][1]
             await self.move((bx, by))
             await client.button("left", True)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.030)
             await client.button("left", False)
-            await asyncio.sleep(0.065)
+            await asyncio.sleep(0.085)
             await self.move((sx, sy))
             await client.button("left", True)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.030)
             await client.button("left", False)
-            await asyncio.sleep(0.11)
+            await asyncio.sleep(0.24)
             used_slots.add(open_si)
             placed += 1
 

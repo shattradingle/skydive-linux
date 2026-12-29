@@ -109,7 +109,7 @@ Rules:
 - Whenever a row of small colored target dots/swatches appears directly above larger clickable glowing color-cycling bulbs (even mid-level after a transition), IMMEDIATELY call `{"kind": "match_color_row", "track_timeout_ms": 12000}` — do NOT click the bulbs manually one by one!
 - Whenever dashed gray silhouette slots appear directly above colored icon/poster cards, IMMEDIATELY call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` for 100% accurate shape matching in one pass!
 - When matching a single center symbol card to one of the smaller colored bin buttons directly underneath (`"Match the parcel symbol"`), click the bin button with the exact matching SHAPE (circle->circle, triangle->triangle, star->star) — NEVER guess blindly or wait for the timer!
-- Whenever a schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, and an orange corner checkmark button appears, IMMEDIATELY call `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` so Skydive reads every badge's Arrival notes, solves the constraints cleanly, places every badge, and submits in ~2 s!
+- Whenever a schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, and an orange corner checkmark button appears (EVEN on Level 1 or Level 2 with only 3-4 badges!), IMMEDIATELY call `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` — do NOT place badges manually one by one! Skydive reads every badge's Arrival notes, solves the constraints cleanly, places every badge, and submits in ~3 s!
 """
 
 _QUERY_SECRET_RE = re.compile(
