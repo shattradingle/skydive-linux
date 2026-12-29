@@ -1258,7 +1258,7 @@ class MultiObjectMotionTracker:
             return []
         sh, sw = scores.shape
         th2, tw2 = self._t2.shape
-        nms_r = max(4, int(round(self._r * (0.55 if self._step > 1 else 1.05))))
+        nms_r = max(4, int(round(self._r * (0.78 if self._step > 1 else 1.56))))
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
         for _ in range(max_peaks):
@@ -1280,11 +1280,15 @@ class MultiObjectMotionTracker:
                     fy2 += max(-0.5, min(0.5, 0.5 * (a - c) / den))
             cx = self._rx0 + (fx2 + tw2 * 0.5) * self._step
             cy = self._ry0 + (fy2 + th2 * 0.5) * self._step
-            out.append((cx, cy, val))
             sc_work[
                 max(0, y2 - nms_r) : min(sh, y2 + nms_r + 1),
                 max(0, x2 - nms_r) : min(sw, x2 + nms_r + 1),
             ] = -1.0
+            # Reject weaker template sidelobe peaks sitting near an already-accepted stronger peak
+            sidelobe_r = max(24.0, float(self._r) * 2.2)
+            if any(abs(cx - ox) < sidelobe_r and abs(cy - oy) < sidelobe_r and val < ov - 0.16 for ox, oy, ov in out):
+                continue
+            out.append((cx, cy, val))
         return out
 
     def update_gray(self, gray: np.ndarray) -> tuple[tuple[float, float], float, float]:
