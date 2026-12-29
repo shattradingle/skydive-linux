@@ -1027,7 +1027,9 @@ class ReactiveControl:
                         override_bin = m_lone.group(1).upper()
                         await_override = False
 
-        async def _drag_topview(tx: float, ty: float, steps: int = 3) -> None:
+        last_drag_xy: list[int | None] = [None, None]
+
+        async def _drag_topview(tx: float, ty: float, steps: int = 5) -> None:
             pt_end = (int(round(tx)), int(round(ty)))
             h_s = int(getattr(client, "height", 800) or 800)
             w_s = int(getattr(client, "width", 1280) or 1280)
@@ -1038,14 +1040,29 @@ class ReactiveControl:
                 sy = max(py0 + 4, min(py1 - 4, pt_end[1]))
             else:
                 sx, sy = pt_end
-            await self.move((sx, sy))
+            # Perform a real multi-step pointer-held drag from the previous position so IK/drag handlers track smoothly
+            if last_drag_xy[0] is not None and last_drag_xy[1] is not None:
+                x_prev, y_prev = int(last_drag_xy[0]), int(last_drag_xy[1])
+                if geom is not None:
+                    px0, py0, px1, py1 = geom["panel"]
+                    x_prev = max(px0 + 4, min(px1 - 4, x_prev))
+                    y_prev = max(py0 + 4, min(py1 - 4, y_prev))
+            else:
+                x_prev, y_prev = sx, sy
+            await self.move((x_prev, y_prev))
             await client.button("left", True)
             try:
-                for _ in range(max(1, steps - 1)):
-                    await asyncio.sleep(0.012)
-                    await self.move((sx, sy))
+                n_st = max(2, steps)
+                for si in range(1, n_st + 1):
+                    u = si / float(n_st)
+                    mx = int(round(x_prev + (sx - x_prev) * u))
+                    my = int(round(y_prev + (sy - y_prev) * u))
+                    await asyncio.sleep(0.016)
+                    await self.move((mx, my))
+                await asyncio.sleep(0.025)
             finally:
                 await client.button("left", False)
+            last_drag_xy[0], last_drag_xy[1] = sx, sy
 
         async def _hold_key_s(code: int, dur_s: float) -> None:
             await client.key(code, True)
@@ -1596,7 +1613,42 @@ class ReactiveControl:
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
 
-        async def _classify_cue(entry: dict[str, Any], _rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
+        def _cue_signature(rgb_a: Any, rgb_b: Any) -> Any:
+            """Extract an in-memory normalized motion/glyph patch signature (never persisted across runs)."""
+            if rgb_a is None or rgb_b is None or rgb_a.shape != rgb_b.shape:
+                return None
+            h_p, w_p = rgb_b.shape[:2]
+            ya, yb = int(h_p * 0.28), int(h_p * 0.72)
+            xa, xb = int(w_p * 0.08), int(w_p * 0.92)
+            diff = np.abs(rgb_b[ya:yb, xa:xb].astype(np.int16) - rgb_a[ya:yb, xa:xb].astype(np.int16)).max(axis=2)
+            ys, xs = np.nonzero(diff > 32)
+            if ys.size < 45:
+                return None
+            cy_c = int(np.median(ys))
+            cx_c = int(np.median(xs))
+            half = max(36, int(round(min(h_p, w_p) * 0.085)))
+            y0c = max(0, cy_c - half)
+            y1c = min(diff.shape[0], cy_c + half)
+            x0c = max(0, cx_c - half)
+            x1c = min(diff.shape[1], cx_c + half)
+            if (y1c - y0c) < 20 or (x1c - x0c) < 20:
+                return None
+            crop = diff[y0c:y1c, x0c:x1c].astype(np.uint8)
+            small = np.asarray(Image.fromarray(crop, mode="L").resize((20, 20), Image.Resampling.BILINEAR), dtype=np.float32)
+            vec = small.reshape(-1)
+            norm = float(np.linalg.norm(vec))
+            return (vec / norm) if norm > 1e-4 else None
+
+        cue_sig_cache: list[tuple[Any, str]] = []
+
+        async def _classify_cue(entry: dict[str, Any], rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
+            sig = _cue_signature(rgb_a, rgb_b) if not exclude_keys else None
+            if sig is not None and cue_sig_cache:
+                best_sim, best_key = max(((float(np.dot(sig, cs)), ck) for cs, ck in cue_sig_cache), default=(0.0, ""))
+                if best_sim >= 0.88 and best_key in valid_set:
+                    entry["key"] = best_key
+                    entry["done"].set()
+                    return
             excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
             prompt = (
                 f"Instructions:\n{goal_hint}\n\n"
@@ -1613,6 +1665,8 @@ class ReactiveControl:
                 k = str((ans or {}).get("key") or "").strip().lower()
                 if k in valid_set:
                     entry["key"] = k
+                    if sig is not None and len(cue_sig_cache) < 24:
+                        cue_sig_cache.append((sig, k))
             except Exception:
                 pass
             finally:

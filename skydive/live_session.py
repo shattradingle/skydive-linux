@@ -78,7 +78,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
   - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — ALWAYS arm the matching controller in the SAME Turn-1 `act` call right after clicking Start, with `track_timeout_ms: 300000`!):
     - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
     - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
-    - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 60, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
+    - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
     - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
     - Triggering on a heard melody/phrase or beat -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length!).
     - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
@@ -1492,6 +1492,7 @@ class _GeminiLiveCueClassifier:
         self._api_key = api_key
         self._ws: Any = None
         self._lock = asyncio.Lock()
+        self._last_call_s: float = 0.0
 
     async def _ensure_ws(self) -> Any:
         if self._ws is not None:
@@ -1538,9 +1539,13 @@ class _GeminiLiveCueClassifier:
             return None
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         async with self._lock:
+            wait_s = 1.2 - (monotonic_s() - self._last_call_s)
+            if wait_s > 0.0:
+                await asyncio.sleep(wait_s)
             for attempt in range(2):
                 try:
                     ws = await self._ensure_ws()
+                    self._last_call_s = monotonic_s()
                     msg = {
                         "clientContent": {
                             "turns": [
@@ -1838,7 +1843,10 @@ class LiveOmniSession:
                                     if isinstance(s, dict)
                                     and (
                                         s.get("kind") in _AUTONOMOUS_CONTROLLER_KINDS
-                                        or (s.get("kind") == "hold_and_track" and bool(s.get("voice_targets")))
+                                        or (
+                                            s.get("kind") == "hold_and_track"
+                                            and (bool(s.get("voice_targets")) or bool(s.get("release_on")))
+                                        )
                                     )
                                 ]
                                 has_autonomous = bool(autonomous_steps)
