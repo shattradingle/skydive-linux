@@ -81,7 +81,7 @@ jobs:
           OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
           NOTES="## seatbox ${TAG}
 
-          - **1-command container (macOS / GNOME / KDE / Linux servers):** \`docker run --rm ghcr.io/${OWNER_LC}/seatbox\`
+          - **1-command container (macOS / GNOME / KDE / Linux servers):** \`docker run --rm --platform linux/amd64 ghcr.io/${OWNER_LC}/seatbox\`
           - **Prebuilt native binary:** \`seatbox_wl-linux-x86_64\` (Ubuntu 24.04 x86_64, C99 \`-O3 -Wall -Wextra -Werror\`)
           - **Python wheel:** \`seatbox-*.whl\`
           - **Checksums:** \`SHA256SUMS.txt\` (verify with \`sha256sum -c SHA256SUMS.txt\`)

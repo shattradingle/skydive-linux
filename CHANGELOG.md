@@ -2,6 +2,14 @@
 
 All notable changes to `seatbox` are documented in this file.
 
+## Unreleased
+
+- Fixed frame identity, dirty rectangles, cursor updates, output changes, SHM negotiation, key tracking and native client shutdown.
+- Connected semantic actions, browser launch and tracking to the public executor. Tightened verification of action results and procedure replay.
+- Moved client-selected file roots, uploads, CDP and model configuration to server settings. MCP exposes ten tools by default. Pass `--all-tools` to enable the extended catalog.
+- Scoped accessibility to each seat and expanded protected-field handling for outbound frames. Pillow is a runtime dependency.
+- Replaced the demo and benchmark evidence with cross-application readbacks, changing scenes, identical click checks and reproducible verification scripts.
+
 ## [v0.4.2] - 2026-12-29
 
 ### Added

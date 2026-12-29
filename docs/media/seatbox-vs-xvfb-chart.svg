@@ -1,108 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="676" viewBox="0 0 1200 676">
-<style>
-  text { font-family: "DejaVu Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-  .mono { font-family: "DejaVu Sans Mono", ui-monospace, Menlo, Consolas, monospace; }
-</style>
-<rect width="1200" height="676" fill="#0d1117" rx="12"/>
-<text x="36" y="44" fill="#f0f6fc" font-size="20" font-weight="700">seatbox_wl (Headless Sway) vs persistent XShm vs grim vs Xvfb  —  Measured Latency (N=50)</text>
-<text x="36" y="68" fill="#8b949e" font-size="13" class="mono">Source: docs/benchmarks/seatbox_vs_xvfb_raw.csv  ·  AMD Ryzen 5 5600  ·  Matched GTK3 scene  ·  Lower is better</text>
-<line x1="36" y1="84" x2="1164" y2="84" stroke="#30363d" stroke-width="1"/>
-<rect x="36" y="104" width="554" height="412" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="56" y="134" fill="#f0f6fc" font-size="16" font-weight="700">Full-Frame Capture @ 1920x1080 (ms)</text>
-<text x="56" y="154" fill="#8b949e" font-size="12" class="mono">Solid = p50  ·  Faint = p95  ·  N=50 steady-state</text>
-<text x="56" y="192.0" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + XShmGetImage (C99)</text>
-<text x="570" y="192.0" fill="#8b949e" font-size="11" text-anchor="end" class="mono">unpaced X11 · 250 ms CPU</text>
-<rect x="56" y="200.0" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="200.0" width="18.5" height="18" rx="4" fill="#a371f7" fill-opacity="0.28"/>
-<rect x="56" y="200.0" width="12.9" height="18" rx="4" fill="#a371f7"/>
-<text x="570" y="213.0" fill="#a371f7" font-size="12" font-weight="700" text-anchor="end" class="mono">5.36 ms (p95 7.66)</text>
-<text x="56" y="237.42857142857144" fill="#e6edf3" font-size="13" font-weight="600">seatbox_wl CAP_DIFF (static)</text>
-<text x="570" y="237.42857142857144" fill="#8b949e" font-size="11" text-anchor="end" class="mono">0 B (50/50) · 40 ms CPU</text>
-<rect x="56" y="245.42857142857144" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="245.42857142857144" width="15.5" height="18" rx="4" fill="#56d364" fill-opacity="0.28"/>
-<rect x="56" y="245.42857142857144" width="14.4" height="18" rx="4" fill="#56d364"/>
-<text x="570" y="258.42857142857144" fill="#56d364" font-size="12" font-weight="700" text-anchor="end" class="mono">5.99 ms (p95 6.41)</text>
-<text x="56" y="282.8571428571429" fill="#e6edf3" font-size="13" font-weight="600">seatbox_wl CAP (Sway 165Hz)</text>
-<text x="570" y="282.8571428571429" fill="#8b949e" font-size="11" text-anchor="end" class="mono">90 ms CPU/50f</text>
-<rect x="56" y="290.8571428571429" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="290.8571428571429" width="16.8" height="18" rx="4" fill="#3fb950" fill-opacity="0.28"/>
-<rect x="56" y="290.8571428571429" width="14.6" height="18" rx="4" fill="#3fb950"/>
-<text x="570" y="303.8571428571429" fill="#3fb950" font-size="12" font-weight="700" text-anchor="end" class="mono">6.04 ms (p95 6.98)</text>
-<text x="56" y="328.2857142857143" fill="#e6edf3" font-size="13" font-weight="600">seatbox_wl CAP (Sway 60Hz)</text>
-<text x="570" y="328.2857142857143" fill="#8b949e" font-size="11" text-anchor="end" class="mono">60Hz paced · 180 ms CPU</text>
-<rect x="56" y="336.2857142857143" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="336.2857142857143" width="44.0" height="18" rx="4" fill="#58a6ff" fill-opacity="0.28"/>
-<rect x="56" y="336.2857142857143" width="38.9" height="18" rx="4" fill="#58a6ff"/>
-<text x="570" y="349.2857142857143" fill="#58a6ff" font-size="12" font-weight="700" text-anchor="end" class="mono">16.15 ms (p95 18.25)</text>
-<text x="56" y="373.7142857142857" fill="#e6edf3" font-size="13" font-weight="600">grim -t jpeg -q 75 (Sway 165Hz)</text>
-<text x="570" y="373.7142857142857" fill="#8b949e" font-size="11" text-anchor="end" class="mono">928 ms CPU/50f</text>
-<rect x="56" y="381.7142857142857" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="381.7142857142857" width="48.5" height="18" rx="4" fill="#d29922" fill-opacity="0.28"/>
-<rect x="56" y="381.7142857142857" width="43.1" height="18" rx="4" fill="#d29922"/>
-<text x="570" y="394.7142857142857" fill="#d29922" font-size="12" font-weight="700" text-anchor="end" class="mono">17.88 ms (p95 20.10)</text>
-<text x="56" y="419.14285714285717" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + ImageMagick import</text>
-<text x="570" y="419.14285714285717" fill="#8b949e" font-size="11" text-anchor="end" class="mono">4559 ms CPU/50f</text>
-<rect x="56" y="427.14285714285717" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="427.14285714285717" width="240.0" height="18" rx="4" fill="#f0883e" fill-opacity="0.28"/>
-<rect x="56" y="427.14285714285717" width="177.4" height="18" rx="4" fill="#f0883e"/>
-<text x="570" y="440.14285714285717" fill="#f0883e" font-size="12" font-weight="700" text-anchor="end" class="mono">73.54 ms (p95 99.50)</text>
-<text x="56" y="464.57142857142856" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + ffmpeg x11grab</text>
-<text x="570" y="464.57142857142856" fill="#8b949e" font-size="11" text-anchor="end" class="mono">4912 ms CPU/50f</text>
-<rect x="56" y="472.57142857142856" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="56" y="472.57142857142856" width="322.9" height="18" rx="4" fill="#f85149" fill-opacity="0.28"/>
-<rect x="56" y="472.57142857142856" width="294.8" height="18" rx="4" fill="#f85149"/>
-<text x="570" y="485.57142857142856" fill="#f85149" font-size="12" font-weight="700" text-anchor="end" class="mono">122.22 ms (p95 133.87)</text>
-<rect x="610" y="104" width="554" height="412" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="630" y="134" fill="#f0f6fc" font-size="16" font-weight="700">Click -&gt; Redraw -&gt; Verified Pixel Change @ 1280x720</text>
-<text x="630" y="154" fill="#8b949e" font-size="12" class="mono">Moving target (0 cache hits)  ·  Solid = p50  ·  Faint = p95</text>
-<text x="630" y="192.0" fill="#e6edf3" font-size="13" font-weight="600">seatbox_wl Click -&gt; Redraw (165Hz)</text>
-<text x="1144" y="192.0" fill="#8b949e" font-size="11" text-anchor="end" class="mono">202 ms CPU/50f</text>
-<rect x="630" y="200.0" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="630" y="200.0" width="10.4" height="18" rx="4" fill="#3fb950" fill-opacity="0.28"/>
-<rect x="630" y="200.0" width="9.1" height="18" rx="4" fill="#3fb950"/>
-<text x="1144" y="213.0" fill="#3fb950" font-size="12" font-weight="700" text-anchor="end" class="mono">9.52 ms (p95 10.93)</text>
-<text x="630" y="255.6" fill="#e6edf3" font-size="13" font-weight="600">seatbox_wl Click -&gt; Redraw (60Hz)</text>
-<text x="1144" y="255.6" fill="#8b949e" font-size="11" text-anchor="end" class="mono">183 ms CPU/50f</text>
-<rect x="630" y="263.6" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="630" y="263.6" width="10.1" height="18" rx="4" fill="#58a6ff" fill-opacity="0.28"/>
-<rect x="630" y="263.6" width="8.4" height="18" rx="4" fill="#58a6ff"/>
-<text x="1144" y="276.6" fill="#58a6ff" font-size="12" font-weight="700" text-anchor="end" class="mono">8.79 ms (p95 10.56)</text>
-<text x="630" y="319.2" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + XTest + XShm (C99)</text>
-<text x="1144" y="319.2" fill="#8b949e" font-size="11" text-anchor="end" class="mono">2.4x slower · 298 ms CPU</text>
-<rect x="630" y="327.2" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="630" y="327.2" width="23.6" height="18" rx="4" fill="#a371f7" fill-opacity="0.28"/>
-<rect x="630" y="327.2" width="22.0" height="18" rx="4" fill="#a371f7"/>
-<text x="1144" y="340.2" fill="#a371f7" font-size="12" font-weight="700" text-anchor="end" class="mono">23.02 ms (p95 24.70)</text>
-<text x="630" y="382.8" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + xdotool + import</text>
-<text x="1144" y="382.8" fill="#8b949e" font-size="11" text-anchor="end" class="mono">17.0x slower · 2338 ms CPU</text>
-<rect x="630" y="390.8" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="630" y="390.8" width="165.6" height="18" rx="4" fill="#f0883e" fill-opacity="0.28"/>
-<rect x="630" y="390.8" width="154.8" height="18" rx="4" fill="#f0883e"/>
-<text x="1144" y="403.8" fill="#f0883e" font-size="12" font-weight="700" text-anchor="end" class="mono">161.89 ms (p95 173.21)</text>
-<text x="630" y="446.4" fill="#e6edf3" font-size="13" font-weight="600">Xvfb + xdotool + ffmpeg x11grab</text>
-<text x="1144" y="446.4" fill="#8b949e" font-size="11" text-anchor="end" class="mono">30.0x slower · 4869 ms CPU</text>
-<rect x="630" y="454.4" width="339" height="18" rx="4" fill="#0d1117"/>
-<rect x="630" y="454.4" width="322.9" height="18" rx="4" fill="#f85149" fill-opacity="0.28"/>
-<rect x="630" y="454.4" width="272.8" height="18" rx="4" fill="#f85149"/>
-<text x="1144" y="467.4" fill="#f85149" font-size="12" font-weight="700" text-anchor="end" class="mono">285.42 ms (p95 337.74)</text>
-<rect x="36" y="534" width="268" height="114" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<rect x="36" y="534" width="268" height="4" rx="2" fill="#3fb950"/>
-<text x="52" y="560" fill="#8b949e" font-size="11" font-weight="700" class="mono">1080p CAPTURE SPEEDUP</text>
-<text x="52" y="596" fill="#3fb950" font-size="20" font-weight="700" class="mono">12.2x vs Xvfb import</text>
-<text x="52" y="626" fill="#c9d1d9" font-size="11.5" class="mono">6.04 ms vs 73.54 ms (3.0x vs grim)</text>
-<rect x="322" y="534" width="268" height="114" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<rect x="322" y="534" width="268" height="4" rx="2" fill="#58a6ff"/>
-<text x="338" y="560" fill="#8b949e" font-size="11" font-weight="700" class="mono">CLICK -&gt; VERIFIED REDRAW</text>
-<text x="338" y="596" fill="#58a6ff" font-size="20" font-weight="700" class="mono">2.4x vs XShm (C99)</text>
-<text x="338" y="626" fill="#c9d1d9" font-size="11.5" class="mono">9.52 vs 23.02 ms · 17x vs CLI</text>
-<rect x="608" y="534" width="268" height="114" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<rect x="608" y="534" width="268" height="4" rx="2" fill="#56d364"/>
-<text x="624" y="560" fill="#8b949e" font-size="11" font-weight="700" class="mono">STATIC-SCREEN BYTES</text>
-<text x="624" y="596" fill="#56d364" font-size="20" font-weight="700" class="mono">0 bytes (CAP_DIFF)</text>
-<text x="624" y="626" fill="#c9d1d9" font-size="11.5" class="mono">vs 112,493 B XShm · 6.2x less CPU</text>
-<rect x="894" y="534" width="268" height="114" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<rect x="894" y="534" width="268" height="4" rx="2" fill="#d29922"/>
-<text x="910" y="560" fill="#8b949e" font-size="11" font-weight="700" class="mono">CPU / 50 FRAMES (1080p)</text>
-<text x="910" y="596" fill="#d29922" font-size="20" font-weight="700" class="mono">51x lower CPU</text>
-<text x="910" y="626" fill="#c9d1d9" font-size="11.5" class="mono">90 vs 4559 ms · 720p 6.10/41.00 ms</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1096" height="754" viewBox="0 0 1096 754">
+<title>Latency by capture and input backend, in milliseconds</title>
+<rect width="1096" height="754" fill="#fbfaf6"/>
+<g font-family="DejaVu Sans, sans-serif" fill="#182f34">
+<text x="38" y="47" font-size="30" font-weight="700" fill="#182f34" text-anchor="start">How long until the pixels arrive?</text>
+<text x="38" y="78" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">50 trials per row    /    Time in ms    /    Logarithmic scale    /    Lower is faster</text>
+<text x="38" y="130" font-size="19" font-weight="700" fill="#182f34" text-anchor="start">Changing frame   /   1080p</text>
+<text x="943" y="130" font-size="16" font-weight="700" fill="#182f34" text-anchor="end">Median</text>
+<text x="1054" y="130" font-size="16" font-weight="700" fill="#182f34" text-anchor="end">p95</text>
+<text x="397.0" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">1</text>
+<path d="M397.0 144v270" stroke="#d5deda"/>
+<text x="464.27" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">3</text>
+<path d="M464.27 144v270" stroke="#d5deda"/>
+<text x="538.0" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">10</text>
+<path d="M538.0 144v270" stroke="#d5deda"/>
+<text x="605.27" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">30</text>
+<path d="M605.27 144v270" stroke="#d5deda"/>
+<text x="679.0" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">100</text>
+<path d="M679.0 144v270" stroke="#d5deda"/>
+<text x="746.27" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">300</text>
+<path d="M746.27 144v270" stroke="#d5deda"/>
+<text x="820.0" y="130" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">1000</text>
+<path d="M820.0 144v270" stroke="#d5deda"/>
+<text x="38" y="173" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · XShm + TurboJPEG</text>
+<path d="M489.89 167H491.93m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="489.89" cy="167" r="6" fill="#485f63"/>
+<text x="943" y="173" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">4.56</text>
+<text x="1054" y="173" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">4.71</text>
+<text x="38" y="218" font-size="17" font-weight="700" fill="#006e65" text-anchor="start">Seatbox · 60 Hz</text>
+<path d="M510.49 212H513.54m0 -6v12" stroke="#006e65" stroke-width="3"/>
+<circle cx="510.49" cy="212" r="6" fill="#006e65"/>
+<text x="943" y="218" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">6.38</text>
+<text x="1054" y="218" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">6.71</text>
+<text x="38" y="263" font-size="17" font-weight="700" fill="#006e65" text-anchor="start">Seatbox · 165 Hz</text>
+<path d="M512.83 257H518.75m0 -6v12" stroke="#006e65" stroke-width="3"/>
+<circle cx="512.83" cy="257" r="6" fill="#006e65"/>
+<text x="943" y="263" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">6.63</text>
+<text x="1054" y="263" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">7.30</text>
+<text x="38" y="308" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Sway · grim at 165 Hz</text>
+<path d="M572.3 302H575.96m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="572.3" cy="302" r="6" fill="#485f63"/>
+<text x="943" y="308" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">17.51</text>
+<text x="1054" y="308" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">18.59</text>
+<text x="38" y="353" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · ImageMagick</text>
+<path d="M636.02 347H638.45m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="636.02" cy="347" r="6" fill="#485f63"/>
+<text x="943" y="353" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">49.56</text>
+<text x="1054" y="353" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">51.57</text>
+<text x="38" y="398" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · FFmpeg</text>
+<path d="M691.75 392H719.27m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="691.75" cy="392" r="6" fill="#485f63"/>
+<text x="943" y="398" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">123.14</text>
+<text x="1054" y="398" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">193.03</text>
+<text x="38" y="471" font-size="19" font-weight="700" fill="#182f34" text-anchor="start">Click to verified pixels   /   720p</text>
+<text x="943" y="471" font-size="16" font-weight="700" fill="#182f34" text-anchor="end">Median</text>
+<text x="1054" y="471" font-size="16" font-weight="700" fill="#182f34" text-anchor="end">p95</text>
+<text x="397.0" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">1</text>
+<path d="M397.0 485v225" stroke="#d5deda"/>
+<text x="464.27" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">3</text>
+<path d="M464.27 485v225" stroke="#d5deda"/>
+<text x="538.0" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">10</text>
+<path d="M538.0 485v225" stroke="#d5deda"/>
+<text x="605.27" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">30</text>
+<path d="M605.27 485v225" stroke="#d5deda"/>
+<text x="679.0" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">100</text>
+<path d="M679.0 485v225" stroke="#d5deda"/>
+<text x="746.27" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">300</text>
+<path d="M746.27 485v225" stroke="#d5deda"/>
+<text x="820.0" y="471" font-size="14" font-weight="400" fill="#485f63" text-anchor="middle">1000</text>
+<path d="M820.0 485v225" stroke="#d5deda"/>
+<text x="38" y="514" font-size="17" font-weight="700" fill="#006e65" text-anchor="start">Seatbox · 165 Hz</text>
+<path d="M551.07 508H552.97m0 -6v12" stroke="#006e65" stroke-width="3"/>
+<circle cx="551.07" cy="508" r="6" fill="#006e65"/>
+<text x="943" y="514" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">12.38</text>
+<text x="1054" y="514" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">12.77</text>
+<text x="38" y="559" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · XTest + XShm</text>
+<path d="M564.81 553H579.15m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="564.81" cy="553" r="6" fill="#485f63"/>
+<text x="943" y="559" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">15.49</text>
+<text x="1054" y="559" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">19.58</text>
+<text x="38" y="604" font-size="17" font-weight="700" fill="#006e65" text-anchor="start">Seatbox · 60 Hz</text>
+<path d="M568.12 598H569.72m0 -6v12" stroke="#006e65" stroke-width="3"/>
+<circle cx="568.12" cy="598" r="6" fill="#006e65"/>
+<text x="943" y="604" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">16.35</text>
+<text x="1054" y="604" font-size="17" font-weight="400" fill="#006e65" text-anchor="end">16.79</text>
+<text x="38" y="649" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · xdotool + ImageMagick</text>
+<path d="M611.8 643H615.59m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="611.8" cy="643" r="6" fill="#485f63"/>
+<text x="943" y="649" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">33.38</text>
+<text x="1054" y="649" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">35.50</text>
+<text x="38" y="694" font-size="17" font-weight="400" fill="#485f63" text-anchor="start">Xvfb · xdotool + FFmpeg</text>
+<path d="M704.81 688H707.83m0 -6v12" stroke="#485f63" stroke-width="3"/>
+<circle cx="704.81" cy="688" r="6" fill="#485f63"/>
+<text x="943" y="694" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">152.42</text>
+<text x="1054" y="694" font-size="17" font-weight="400" fill="#485f63" text-anchor="end">160.12</text>
+<text x="38" y="733" font-size="15" font-weight="400" fill="#485f63" text-anchor="start">Each dot marks the median. The line extends to the 95th percentile.</text>
+</g></svg>

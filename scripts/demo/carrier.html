@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harbour Freight · Collections</title>
+<link rel="icon" href="data:,">
+<style>
+* { box-sizing: border-box }
+body { margin: 0; color: #fffaf0; background: #0c383b; font: 18px/1.5 Inter, sans-serif }
+main { min-height: 100dvh; padding: 40px clamp(26px, 8vw, 80px); display: flex; flex-direction: column }
+header { display: flex; align-items: center; gap: 12px; font-weight: 670; font-size: 19px }
+svg { color: #ffcf83 }
+section { margin: auto 0; padding: 32px 0 48px }
+h1 { font-size: clamp(32px, 6.2vw, 56px); letter-spacing: -.04em; line-height: 1.15; margin: 0 0 16px }
+p { color: #c9dddd; margin: 0 0 38px }
+label { font-size: 16px; font-weight: 600 }
+input, button { display: block; border-radius: 7px; width: 100%; font: inherit; padding: 14px 18px }
+input { border: 1px solid #b5cfcb; color: #fffaf0; font: 24px monospace; background: #082d30; margin: 8px 0 20px }
+input:focus-visible, button:focus-visible { outline: 3px solid #ffcf83; outline-offset: 3px }
+button { background: #ffcf83; font-weight: 670; color: #0c383b; border: 0; cursor: pointer }
+button:hover { background: #ffe2ac }
+output { font: bold 34px monospace; color: #ffcf83 }
+</style>
+<main>
+  <header>
+    <svg width="38" height="34" viewBox="0 0 38 34" aria-hidden="true">
+      <path d="M2 18h34l-6 8H8ZM7 15l12-13v13Zm15-9 9 9h-9Z" fill="currentColor"/>
+      <path d="M3 31h32" stroke="currentColor" stroke-width="3"/>
+    </svg>
+    Harbour Freight
+  </header>
+  <section id="intake">
+    <h1>Parcel collection</h1>
+    <p>Enter the reference from the packing slip.</p>
+    <form>
+      <label for="reference">Shipment reference</label>
+      <input id="reference" name="reference" autocomplete="off" required>
+      <button id="confirm">Confirm collection</button>
+    </form>
+  </section>
+  <section id="receipt" hidden>
+    <svg width="76" height="76" viewBox="0 0 76 76" aria-hidden="true">
+      <circle cx="38" cy="38" r="36" fill="currentColor"/>
+      <path d="m21 38 12 12 23-25" stroke="#0c383b" stroke-width="6" fill="none"/>
+    </svg>
+    <h1>Parcel collected</h1>
+    <p>One parcel added to the outbound register.</p>
+    <output></output>
+  </section>
+</main>
+<script>
+document.querySelector('form').addEventListener('submit', async event => {
+  event.preventDefault()
+  const reference = document.querySelector('input').value
+  const response = await fetch('/collect', {method: 'POST', body: reference})
+  if (!response.ok) return
+  document.querySelector('output').textContent = await response.text()
+  document.querySelector('#intake').hidden = true
+  document.querySelector('#receipt').hidden = false
+  history.pushState({}, '', '/collected')
+})
+</script>
+</html>
