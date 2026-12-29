@@ -17,6 +17,7 @@ KINDS = frozenset({
     "draw_path",
     "draw_paths",
     "bridge_gaps",
+    "sort_topview",
     "hold_and_track",
     "watch_trigger",
     "watch_cue_bars",
@@ -217,7 +218,7 @@ class ReactiveControl:
             step = self.step
             if not math.isfinite(float(step.track_timeout_ms)):
                 raise ValueError("track_timeout_ms must be finite")
-            action = "drag" if step.kind in {"draw_path", "draw_paths", "bridge_gaps", "hold_and_track"} else "key"
+            action = "drag" if step.kind in {"draw_path", "draw_paths", "bridge_gaps", "sort_topview", "hold_and_track"} else "key"
             texts = [
                 step.target,
                 str(getattr(step, "reacquire_label", "") or ""),
@@ -501,11 +502,12 @@ class ReactiveControl:
             r = rgb[:, :, 0].astype(np.int16)
             g = rgb[:, :, 1].astype(np.int16)
             b = rgb[:, :, 2].astype(np.int16)
-            # Solid lower platform fill (strictly below bridges, sprites, and floating pickups)
-            ice_fill = (b > 175) & (g > 155) & ((b - r) > 25) & (r < 210)
-            y_lo, y_hi = int(h * 0.74), int(h * 0.88)
-            col_ice = ice_fill[y_lo:y_hi, :].mean(axis=0) > 0.50
-            min_plat_w = max(14, int(round(w * 0.02)))
+            # Solid cool-cyan lower platform fill (handles vertical brightness gradients
+            # while rejecting dark purple sky/mountains and sitting above the bottom waterline)
+            ice_fill = ((g - r) > 28) & ((b - g) > 15) & (b > 110)
+            y_lo, y_hi = int(h * 0.82), int(h * 0.88)
+            col_ice = ice_fill[y_lo:y_hi, :].mean(axis=0) > 0.55
+            min_plat_w = max(14, int(round(w * 0.025)))
             runs: list[tuple[int, int]] = []
             st: int | None = None
             for x in range(w):
@@ -519,23 +521,33 @@ class ReactiveControl:
                 runs.append((st, w - 1))
             if len(runs) < 2:
                 return []
-            scan_y0 = int(h * 0.45)
+            scan_y0 = int(h * 0.42)
             plats: list[tuple[int, int, int]] = []
             for sx0, sx1 in runs:
-                pad = min(6, (sx1 - sx0) // 4)
+                pad = min(8, (sx1 - sx0) // 4)
                 mx0, mx1 = sx0 + pad, sx1 - pad
                 if mx1 <= mx0:
                     continue
-                solid_row = (
-                    (b[scan_y0 : y_lo + 4, mx0:mx1] > 200) & (g[scan_y0 : y_lo + 4, mx0:mx1] > 185)
-                ).mean(axis=1) > 0.55
-                top_y = y_lo
-                for off_y in range(len(solid_row) - 1, -1, -1):
-                    if solid_row[off_y]:
+                ice_row = ice_fill[scan_y0:y_hi, mx0:mx1].mean(axis=1) > 0.50
+                top_y = y_hi
+                gap_run = 0
+                for off_y in range(len(ice_row) - 1, -1, -1):
+                    if ice_row[off_y]:
                         top_y = scan_y0 + off_y
-                    elif off_y < len(solid_row) - 2 and not solid_row[max(0, off_y - 1)]:
+                        gap_run = 0
+                    else:
+                        gap_run += 1
+                        if gap_run >= 5:
+                            break
+                # Include thin bright snow/highlight cap immediately above the solid body
+                cap_top = top_y
+                for sy in range(top_y - 1, max(scan_y0, top_y - 22), -1):
+                    row = rgb[sy, mx0:mx1]
+                    if ((row[:, 0] > 205) & (row[:, 1] > 210) & (row[:, 2] > 225)).mean() > 0.50:
+                        cap_top = sy
+                    else:
                         break
-                plats.append((sx0, sx1, top_y))
+                plats.append((sx0, sx1, cap_top))
 
             min_gap_w = max(16, int(round(w * 0.02)))
             max_gap_w = int(round(w * 0.48))
@@ -608,6 +620,407 @@ class ReactiveControl:
             await client.button("left", False)
             self.result.metrics.update(frames=frames, bridges=drawn)
         if not drawn and self.result.status == "ok":
+            self.result.status = "timeout"
+
+    async def sort_topview(self) -> None:
+        """60 FPS orthographic top-view visual-servo pick-and-place sorting controller.
+
+        Generic controller for 3D manipulation apps that expose a right-side orthographic
+        top-down drag viewport with a horizontal moving track/belt, colored items, labeled
+        destination bins (A/B/C), color-to-bin rule pills (which may hide after an initial
+        reveal window), and an Open/Closed + Height readout:
+        - Auto-calibrates the neutral orthographic panel, dark belt bounds, and A/B/C bin centers.
+        - Caches dot-anchored color->bin rules at the start of every round before they hide.
+        - Tracks moving items & belt speed, listens for live spoken reroute/hold commands,
+          leads the gripper over the target item, lowers with S until the crosshair turns green
+          (or low clearance), closes with Space, lifts with W, carries to the target bin
+          (respecting any temporary spoken override), lowers briefly, and releases with Space.
+        """
+        import re as _re
+        import numpy as np
+        from PIL import Image
+        from .fast_ocr import get_fast_ocr
+
+        client = self.actor.client
+        ocr_inst = getattr(self.actor, "_fast_ocr", None)
+        if ocr_inst is None and getattr(self.actor, "_use_fast_ocr", False):
+            ocr_inst = get_fast_ocr()
+        _, w_key = parse_key_spec("w")
+        _, s_key = parse_key_spec("s")
+        _, space_key = parse_key_spec("space")
+        if w_key is None or s_key is None or space_key is None:
+            raise ValueError("sort_topview requires w, s, and space key codes")
+
+        max_drops = max(1, min(120, int(self.step.repeat or 60)))
+        frames = drops = 0
+        cur_level = ""
+        cached_rules: dict[str, str] = {}
+        last_ocr_s = 0.0
+        last_status_s = 0.0
+        status_open: bool | None = None
+        height_cm: int | None = None
+        geom: dict[str, Any] | None = None
+
+        await_override = False
+        override_bin: str | None = None
+        override_wait_started = 0.0
+        last_speech_recv = 0.0
+        prev_item_xs: dict[str, tuple[float, float]] = {}
+        est_vx_px_s = 12.0
+        prev_item_luma: dict[str, float] = {}
+        flash_first_color: str | None = None
+        flash_watch_until = 0.0
+
+        def _find_topview_geom(rgb: Any) -> dict[str, Any] | None:
+            h, w = rgb.shape[:2]
+            if h < 200 or w < 300:
+                return None
+            rx0, rx1 = int(w * 0.68), int(w * 0.99)
+            ry0, ry1 = int(h * 0.38), int(h * 0.78)
+            sub = rgb[ry0:ry1, rx0:rx1]
+            light = (sub[:, :, 0] > 210) & (sub[:, :, 1] > 210) & (sub[:, :, 2] > 210)
+            lrows = np.where(light.mean(axis=1) > 0.50)[0]
+            if len(lrows) < max(40, int(h * 0.075)):
+                return None
+            py0, py1 = int(lrows[0]) + ry0, int(lrows[-1]) + ry0
+            lcols = np.where(light[lrows[0] : lrows[-1] + 1, :].mean(axis=0) > 0.35)[0]
+            if len(lcols) < max(80, int(w * 0.09)):
+                return None
+            px0, px1 = int(lcols[0]) + rx0, int(lcols[-1]) + rx0
+            panel = rgb[py0:py1, px0:px1]
+            dark = panel.max(axis=2) < 95
+            brows = np.where(dark.mean(axis=1) > 0.40)[0]
+            if len(brows) < 8:
+                return None
+            by0, by1 = int(brows[0]) + py0, int(brows[-1]) + py0
+            bcols = np.where(dark[brows[0] : brows[-1] + 1, :].mean(axis=0) > 0.40)[0]
+            if len(bcols) < 50:
+                return None
+            bx0, bx1 = int(bcols[0]) + px0, int(bcols[-1]) + px0
+            # Locate 3 destination bin labels below the belt
+            bins: dict[str, tuple[int, int]] = {}
+            bl_y0 = min(py1 - 2, by1 + max(10, int((py1 - by1) * 0.16)))
+            bl_y1 = max(bl_y0 + 1, py1 - max(4, int((py1 - by1) * 0.06)))
+            below = rgb[bl_y0:bl_y1, bx0:bx1]
+            if below.size:
+                dlet = below.mean(axis=2) < 205
+                cs = dlet.sum(axis=0) > max(3, int(below.shape[0] * 0.10))
+                runs: list[tuple[int, int]] = []
+                st_i: int | None = None
+                for xi in range(len(cs)):
+                    if cs[xi] and st_i is None:
+                        st_i = xi
+                    elif not cs[xi] and st_i is not None:
+                        if xi - st_i >= 2:
+                            runs.append((st_i + bx0, xi - 1 + bx0))
+                        st_i = None
+                if st_i is not None and len(cs) - st_i >= 2:
+                    runs.append((st_i + bx0, len(cs) - 1 + bx0))
+                if len(runs) == 3:
+                    ry_vals = np.where(dlet.any(axis=1))[0]
+                    bin_y = bl_y0 + int(ry_vals.mean()) if len(ry_vals) else (by1 + py1) // 2
+                    for lbl, (a, b) in zip(("A", "B", "C"), runs):
+                        bins[lbl] = ((a + b) // 2, bin_y)
+            if len(bins) != 3:
+                bw = bx1 - bx0
+                by_def = by1 + int((py1 - by1) * 0.50)
+                bins = {
+                    "A": (bx0 + int(bw * 0.29), by_def),
+                    "B": (bx0 + int(bw * 0.50), by_def),
+                    "C": (bx0 + int(bw * 0.70), by_def),
+                }
+            return {"panel": (px0, py0, px1, py1), "belt": (bx0, by0, bx1, by1), "bins": bins}
+
+        def _crop_jpeg(arr: Any, scale: int = 1) -> bytes:
+            im = Image.fromarray(arr, mode="RGB")
+            if scale > 1:
+                im = im.resize((arr.shape[1] * scale, arr.shape[0] * scale), Image.Resampling.BICUBIC)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        def _read_rules_and_level(rgb: Any, py1: int) -> tuple[str, dict[str, str]]:
+            if ocr_inst is None or not getattr(ocr_inst, "available", False):
+                return "", {}
+            h, w = rgb.shape[:2]
+            lvl_crop = rgb[int(h * 0.11) : int(h * 0.18), int(w * 0.02) : int(w * 0.20)]
+            lvl_txt = ocr_inst.extract_text(_crop_jpeg(lvl_crop)) if lvl_crop.size else ""
+            m_lv = _re.search(r"\bl\s*([1-9])\b", lvl_txt, _re.I)
+            lvl = f"L{m_lv.group(1)}" if m_lv else ""
+            rcrop = rgb[py1 : min(int(h * 0.92), py1 + int(h * 0.19)), int(w * 0.70) : int(w * 0.99)]
+            rules: dict[str, str] = {}
+            if rcrop.size:
+                rr = rcrop[:, :, 0].astype(np.int16)
+                gg = rcrop[:, :, 1].astype(np.int16)
+                bb = rcrop[:, :, 2].astype(np.int16)
+                masks = {
+                    "red": (rr > 165) & ((rr - gg) > 70) & ((rr - bb) > 70),
+                    "blue": (bb > 165) & ((bb - rr) > 70) & ((bb - gg) > 15),
+                    "green": (gg > 150) & ((gg - rr) > 45) & ((gg - bb) > 35),
+                    "yellow": (rr > 170) & (gg > 155) & (bb < 95),
+                }
+                for cname, m in masks.items():
+                    ys, xs = np.where(m)
+                    if xs.size < 45:
+                        continue
+                    cy, cx = int(np.median(ys)), int(np.median(xs))
+                    x0 = min(rcrop.shape[1] - 8, cx + 10)
+                    x1 = min(rcrop.shape[1], cx + 110)
+                    y0 = max(0, cy - 13)
+                    y1 = min(rcrop.shape[0], cy + 13)
+                    sub = rcrop[y0:y1, x0:x1]
+                    if sub.size == 0:
+                        continue
+                    txt = ocr_inst.extract_text(_crop_jpeg(sub, scale=3)).strip().lower()
+                    m_let = _re.search(r"([abc])\s*$", txt)
+                    if m_let:
+                        rules[cname] = m_let.group(1).upper()
+            return lvl, rules
+
+        def _read_status(rgb: Any) -> tuple[bool | None, int | None]:
+            if ocr_inst is None or not getattr(ocr_inst, "available", False):
+                return None, None
+            h, w = rgb.shape[:2]
+            scrop = rgb[int(h * 0.915) : int(h * 0.992), int(w * 0.70) : int(w * 0.99)]
+            if scrop.size == 0:
+                return None, None
+            txt = ocr_inst.extract_text(_crop_jpeg(scrop)).lower()
+            is_open: bool | None = True if "open" in txt else (False if "closed" in txt else None)
+            m_h = _re.search(r"height\s*(\d{1,3})", txt)
+            h_cm = int(m_h.group(1)) if m_h else None
+            return is_open, h_cm
+
+        def _detect_items(rgb: Any, belt: tuple[int, int, int, int]) -> list[tuple[str, float, float, int, float]]:
+            bx0, by0, bx1, by1 = belt
+            sx0 = bx0 + max(16, int((bx1 - bx0) * 0.13))
+            sx1 = max(sx0 + 1, bx1 - 6)
+            sub = rgb[max(0, by0 - 2) : by1 + 2, sx0:sx1]
+            if sub.size == 0:
+                return []
+            rr = sub[:, :, 0].astype(np.int16)
+            gg = sub[:, :, 1].astype(np.int16)
+            bb = sub[:, :, 2].astype(np.int16)
+            luma = (rr + gg + bb).astype(np.float32) / 3.0
+            masks = {
+                "red": (rr > 150) & ((rr - gg) > 60) & ((rr - bb) > 60),
+                "blue": (bb > 145) & ((bb - rr) > 55) & ((bb - gg) > 15),
+                "green": (gg > 130) & ((gg - rr) > 35) & ((gg - bb) > 30),
+                "yellow": (rr > 160) & (gg > 145) & (bb < 95),
+            }
+            out: list[tuple[str, float, float, int, float]] = []
+            for cname, m in masks.items():
+                ys, xs = np.where(m)
+                if xs.size < 16:
+                    continue
+                cx = float(xs.mean()) + sx0
+                cy = float(ys.mean()) + max(0, by0 - 2)
+                lum = float(luma[ys, xs].mean())
+                out.append((cname, cx, cy, int(xs.size), lum))
+            out.sort(key=lambda it: it[1], reverse=True)
+            return out
+
+        def _crosshair_green(rgb: Any, panel: tuple[int, int, int, int]) -> bool:
+            px0, py0, px1, py1 = panel
+            sub = rgb[py0:py1, px0:px1]
+            if sub.size == 0:
+                return False
+            rr = sub[:, :, 0].astype(np.int16)
+            gg = sub[:, :, 1].astype(np.int16)
+            bb = sub[:, :, 2].astype(np.int16)
+            lime = (gg > 185) & ((gg - rr) > 65) & ((gg - bb) > 35)
+            return int(np.count_nonzero(lime)) >= 14
+
+        def _consume_speech() -> None:
+            nonlocal await_override, override_bin, override_wait_started, last_speech_recv, flash_watch_until
+            for ev in self.speech():
+                if ev.received <= last_speech_recv:
+                    continue
+                last_speech_recv = ev.received
+                t = str(ev.text or "").lower().strip()
+                if not t:
+                    continue
+                if any(p in t for p in ("hang on", "wait a second", "hold on", "hold it", "wait for")):
+                    await_override = True
+                    override_bin = None
+                    override_wait_started = time.monotonic()
+                if "flash" in t or "flashed first" in t:
+                    flash_watch_until = time.monotonic() + 8.0
+                m_bin = _re.search(r"\b(?:bin|to|in|into|put\s+in|send\s+to|drop\s+in)\s+(?:bin\s+)?([abc])\b", t)
+                if m_bin:
+                    override_bin = m_bin.group(1).upper()
+                    await_override = False
+                elif await_override:
+                    m_lone = _re.search(r"\b([abc])\b", t)
+                    if m_lone:
+                        override_bin = m_lone.group(1).upper()
+                        await_override = False
+
+        async def _drag_topview(tx: float, ty: float, steps: int = 3) -> None:
+            pt_end = (int(round(tx)), int(round(ty)))
+            h_s = int(getattr(client, "height", 800) or 800)
+            w_s = int(getattr(client, "width", 1280) or 1280)
+            pt_end = (max(0, min(w_s - 1, pt_end[0])), max(0, min(h_s - 1, pt_end[1])))
+            if geom is not None:
+                px0, py0, px1, py1 = geom["panel"]
+                sx = max(px0 + 4, min(px1 - 4, pt_end[0]))
+                sy = max(py0 + 4, min(py1 - 4, pt_end[1]))
+            else:
+                sx, sy = pt_end
+            await self.move((sx, sy))
+            await client.button("left", True)
+            try:
+                for _ in range(max(1, steps - 1)):
+                    await asyncio.sleep(0.012)
+                    await self.move((sx, sy))
+            finally:
+                await client.button("left", False)
+
+        async def _hold_key_s(code: int, dur_s: float) -> None:
+            await client.key(code, True)
+            try:
+                await self.delay(dur_s)
+            finally:
+                await client.key(code, False)
+
+        s_down = False
+        w_down = False
+        try:
+            while time.monotonic() < self.deadline and not self.interrupted():
+                _consume_speech()
+                rgb, _, _ = await self.capture_rgb()
+                now = time.monotonic()
+                frames += 1
+
+                if geom is None or frames % 60 == 1:
+                    g_new = _find_topview_geom(rgb)
+                    if g_new is not None:
+                        geom = g_new
+                if geom is None:
+                    await asyncio.sleep(0.08)
+                    continue
+
+                if (now - last_ocr_s) >= (0.45 if not cached_rules else 1.2):
+                    last_ocr_s = now
+                    lvl, rules = await asyncio.to_thread(_read_rules_and_level, rgb, geom["panel"][3])
+                    if lvl and lvl != cur_level:
+                        cur_level = lvl
+                        cached_rules = {}
+                        await_override = False
+                        override_bin = None
+                        flash_first_color = None
+                        prev_item_xs.clear()
+                        prev_item_luma.clear()
+                    if rules:
+                        cached_rules.update(rules)
+
+                if (now - last_status_s) >= 0.40:
+                    last_status_s = now
+                    so, hc = await asyncio.to_thread(_read_status, rgb)
+                    if so is not None:
+                        status_open = so
+                    if hc is not None:
+                        height_cm = hc
+
+                items = _detect_items(rgb, geom["belt"])
+                for cname, cx, _cy, _area, lum in items:
+                    prev = prev_item_xs.get(cname)
+                    if prev is not None and (now - prev[0]) > 0.05 and cx > prev[1]:
+                        v = (cx - prev[1]) / (now - prev[0])
+                        if 1.0 <= v <= 60.0:
+                            est_vx_px_s = 0.6 * v + 0.4 * est_vx_px_s
+                    prev_item_xs[cname] = (now, cx)
+                    pl = prev_item_luma.get(cname)
+                    if now < flash_watch_until and flash_first_color is None and pl is not None and (lum - pl) > 30.0:
+                        flash_first_color = cname
+                    prev_item_luma[cname] = lum
+
+                if not items:
+                    await asyncio.sleep(0.05)
+                    continue
+
+                # Pick flashed-first item if active, otherwise rightmost known item
+                chosen = None
+                if flash_first_color:
+                    chosen = next((it for it in items if it[0] == flash_first_color), None)
+                    if chosen is None:
+                        flash_first_color = None
+                if chosen is None:
+                    chosen = next((it for it in items if it[0] in cached_rules), items[0])
+                cname, cx, cy, _area, _lum = chosen
+                bx0, by0, bx1, by1 = geom["belt"]
+                belt_mid_y = 0.5 * (by0 + by1)
+
+                # Ensure gripper is open before descending onto belt
+                if status_open is False:
+                    await self.actor._press_chord("space", hold_ms=25.0)
+                    status_open = True
+                    await asyncio.sleep(0.06)
+
+                # Approach with small lead along belt direction
+                lead_px = min(20.0, est_vx_px_s * 0.35)
+                tx = min(float(bx1 - 6), cx + lead_px)
+                await _drag_topview(tx, belt_mid_y, steps=2)
+                if self.interrupted():
+                    break
+
+                # Descend with S while tracking the moving item until green lock or low height
+                t_low0 = time.monotonic()
+                await client.key(s_key, True)
+                s_down = True
+                try:
+                    while time.monotonic() - t_low0 < 1.35 and not self.interrupted():
+                        _consume_speech()
+                        rgb2, _, _ = await self.capture_rgb()
+                        if _crosshair_green(rgb2, geom["panel"]):
+                            break
+                        its2 = _detect_items(rgb2, geom["belt"])
+                        match2 = next((it for it in its2 if it[0] == cname), None)
+                        if match2 is not None:
+                            await _drag_topview(min(float(bx1 - 6), match2[1] + 5.0), belt_mid_y, steps=1)
+                        await asyncio.sleep(0.05)
+                finally:
+                    await client.key(s_key, False)
+                    s_down = False
+                if self.interrupted():
+                    break
+
+                # Close gripper and lift cleanly above belt
+                await self.actor._press_chord("space", hold_ms=30.0)
+                status_open = False
+                await _hold_key_s(w_key, 0.52)
+                if self.interrupted():
+                    break
+
+                # Wait briefly if a spoken hold/reroute instruction is pending
+                if await_override:
+                    w_end = min(self.deadline, override_wait_started + 4.5)
+                    while await_override and time.monotonic() < w_end and not self.interrupted():
+                        _consume_speech()
+                        await asyncio.sleep(0.05)
+                    await_override = False
+
+                dest_lbl = override_bin or cached_rules.get(cname, "B")
+                override_bin = None
+                if flash_first_color == cname:
+                    flash_first_color = None
+                bin_xy = geom["bins"].get(dest_lbl) or geom["bins"].get("B")
+                if bin_xy is not None:
+                    await _drag_topview(float(bin_xy[0]), float(bin_xy[1]), steps=3)
+                    await _hold_key_s(s_key, 0.30)
+                    await self.actor._press_chord("space", hold_ms=30.0)
+                    status_open = True
+                    drops += 1
+                    await _hold_key_s(w_key, 0.45)
+                if drops >= max_drops:
+                    break
+        finally:
+            if s_down:
+                await client.key(s_key, False)
+            if w_down:
+                await client.key(w_key, False)
+            await client.button("left", False)
+            self.result.metrics.update(frames=frames, drops=drops, rules=dict(cached_rules))
+        if not drops and self.result.status == "ok":
             self.result.status = "timeout"
 
     async def rhythm_lanes(self) -> None:

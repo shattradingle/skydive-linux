@@ -100,14 +100,14 @@ def _openai_to_gemini_request(
         gen_cfg["temperature"] = float(payload["temperature"])
     max_toks = payload.get("max_tokens")
     if max_toks is not None:
-        # Gemini 3+ counts thought tokens inside maxOutputTokens; ensure enough headroom for JSON.
-        gen_cfg["maxOutputTokens"] = max(int(max_toks), 2048) if any(s in model for s in ("gemini-3", "gemini-4")) else int(max_toks)
+        # Gemini 3+/4+/robotics counts thought tokens inside maxOutputTokens; ensure enough headroom for JSON.
+        gen_cfg["maxOutputTokens"] = max(int(max_toks), 2048) if any(s in model for s in ("gemini-3", "gemini-4", "gemini-robotics")) else int(max_toks)
     rf = payload.get("response_format")
     if isinstance(rf, dict) and rf.get("type") == "json_object":
         gen_cfg["responseMimeType"] = "application/json"
 
     eff = payload.get("reasoning_effort")
-    if any(s in model for s in ("gemini-3", "gemini-4")):
+    if any(s in model for s in ("gemini-3", "gemini-4", "gemini-robotics")):
         lvl_map = {"none": "minimal", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high"}
         lvl = lvl_map.get(str(eff or "minimal").strip().lower(), "minimal")
         gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl}

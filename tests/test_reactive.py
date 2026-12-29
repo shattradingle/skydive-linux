@@ -385,3 +385,80 @@ async def test_bridge_gaps_draws_flat_bridge_across_unbridged_gap():
     assert seat.moves[-1][0] > 360
     assert abs(seat.moves[0][1] - 280) <= 12
     assert abs(seat.moves[-1][1] - 280) <= 12
+
+
+async def test_bridge_gaps_gradient_upslope_banks():
+    im = Image.new("RGB", (640, 400), (48, 52, 92))
+    dr = ImageDraw.Draw(im)
+    # Left bank lower (top=292), right bank higher (top=254) with realistic vertical cyan gradient
+    for y in range(292, 360):
+        t = (y - 292) / 68.0
+        col = (int(160 - 105 * t), int(218 - 100 * t), int(244 - 72 * t))
+        dr.line((15, y, 225, y), fill=col)
+    dr.rectangle((15, 286, 225, 292), fill=(248, 242, 250))
+    for y in range(254, 360):
+        t = (y - 254) / 106.0
+        col = (int(160 - 105 * t), int(218 - 100 * t), int(244 - 72 * t))
+        dr.line((375, y, 560, y), fill=col)
+    dr.rectangle((375, 248, 560, 254), fill=(248, 242, 250))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    frame = SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+    seat = Seat(frame, frame)
+    seat.width, seat.height = 640, 400
+    step = ActorStep("bridge_gaps", repeat=1, track_timeout_ms=1000)
+    res = await FastActor(seat).run_chunk([step])
+    assert res.ok
+    assert res.steps[0].detail.get("bridges") == 1
+    assert seat.moves[0][0] < 225
+    assert seat.moves[-1][0] > 375
+    assert abs(seat.moves[0][1] - 286) <= 10
+    assert abs(seat.moves[-1][1] - 248) <= 10
+
+
+async def test_sort_topview_picks_lifts_and_drops_into_bin():
+    # Build synthetic 640x400 frame with neutral right-side orthographic top view,
+    # dark horizontal track, 3 bin letter clusters, red item, green lock crosshair,
+    # and a red rule dot below the panel.
+    im = Image.new("RGB", (640, 400), (20, 28, 42))
+    dr = ImageDraw.Draw(im)
+    # Right-side orthographic panel: x=448..624, y=168..292
+    dr.rectangle((448, 168, 624, 292), fill=(228, 228, 228))
+    # Dark horizontal belt: x=462..602, y=222..242
+    dr.rectangle((462, 222, 602, 242), fill=(48, 52, 58))
+    # 3 dark bin letter clusters (A, B, C) below belt
+    dr.rectangle((500, 260, 508, 272), fill=(160, 160, 160))
+    dr.rectangle((530, 260, 538, 272), fill=(160, 160, 160))
+    dr.rectangle((560, 260, 568, 272), fill=(160, 160, 160))
+    # Red item on the belt (past left gate margin)
+    dr.ellipse((515, 227, 527, 239), fill=(230, 45, 45))
+    # Bright green alignment crosshair inside panel (triggers immediate grasp)
+    dr.rectangle((514, 206, 528, 210), fill=(30, 240, 80))
+    # Red rule dot inside sidebar below panel (y=292..368)
+    dr.ellipse((460, 315, 476, 331), fill=(230, 45, 45))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    frame = SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+    seat = Seat(frame, frame)
+    seat.width, seat.height = 640, 400
+
+    class FakeOCR:
+        available = True
+
+        def extract_text(self, _jpeg: bytes) -> str:
+            return "red a"
+
+    actor = FastActor(seat)
+    actor._fast_ocr = FakeOCR()
+    step = ActorStep("sort_topview", repeat=1, track_timeout_ms=5000)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    assert res.steps[0].detail.get("drops") == 1
+    assert res.steps[0].detail.get("rules", {}).get("red") == "A"
+    # Should have moved over belt item and later over bin A (x~504, y~266)
+    assert any(510 <= x <= 538 and 220 <= y <= 244 for x, y in seat.moves)
+    assert any(496 <= x <= 512 and 258 <= y <= 274 for x, y in seat.moves)
+    # Key presses should include S (lower), Space (close/open), W (lift)
+    key_codes = {code for code, _ in seat.keys}
+    assert {17, 31, 57}.issubset(key_codes)
+

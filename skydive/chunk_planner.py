@@ -360,6 +360,7 @@ Local real-time controls (use in the same chunk as Start for fast tasks, repeat 
 - hold_and_track: target:"@xy:x,y", track_timeout_ms, optional release_on:"phrase1|phrase2", reacquire_label:"text", or voice_targets:["label1","label2",...] for continuous live voice-switched tracking + instant release.
 - rhythm_lanes: keys:"a,s,d,f,g,h,j,k,l,;", optional black_keys:"1:w,2:e,4:t,5:y,6:u,8:o,9:p", watch_box (optional keyboard region), repeat:500, track_timeout_ms:300000 (60 FPS falling-note visual lane trigger + partner key-highlight echo playback).
 - watch_cue_bars: keys:"1,2,3,4,5", watch_box:[200,120,800,320], repeat:60, track_timeout_ms:300000 (60 FPS shrinking countdown cue-bar detector + async fast semantic classification + <20ms trigger on bar completion).
+- sort_topview: repeat:60, track_timeout_ms:300000 (60 FPS orthographic top-view drag/pick-and-place sorting with cached color->bin rules and live spoken reroutes).
 - watch_trigger: watch_box:[left,top,right,bottom], keys:"1" or target, threshold:0.06 changed pixel fraction,
   baseline_mode:"auto"|"diff" (auto calibrates quiet background baseline when color is omitted),
   optional color:[R,G,B] to trigger on appearance, repeat, interval_ms, track_timeout_ms. For independent key lanes
@@ -381,7 +382,8 @@ Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as clicking Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:<total rounds>, follow_cursor:true, click_after:true) (NEVER for slideshows, grids, drawing, or audio).
 - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> select_by_speech(repeat:30, track_timeout_ms:300000) (ONLY for single-image slideshow + thumbnail grid tasks — NEVER for sorting/order/table tasks!).
-- Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> bridge_gaps(track_timeout_ms:300000) (auto-detects solid banks and draws minimal-ink flat lines in real time; do NOT manually drag bridges!).
+- Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> bridge_gaps(repeat:200, track_timeout_ms:300000) (auto-detects solid banks and draws minimal-ink flat lines in real time; do NOT manually drag bridges!).
+- 3D manipulation / moving-belt color sorting with a right-side orthographic 'Top view · drag' viewport and A/B/C bins -> sort_topview(repeat:60, track_timeout_ms:300000) (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
 - Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Prefer flat low-ink bridges across open gaps from bank to bank (do not waste ink over solid ground or tall arcs); if 'Eraser on' is shown, press E once to switch back to draw mode first; if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
 - Repeated keypress while listening for an addressed direct stop command -> speech_loop(keys, interval_ms:140, addressee:"<your name>", stop_keys, repeat:10, track_timeout_ms:300000).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:60, track_timeout_ms:300000).
@@ -571,7 +573,10 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 track_timeout_ms=_opt_float(item.get("track_timeout_ms"), 9000.0),
                 settle_ms=float(item["settle_ms"]) if item.get("settle_ms") is not None else None,
                 watch_box=watch_box,
-                repeat=_opt_int(item.get("repeat"), 1),
+                repeat=_opt_int(
+                    item.get("repeat"),
+                    200 if raw_kind == "bridge_gaps" else (60 if raw_kind == "sort_topview" else 1),
+                ),
                 idle_timeout_ms=_opt_float(item.get("idle_timeout_ms"), 8000.0),
                 click_offset=tuple(int(v) for v in item["click_offset"])
                 if isinstance(item.get("click_offset"), (list, tuple))
@@ -628,7 +633,9 @@ _TURN1_STRATEGY_CHECKLIST = (
     "- Animated events with shrinking countdown cue bars ('Ready' -> 'Play now') -> "
     "watch_cue_bars(keys:'1,2,3,4,5', repeat:60, track_timeout_ms:300000).\n"
     "- Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> "
-    "bridge_gaps(track_timeout_ms:300000) (bundle with Start click; do NOT manually drag bridges!).\n"
+    "bridge_gaps(repeat:200, track_timeout_ms:300000) (bundle with Start click; do NOT manually drag bridges!).\n"
+    "- 3D manipulation / moving-belt color sorting with a right-side orthographic 'Top view · drag' viewport and A/B/C bins -> "
+    "sort_topview(repeat:60, track_timeout_ms:300000) (bundle with Start click!).\n"
     "- Freehand drawing non-gap curves/shields -> click Start, then emit ALL needed strokes in one draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
     "- Velocity-lead firing/clicking on a single fast 2D target (NOT 3D robot/conveyor/drag-sorting tasks) -> click Start, then servo_target.\n"
     "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "
@@ -782,12 +789,13 @@ class ChunkPlanner:
             try:
                 resp, data = await asyncio.wait_for(
                     self.transport.send(http, endpoint, headers, payload),
-                    timeout=2.2,
+                    timeout=3.0,
                 )
                 if resp.status_code == 429:
                     self._model_cooldowns[m] = time.monotonic() + 12.0
                     continue
                 if resp.status_code in (500, 502, 503, 504):
+                    self._model_cooldowns[m] = time.monotonic() + 8.0
                     if attempt_i < 2:
                         await asyncio.sleep(0.08)
                     continue

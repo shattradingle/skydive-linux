@@ -235,3 +235,35 @@ async def test_gemini_minimal_thinking_400_retries_once_at_low():
     assert resp.status_code == 200
     assert levels == ["minimal", "low"]
     assert data["choices"][0]["message"]["content"] == '{"steps":[],"done":true}'
+
+
+def test_gemini_robotics_gets_thinking_level_and_token_headroom():
+    from skydive.planner_transport import _openai_to_gemini_request
+
+    _, _, body = _openai_to_gemini_request(
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        {"Authorization": "Bearer secret"},
+        {
+            "model": "gemini-robotics-er-2-preview",
+            "max_tokens": 128,
+            "reasoning_effort": "none",
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
+    assert body["generationConfig"]["maxOutputTokens"] >= 2048
+
+
+def test_chunk_planner_default_repeat_for_continuous_controllers():
+    from skydive.chunk_planner import _parse_steps_list
+
+    steps = _parse_steps_list(
+        [
+            {"kind": "bridge_gaps", "track_timeout_ms": 300000},
+            {"kind": "bridge_gaps", "repeat": 1, "track_timeout_ms": 1000},
+            {"kind": "sort_topview", "track_timeout_ms": 300000},
+        ],
+        None,
+    )
+    assert [s.repeat for s in steps] == [200, 1, 60]
