@@ -8,10 +8,11 @@ import hmac
 import json
 import os
 from contextlib import asynccontextmanager
-from typing import Any
+from dataclasses import replace
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, model_validator
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from . import __version__
 from .contracts import make_batch_result
@@ -19,31 +20,36 @@ from .frame_stream import FrameRingBuffer
 from .hub import SwarmSeatHub
 from .input_guard import UserInputConflict
 from .policy import SecurityPolicy, is_allowed_ws_origin
+from .privacy_mask import outbound_jpeg
 from .runtime import SeatboxRuntime, build_runtime
-from .seat import SeatConfig, validate_seat_config
+from .seat import SeatConfig, SeatHandle, validate_seat_config
 from .vfs import TaskVFS
 
 
-class BatchRequest(BaseModel):
+class _Request(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class BatchRequest(_Request):
     actions: list[dict[str, Any]]
-    coord_space: str = "normalized"
+    coord_space: Literal["normalized", "screen"] = "normalized"
     snapshot_after: bool = False
     observation_id: str | None = None
     seat_id: str | None = None
 
 
-class ResumeRequest(BaseModel):
+class ResumeRequest(_Request):
     observation_id: str
     seat_id: str | None = None
 
 
-class BatonPauseRequest(BaseModel):
+class BatonPauseRequest(_Request):
     reason: str
     note: str = ""
     seat_id: str | None = None
 
 
-class SeatCreateRequest(BaseModel):
+class SeatCreateRequest(_Request):
     owner_id: str = "http_client"
     seat_id: str | None = None
     width: int = 1280
@@ -51,7 +57,7 @@ class SeatCreateRequest(BaseModel):
     scale: float = 1.0
     transform: str = "normal"
     enable_atspi: bool = True
-    wait_timeout_s: float = 0.0
+    wait_timeout_s: float = Field(default=0.0, ge=0, le=300)
 
     @model_validator(mode="after")
     def _validate_seat_fields(self) -> SeatCreateRequest:
@@ -71,8 +77,8 @@ class SeatCreateRequest(BaseModel):
 
 class DaemonState:
     def __init__(self, policy: SecurityPolicy | None = None, hub: SwarmSeatHub | None = None) -> None:
-        self._policy = policy
         self._rt = build_runtime(policy=policy)
+        self._policy = self._rt.executor.policy
         self.client = self._rt.client
         self.timing = self._rt.timing
         self.fence = self._rt.fence
@@ -83,28 +89,36 @@ class DaemonState:
         self.hub = hub or SwarmSeatHub()
         self._seat_runtimes: dict[str, SeatboxRuntime] = {}
         self._seat_rt_lock = asyncio.Lock()
+        self.hub.on_release = self.close_seat_runtime
         self.ring = FrameRingBuffer(
             client=self.client,
             fence=self.fence,
             cursor_getter=lambda: (self.executor.cursor_x, self.executor.cursor_y),
             target_fps=15.0,
+            quality=75,
+            # Protect cached pixels while their corresponding controls are still present.
+            prepare_frame=lambda f: replace(f, jpeg_bytes=outbound_jpeg(self._rt, f)[0]),
         )
         self.info: dict[str, Any] = {}
 
     async def resolve_runtime(self, seat_id: str | None) -> tuple[SeatboxRuntime, str]:
-        key = (seat_id or "").strip()
-        if not key or key == "host":
+        if seat_id is not None and (not isinstance(seat_id, str) or not seat_id or seat_id != seat_id.strip()):
+            raise KeyError("invalid_seat_id")
+        key = seat_id or "host"
+        if key == "host":
             return self._rt, "host"
+        # Always take the hub lock before the runtime lock, including during eviction.
+        await self.hub.touch(key)
         async with self._seat_rt_lock:
             handle = self.hub.get_handle(key)
-            if handle is None:
-                stale = self._seat_runtimes.pop(key, None)
-                if stale is not None:
-                    with contextlib.suppress(Exception):
-                        await stale.client.close()
-                    stale.release_owner()
-                raise KeyError(f"seat_not_found:{key}")
             rt = self._seat_runtimes.get(key)
+            if rt is not None and rt.seat is not handle:
+                self._seat_runtimes.pop(key)
+                with contextlib.suppress(Exception):
+                    await rt.close()
+                rt = None
+            if handle is None:
+                raise KeyError(f"seat_not_found:{key}")
             if rt is None:
                 rt = build_runtime(policy=self._policy, seat=handle)
                 rt.acquire_owner(f"http-{os.getpid()}-{key}")
@@ -112,21 +126,22 @@ class DaemonState:
                     await rt.client.start()
                     await rt.sync_cursor()
                 except BaseException:
-                    rt.release_owner()
+                    await rt.close()
                     raise
                 self._seat_runtimes[key] = rt
-            await self.hub.touch(key)
             return rt, key
 
-    async def close_seat_runtime(self, seat_id: str) -> None:
+    async def close_seat_runtime(self, seat: SeatHandle) -> None:
         async with self._seat_rt_lock:
-            rt = self._seat_runtimes.pop(seat_id, None)
+            rt = self._seat_runtimes.get(seat.seat_id)
+            if rt is None or rt.seat is not seat:
+                return
+            del self._seat_runtimes[seat.seat_id]
         if rt is not None:
             with contextlib.suppress(Exception):
                 await rt.executor.release_all()
             with contextlib.suppress(Exception):
-                await rt.client.close()
-            rt.release_owner()
+                await rt.close()
 
     async def close_all_seat_runtimes(self) -> None:
         async with self._seat_rt_lock:
@@ -136,8 +151,7 @@ class DaemonState:
             with contextlib.suppress(Exception):
                 await rt.executor.release_all()
             with contextlib.suppress(Exception):
-                await rt.client.close()
-            rt.release_owner()
+                await rt.close()
 
 
 def create_app(
@@ -165,7 +179,7 @@ def create_app(
         try:
             state.info = await state.client.start()
             await state._rt.sync_cursor()
-            if enable_ring:
+            if enable_ring and state._policy.allow_observe and state._policy.allow_image_egress:
                 await state.ring.start()
             await state.hub.start_reaper()
             yield
@@ -173,11 +187,16 @@ def create_app(
             await state.close_all_seat_runtimes()
             await state.hub.close_all()
             await state.ring.stop()
-            await state.executor.release_all()
             try:
-                await state.client.close()
+                await state.executor.release_all()
             finally:
-                state._rt.release_owner()
+                await state._rt.close()
+
+    def _require_observe(*, image: bool = False) -> None:
+        if not state._policy.allow_observe:
+            raise HTTPException(status_code=403, detail="observation_disabled_by_policy")
+        if image and not state._policy.allow_image_egress:
+            raise HTTPException(status_code=403, detail="image_egress_disabled_by_policy")
 
     async def _http_runtime(seat_id: str | None) -> tuple[SeatboxRuntime, str]:
         try:
@@ -200,19 +219,21 @@ def create_app(
     @app.get("/frame.jpg")
     async def get_frame(
         request: Request,
-        scale: float = 0.6667,
-        quality: int = 75,
-        max_age_ms: float = 250.0,
+        scale: float = Query(0.6667, gt=0, le=1),
+        quality: int = Query(75, ge=1, le=100),
+        max_age_ms: float = Query(250.0, ge=0, le=60_000),
         seat_id: str | None = None,
     ) -> Response:
         _check_http_auth(request)
+        _require_observe(image=True)
         rt, seat_key = await _http_runtime(seat_id)
         f = (
             state.ring.latest(scale=scale, quality=quality, max_age_ms=max_age_ms, generation=rt.fence.generation)
             if (enable_ring and seat_key == "host")
             else None
         )
-        if f is None:
+        cached = f is not None
+        if not cached:
             f = await rt.client.capture(
                 frame_id=rt.fence.next_frame_id(),
                 generation=rt.fence.generation,
@@ -227,7 +248,7 @@ def create_app(
         win = rt.client.hypr.active_window() if rt.client.hypr.available else None
         obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
         return Response(
-            content=f.jpeg_bytes,
+            content=f.jpeg_bytes if cached else outbound_jpeg(rt, f)[0],
             media_type="image/jpeg",
             headers={
                 "X-Seat-Id": seat_key,
@@ -249,6 +270,7 @@ def create_app(
         seat_id: str | None = None,
     ) -> dict[str, Any]:
         _check_http_auth(request)
+        _require_observe()
         rt, _seat_key = await _http_runtime(seat_id)
         return rt.ax.snapshot_atspi(app_filter=app_name, disable_diff=disable_diff)
 
@@ -304,12 +326,13 @@ def create_app(
     @app.delete("/seats/{seat_id}")
     async def hub_delete_seat(seat_id: str, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        await state.close_seat_runtime(seat_id)
         return await state.hub.release_seat(seat_id)
 
     @app.post("/batch")
     async def run_batch(req: BatchRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
+        if req.snapshot_after:
+            _require_observe(image=True)
         rt, seat_key = await _http_runtime(req.seat_id)
         async with rt.owner._async_lock:
             assert rt.baton is not None
@@ -356,7 +379,7 @@ def create_app(
                     "frame_id": f.frame_id,
                     "generation": f.generation,
                     "hash": f.frame_hash,
-                    "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
+                    "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
                 }
             return out
 
@@ -374,7 +397,7 @@ def create_app(
                 await ws.close(code=4401, reason="unauthorized")
                 return
         await ws.accept()
-        session_vfs = TaskVFS()
+        session_vfs: dict[str, tuple[SeatboxRuntime, TaskVFS]] = {}
         mutated_runtimes: dict[str, SeatboxRuntime] = {}
         try:
             while True:
@@ -384,7 +407,7 @@ def create_app(
                         raise ValueError(f"non_standard_json_constant:{tok}")
 
                     msg = json.loads(raw, parse_constant=_reject_const)
-                except (json.JSONDecodeError, ValueError) as exc:
+                except (ValueError, RecursionError) as exc:
                     await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": f"invalid_json: {exc}"})
                     continue
                 if not isinstance(msg, dict):
@@ -397,11 +420,18 @@ def create_app(
                     await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": str(exc).strip("'")})
                     continue
                 if op == "snapshot":
+                    if not state._policy.allow_observe or not state._policy.allow_image_egress:
+                        await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "image_egress_disabled_by_policy"})
+                        continue
+                    scale, quality = msg.get("scale", 0.6667), msg.get("quality", 75)
+                    if not (type(scale) in (int, float) and 0 < scale <= 1 and type(quality) is int and 1 <= quality <= 100):
+                        await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "invalid_capture_settings"})
+                        continue
                     f = await rt.client.capture(
                         frame_id=rt.fence.next_frame_id(),
                         generation=rt.fence.generation,
-                        scale=float(msg.get("scale", 0.6667)),
-                        quality=int(msg.get("quality", 75)),
+                        scale=scale,
+                        quality=quality,
                         cursor_x=rt.executor.cursor_x,
                         cursor_y=rt.executor.cursor_y,
                         overlay_cursor=False,
@@ -419,7 +449,7 @@ def create_app(
                         "hash": f.frame_hash,
                         "cap_ms": f.cap_ms,
                         "enc_ms": f.enc_ms,
-                        "jpeg_b64": base64.b64encode(f.jpeg_bytes).decode("ascii"),
+                        "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
                     })
                 elif op == "resume":
                     obs_id = str(msg.get("observation_id") or "")
@@ -449,13 +479,19 @@ def create_app(
                                 })
                                 continue
                         mutated_runtimes[seat_key] = rt
+                        if seat_key not in session_vfs or session_vfs[seat_key][0] is not rt:
+                            session_vfs[seat_key] = (rt, TaskVFS())
                         try:
-                            res = await rt.executor.execute(cmd, vfs=session_vfs)
+                            res = await rt.executor.execute(cmd, vfs=session_vfs[seat_key][1])
+                        except (TypeError, ValueError, OverflowError, IndexError):
+                            res = {"ok": False, "status": "failed", "error": "invalid_action"}
                         except UserInputConflict as exc:
                             res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
                     await ws.send_json({"envelope": "seatbox_v1_event", "op": "computer.command.results", "result": res})
                 elif op == "timing":
                     await ws.send_json({"envelope": "seatbox_v1_event", "op": "telemetry.frame", "timing": rt.timing.summary()})
+                else:
+                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "unknown_operation"})
         except WebSocketDisconnect:
             pass
         finally:

@@ -152,9 +152,8 @@ async def test_procedure_negative_save_rejects_coords_images_literals_and_drift_
     assert mutated is False
 
     # MCP save also refuses forbidden payloads cleanly without writing to disk
-    mcp = SeatboxMCPServer()
+    mcp = SeatboxMCPServer(procedure_path=store_path)
     bad_mcp = json.loads((await mcp._call_tool("seatbox_procedure_save", {
-        "store_path": str(store_path),
         "procedure": {
             "name": "bad_mcp",
             "app_class": "chromium",
@@ -179,7 +178,7 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
     oracle = _ProcOracleServer()
     url = oracle.start()
     store_path = tmp_path / "procedures.json"
-    mcp = SeatboxMCPServer()
+    mcp = SeatboxMCPServer(procedure_path=store_path)
     launcher = SeatAppLauncher()
 
     try:
@@ -207,13 +206,12 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
             ],
         }
         r_save = json.loads((await mcp._call_tool("seatbox_procedure_save", {
-            "procedure": proc_def, "store_path": str(store_path),
+            "procedure": proc_def,
         }))["content"][0]["text"])
         assert r_save["ok"] is True and r_save["name"] == "submit_order_flow"
 
         # 2. List via MCP and CLI `seatbox proc list`
         r_list = json.loads((await mcp._call_tool("seatbox_procedure_list", {
-            "store_path": str(store_path),
         }))["content"][0]["text"])
         assert r_list["ok"] is True and [p["name"] for p in r_list["procedures"]] == ["submit_order_flow"]
 
@@ -232,7 +230,6 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
             "current_app_class": "chromium",
             "current_app_version": "1.0",
             "seat_id": "proc-web",
-            "store_path": str(store_path),
         }))["content"][0]["text"])
         assert r_run1["ok"] is True and r_run1["status"] == "verified", r_run1
         assert r_run1["planner_calls"] == 0 and r_run1["fallback_to_planner"] is False
@@ -268,7 +265,6 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
             "current_app_class": "chromium",
             "current_app_version": "9.9",
             "seat_id": "proc-web",
-            "store_path": str(store_path),
         }))["content"][0]["text"])
         assert r_drift["ok"] is False and r_drift["drift_invalidated"] is True and r_drift["fallback_to_planner"] is True
         assert len(oracle.submissions) == 2

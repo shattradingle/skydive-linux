@@ -4,10 +4,13 @@ structural diffing, and exact untrimmed local text readback.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
+
+from .privacy_mask import sensitive_name
 
 _log = logging.getLogger(__name__)
 
@@ -113,13 +116,16 @@ KEEP_STATES = {
 }
 
 
-def _is_protected(role: str, states: tuple[str, ...] | list[str]) -> bool:
-    if role.lower() in PROTECTED_ROLES:
+def _is_protected(role: str, states: tuple[str, ...] | list[str], name: str = "") -> bool:
+    if role.lower() in PROTECTED_ROLES or sensitive_name(name):
         return True
     return any(s.lower() in PROTECTED_STATES for s in states)
 
 
 def _load_atspi() -> tuple[Any | None, str]:
+    # libatspi can abort the whole process while trying to autolaunch a missing bus.
+    if not (os.environ.get("AT_SPI_BUS_ADDRESS") or os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
+        return None, "missing_accessibility_bus"
     try:
         import gi
 
@@ -335,7 +341,7 @@ def _read_editable_candidate(
     max_chars: int,
 ) -> ReadbackResult:
     focused = "focused" in states
-    if _is_protected(role, states):
+    if _is_protected(role, states, name):
         return ReadbackResult(
             status="protected", value=None, focused=focused, editable=True,
             role=role, name=name, bounds=bounds,
@@ -448,7 +454,7 @@ class AXTreeDiffer:
             eid = self._alloc_id(nk)
             role = str(r.get("role", ""))
             states = tuple(sorted(str(s).lower() for s in r.get("states", ())))
-            prot = bool(r.get("protected")) or _is_protected(role, states)
+            prot = bool(r.get("protected")) or _is_protected(role, states, str(r.get("name", "")))
             raw_val_in = r.get("raw_value", r.get("value", ""))
             raw_val = None if prot else ("" if raw_val_in is None else str(raw_val_in))
             disp_val = "" if raw_val is None else raw_val.strip()
@@ -714,7 +720,7 @@ class AXTreeDiffer:
                 )
 
         acc, role, name, states = matches[0]
-        if _is_protected(role, states):
+        if _is_protected(role, states, name):
             return SemanticActionResult(status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field")
         if "disabled" in states:
             return SemanticActionResult(status="blocked", ok=False, role=role, name=name, match_count=1, error="target_disabled")
@@ -920,7 +926,7 @@ class AXTreeDiffer:
         if err_res is not None:
             return None, None, "", "", [], err_res
         acc, role, name, states = matches[0]
-        if block_protected and _is_protected(role, states):
+        if block_protected and _is_protected(role, states, name):
             return None, None, role, name, states, SemanticActionResult(
                 status="protected", ok=False, role=role, name=name, match_count=1, error="protected_field",
             )
@@ -1175,6 +1181,21 @@ class AXTreeDiffer:
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
             return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
 
+    def privacy_nodes(self) -> list[dict[str, Any]]:
+        """Scan all applications without disturbing element IDs or the caller's diff."""
+        from .privacy_mask import is_sensitive_node
+
+        scan = AXTreeDiffer(max_nodes=2000)
+        scan._desktop_provider = self._desktop_provider
+        # An empty (non-None) filter includes background apps on the same output.
+        result = scan.snapshot_atspi(app_filter="", disable_diff=True)
+        if result.get("truncated"):
+            return [{"protected": True, "bounds": None}]
+        return [
+            {"protected": True, "bounds": node.bounds if node.bounds_valid else None}
+            for node in scan.all_nodes() if is_sensitive_node(node)
+        ]
+
     def snapshot_atspi(
         self,
         app_filter: str | None = None,
@@ -1200,6 +1221,7 @@ class AXTreeDiffer:
 
         all_apps = list(_iter_atspi_apps(desktop, app_filter))
         if not all_apps:
+            self.ingest_nodes([])
             return {
                 "mode": "empty", "count": 0, "text": "",
                 "total_seen": 0, "emitted": 0, "truncated": False,
@@ -1302,7 +1324,7 @@ class AXTreeDiffer:
                         return
 
                     states = [s for s in raw_states if s in KEEP_STATES]
-                    prot = _is_protected(role, states)
+                    prot = _is_protected(role, raw_states, name)
                     is_editable = ("editable" in raw_states) or (role in EDITABLE_ROLES)
                     is_interesting = (role in INTERESTING_ROLES) or is_focused or is_editable
                     # Drop redundant child label that duplicates its immediate interactive parent's name

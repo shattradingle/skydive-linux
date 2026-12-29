@@ -23,7 +23,7 @@ Run `seatbox doctor --json` first. The report shows the active capture and input
 
 ## 4. Browser CDP & Security Policy (`browser_cdp`)
 - **`browser_cdp_unavailable_install_chromium_playwright`**: install Chromium or Chrome and run `python -m pip install -e ".[browser]"`. Set `SEATBOX_CHROMIUM_BIN` when the executable is outside `PATH`.
-- **`policy_denied` on CDP URL**: `BrowserCdpAdapter` only connects to loopback (`127.0.0.1`, `localhost`, `[::1]`) and enforces `SecurityPolicy.allowed_domains` and `allowed_upload_dirs` (blocking `~/.ssh`, `/etc`, personal `~/.config/chromium`).
+- **`policy_denied` on CDP URL**: `BrowserCdpAdapter` only connects to loopback (`127.0.0.1`, `localhost`, `[::1]`) for CDP. Configure the endpoint on the server. Browser launch requires `--allow-seat-browser`. For MCP uploads, explicitly grant a directory with `--upload-root`. File predicates use a separate `--file-root` grant.
 - **React / Shadow DOM / iframes**: `BrowserCdpAdapter` automatically handles Shadow DOM, same-origin iframes, and React controlled inputs via native value setters + `input`/`change` events.
 
 ## 5. AT-SPI2, GTK4/Qt6 & Terminal (`atspi`)
@@ -32,5 +32,5 @@ Run `seatbox doctor --json` first. The report shows the active capture and input
 - **Terminals / TUIs**: `TerminalAdapter` uses `ctrl+shift+v` / `ctrl+shift+c` (never `ctrl+c` which sends `SIGINT`) and refuses `set_value` on non-editable terminal surfaces.
 
 ## 6. Visual Pointing & Tracking (`pointing` / `tracking`)
-- **`:11480` unreachable**: `VisionPointingAdapter` falls back automatically to local Tesseract OCR when Tesseract and the local OCR fallback are available. Set `SEATBOX_GROUNDER_URL` to configure a different grounding endpoint.
+- **`:11480` unreachable**: `VisionPointingAdapter` falls back automatically to local Tesseract OCR when Tesseract and the local OCR fallback are available. Set `SEATBOX_POINTING_URL` to configure a different grounding endpoint.
 - **OpenCV (`cv2`) absent**: `seatbox.tracking` uses its pure-NumPy/PIL bbox-bounded sparse SAT backend automatically (`tracking.backend="numpy"`).

@@ -1,7 +1,7 @@
 """Multi-Agent Swarm Seat Hub with Resource Caps, Idle TTL, and Crash Reaping.
 
 Bounds concurrent isolated Sway seats on a single host:
-  - Enforces `max_seats` (default 2 on <=16 GB hosts)
+  - Enforces `max_seats` (default 2)
   - Enforces `/proc/meminfo` `MemAvailable >= min_free_mb` before spawning Sway
   - Reaps crashed (SIGKILLed) or idle-expired seats automatically, freeing locks and temp dirs
   - Supports immediate `status='busy'` rejection or fair FIFO wait (`wait_timeout_s > 0`)
@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,12 +39,7 @@ def read_mem_available_mb(meminfo_path: str | Path = "/proc/meminfo") -> float:
     return avail
 
 
-def default_max_seats(meminfo_path: str | Path = "/proc/meminfo") -> int:
-    """Cap default seat pool to 2 on <=16 GB hosts (and 2 conservative default overall)."""
-    total_mb, _ = read_meminfo_mb(meminfo_path)
-    if total_mb <= 0 or total_mb <= 16_384.0:
-        return 2
-    return 2
+DEFAULT_MAX_SEATS = 2
 
 
 @dataclass
@@ -79,7 +74,7 @@ class SwarmSeatHub:
         mem_provider: Callable[[], float] | None = None,
     ) -> None:
         self.seat_manager = seat_manager or SeatManager()
-        self.max_seats = max(1, int(max_seats if max_seats is not None else default_max_seats()))
+        self.max_seats = max(1, int(max_seats if max_seats is not None else DEFAULT_MAX_SEATS))
         self.idle_ttl_s = max(0.05, float(idle_ttl_s))
         self.min_free_mb = max(0.0, float(min_free_mb))
         self.reap_interval_s = max(0.05, float(reap_interval_s))
@@ -91,7 +86,18 @@ class SwarmSeatHub:
         self._reaper_task: asyncio.Task[None] | None = None
         self._reaped_log: list[dict[str, Any]] = []
 
-    def _reap_locked(self) -> list[dict[str, Any]]:
+        self.on_release: Callable[[SeatHandle], Awaitable[None]] | None = None
+
+    async def _stop_locked(self, entry: HubSeatEntry) -> dict[str, Any]:
+        try:
+            if self.on_release is not None:
+                await self.on_release(entry.handle)
+        finally:
+            result = self.seat_manager.stop(entry.seat_id)
+            self._slot_freed.notify_all()
+        return result
+
+    async def _reap_locked(self) -> list[dict[str, Any]]:
         """Must be called while holding `self._lock`. Reclaims crashed and idle-expired seats."""
         now = time.monotonic()
         reaped: list[dict[str, Any]] = []
@@ -104,7 +110,7 @@ class SwarmSeatHub:
             if not reason:
                 continue
             self._entries.pop(sid, None)
-            self.seat_manager.stop(sid)
+            await self._stop_locked(entry)
             rec = {"seat_id": sid, "owner_id": entry.owner_id, "reason": reason}
             reaped.append(rec)
             self._reaped_log.append(rec)
@@ -112,10 +118,7 @@ class SwarmSeatHub:
 
     async def reap_once(self) -> list[dict[str, Any]]:
         async with self._lock:
-            reaped = self._reap_locked()
-            if reaped:
-                self._slot_freed.notify_all()
-            return reaped
+            return await self._reap_locked()
 
     async def start_reaper(self) -> None:
         if self._reaper_task is not None and not self._reaper_task.done():
@@ -147,7 +150,7 @@ class SwarmSeatHub:
         deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
         async with self._lock:
             while True:
-                self._reap_locked()
+                await self._reap_locked()
                 avail_mb = float(self._mem_provider())
                 if self.min_free_mb > 0 and avail_mb < self.min_free_mb:
                     return {
@@ -196,8 +199,7 @@ class SwarmSeatHub:
             entry = self._entries.pop(seat_id, None)
             if entry is None:
                 return {"ok": False, "status": "absent", "error": f"seat_not_found:{seat_id}"}
-            res = self.seat_manager.stop(seat_id)
-            self._slot_freed.notify_all()
+            res = await self._stop_locked(entry)
             return {
                 "ok": bool(res.get("ok", True)),
                 "status": "stopped",
@@ -220,7 +222,7 @@ class SwarmSeatHub:
 
     async def list_seats(self) -> dict[str, Any]:
         async with self._lock:
-            self._reap_locked()
+            await self._reap_locked()
             return {
                 "ok": True,
                 "max_seats": self.max_seats,
@@ -235,8 +237,6 @@ class SwarmSeatHub:
         await self.stop_reaper()
         async with self._lock:
             stopped = list(self._entries.keys())
-            self._entries.clear()
             for sid in stopped:
-                self.seat_manager.stop(sid)
-            self._slot_freed.notify_all()
+                await self._stop_locked(self._entries.pop(sid))
             return {"ok": True, "stopped": stopped}

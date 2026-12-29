@@ -53,13 +53,6 @@ HAS_LIVE_DEPS = bool(
 )
 
 
-def _sway_pids() -> set[int]:
-    r = subprocess.run(["pgrep", "-x", "sway"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return set()
-    return {int(x) for x in r.stdout.split() if x.isdigit()}
-
-
 def _score_records(
     records: list[dict[str, Any]],
     *,
@@ -285,7 +278,6 @@ async def test_workflow_fixtures_suite(tmp_path: Path):
     assert len(manifest["workflows"]) == 20
 
     t_wall0 = monotonic_ms()
-    before_sway = _sway_pids()
 
     ws_dir = tmp_path / "workspace"
     ws_dir.mkdir()
@@ -613,7 +605,8 @@ async def test_workflow_fixtures_suite(tmp_path: Path):
             await asyncio.sleep(0.2)
 
             fence = FrameSubmissionFence()
-            ex = DesktopExecutor(wl_client, fence=fence, guard=InputGuard(enabled=False), settings=ExecutorSettings(press_ms=1.5, text_event_ms=1.0))
+            ex = DesktopExecutor(wl_client, fence=fence, guard=InputGuard(enabled=False), settings=ExecutorSettings(press_ms=1.5, text_event_ms=1.0),
+                                     policy=SecurityPolicy(allow_launch=True, allowed_file_roots=(tmp_path,)))
             rt = SimpleNamespace(client=wl_client, fence=fence, executor=ex)
             term_router = ActionRouter([TerminalAdapter(paste_settle_ms=30.0)])
             tctx = ActionContext(seat_id=seat2.seat_id, runtime=rt, window={"class": t_cls, "title": "HeldOutTerm"})
@@ -784,7 +777,7 @@ async def test_workflow_fixtures_suite(tmp_path: Path):
         await hub.close_all()
         web.stop()
 
-    orphan_sway = len(_sway_pids() - before_sway)
+    assert not seat1.any_alive() and not seat2.any_alive(), "Seat processes survived hub.close_all()"
     wall_s = round((monotonic_ms() - t_wall0) / 1000.0, 2)
 
     assert sorted(record["id"] for record in all_records) == sorted(wf["id"] for wf in manifest["workflows"])
@@ -792,7 +785,6 @@ async def test_workflow_fixtures_suite(tmp_path: Path):
     assert scored["total_jobs"] == 20
     assert scored["verified_rate"] >= 0.90, scored
     assert scored["false_verified"] == 0, scored
-    assert orphan_sway == 0
 
     score_payload = {
         "suite": "Scripted 20-workflow integration suite",
@@ -803,7 +795,7 @@ async def test_workflow_fixtures_suite(tmp_path: Path):
         "false_verified": scored["false_verified"],
         "live_vlm_evaluated": False,
         "wall_seconds": wall_s,
-        "orphan_sway_pids": orphan_sway,
+        "leaked_seat_processes": [s.seat_id for s in (seat1, seat2) if s.any_alive()],
         "by_category": {
             cat: sum(1 for w in scored["workflows"] if w["category"] == cat and w["oracle_passed"])
             for cat in (

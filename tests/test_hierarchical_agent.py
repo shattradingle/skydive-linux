@@ -347,3 +347,33 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
     assert res_bypass["ok"] is True
     assert bypass_calls == 1
     assert "procedure" not in res_bypass
+
+
+@pytest.mark.asyncio
+async def test_agent_mixed_receipts_do_not_compile_and_cdp_is_scoped(tmp_path):
+    from seatbox.planner import is_irreversible_command
+
+    assert is_irreversible_command({"type": "terminal_run", "command": "example"})
+    store = ProcedureStore(tmp_path / "procedures.json")
+    ag = SeatboxAgent(procedure_store=store, cdp_url="http://127.0.0.1:9988")
+    ag.start = AsyncMock()
+    ag.close = AsyncMock()
+    ag.executor.cdp_url = "http://127.0.0.1:9977"
+
+    async def dispatch(cmd):
+        assert ag.executor.browser_url == "http://127.0.0.1:9999"
+        return {"ok": True, "status": "verified" if cmd["type"] == "read_value" else "executed_unverified"}
+
+    ag.executor.execute = dispatch
+    result = await ag.run(
+        "Mixed", procedure_name="mixed", auto_compile=True, cdp_url="http://127.0.0.1:9999",
+        intents=[{"type": "read_value", "target": "Label"}, {"type": "click", "x": 1, "y": 1}],
+    )
+    assert result["ok"] and not result["verified"] and not result.get("compiled_procedure")
+    assert ag.executor.browser_url == "http://127.0.0.1:9977"
+    assert not store.get("mixed")
+    ag.close.assert_awaited_once()
+    ag.start.reset_mock()
+    with pytest.raises(OSError):
+        await ag.run("Unwritable trace", trace_path=str(tmp_path))
+    ag.start.assert_not_awaited()

@@ -2,29 +2,14 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .procedures import procedure_from_dict, validate_procedure
+from .procedures import _atomic_write_bytes, procedure_from_dict, validate_procedure
 
 TARGET_PROCEDURES_SCHEMA_VERSION = "3"
 _SUPPORTED_SOURCE_VERSIONS = frozenset({"1", "2", "3"})
-
-
-def _atomic_write_bytes(path: Path, payload: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        with tmp.open("wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def _make_backup_path(path: Path) -> Path:

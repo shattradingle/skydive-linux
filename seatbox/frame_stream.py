@@ -1,7 +1,7 @@
 """Background frame ring buffer with hash-based change wakeups.
 
 Maintains a rolling buffer of recent FrameMeta frames with hash-based change detection
-so `latest()` returns in 0ms and `wait_for_change()` wakes up within ~8ms of a UI update.
+so readers can retrieve a recent matching frame or wait for a change at the configured frame rate.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ class FrameRingBuffer:
         scale: float = 0.6667,
         quality: int = 72,
         maxlen: int = 16,
+        prepare_frame: Callable[[FrameMeta], FrameMeta] | None = None,
     ) -> None:
         self.client = client
         self.fence = fence
@@ -31,6 +32,7 @@ class FrameRingBuffer:
         self.target_fps = max(1.0, min(60.0, target_fps))
         self.scale = scale
         self.quality = quality
+        self.prepare_frame = prepare_frame
         self.frames: deque[FrameMeta] = deque(maxlen=maxlen)
         self._task: asyncio.Task | None = None
         self._changed = asyncio.Event()
@@ -99,7 +101,7 @@ class FrameRingBuffer:
                     self.fence.advance()
                     self.frames.clear()
                     continue
-                self.frames.append(f)
+                self.frames.append(self.prepare_frame(f) if self.prepare_frame else f)
                 if f.frame_hash != last_hash:
                     last_hash = f.frame_hash
                     self._changed.set()

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,7 +9,7 @@ readme = "README.md"
 description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
+dependencies = ["httpx", "fastapi", "pydantic>=2", "uvicorn", "websockets", "pillow"]
 
 [project.scripts]
 seatbox = "seatbox.cli:main"
@@ -36,9 +36,9 @@ markers = [
 tracking = ["numpy", "pillow"]
 tracking-cv2 = ["opencv-python-headless", "numpy"]
 bench = ["pillow"]
-browser = ["playwright"]
-dev = ["pytest", "pytest-asyncio", "ruff"]
-all = ["numpy", "pillow", "playwright"]
+browser = ["playwright>=1.51"]
+dev = ["pytest", "pytest-asyncio>=0.24", "ruff", "setuptools>=77"]
+all = ["numpy", "pillow", "playwright>=1.51"]
 
 [tool.ruff]
 target-version = "py311"

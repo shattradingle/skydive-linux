@@ -4,13 +4,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .contracts import CONTRACT_VERSION
+from .contracts import CONTRACT_VERSION, validate_action
 from .executor import DesktopExecutor
 from .input_guard import UserInputConflict
+from .predicates import validate_predicate_spec
 from .router import ActionContext, ActionRouter
 from .timing import monotonic_ms
 
@@ -96,11 +98,19 @@ def validate_procedure(proc: Procedure) -> tuple[bool, str]:
         return False, "procedure requires name, app_class, and app_version"
     if not proc.steps:
         return False, "procedure requires at least one step"
+    for idx, pre in enumerate(proc.prerequisites):
+        if not isinstance(pre, dict) or "type" in pre:
+            return False, f"prerequisite {idx} must be a read-only predicate"
+        valid, reason = validate_predicate_spec(pre.get("predicate"), pre)
+        if not valid:
+            return False, f"prerequisite {idx}: {reason}"
     for idx, step in enumerate(proc.steps):
         atype = step.action_type.strip().lower()
         if atype not in _ALLOWED_STEP_ACTIONS:
             return False, f"step {idx}: unsupported procedure action {atype!r}"
         keys = {str(k).lower() for k in step.extra}
+        if keys & {"type", "allow_protected", "allowed_roots", "cdp_url", "pointing_url"}:
+            return False, f"step {idx}: cannot override action or server configuration"
         if keys & _FORBIDDEN_COORD_KEYS:
             return False, f"step {idx}: fixed coordinates are forbidden in reusable procedures"
         if keys & _FORBIDDEN_IMAGE_KEYS:
@@ -114,6 +124,20 @@ def validate_procedure(proc: Procedure) -> tuple[bool, str]:
         if atype == "navigate" and not step.param_key and not step.target and "url" not in keys:
             return False, f"step {idx}: navigate requires param_key or url"
     return True, ""
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    """Write a private sibling, then atomically publish it on the same filesystem."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as fh:
+        tmp = Path(fh.name)
+        try:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 class ProcedureStore:
@@ -134,10 +158,7 @@ class ProcedureStore:
             raise ValueError(f"invalid procedure: {err}")
         data = self._load_all()
         data[proc.name] = asdict(proc)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        _atomic_write_bytes(self.path, json.dumps(data, indent=2).encode())
 
     def get(self, name: str) -> Procedure | None:
         raw = self._load_all().get(name)
@@ -150,10 +171,7 @@ class ProcedureStore:
         if name not in data:
             return False
         data.pop(name, None)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        _atomic_write_bytes(self.path, json.dumps(data, indent=2).encode())
         return True
 
     def list_names(self) -> list[str]:
@@ -201,7 +219,7 @@ def _receipt(
 
 def _build_step_command(step: ProcedureStep, params: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     atype = step.action_type.strip().lower()
-    cmd: dict[str, Any] = {"type": atype, **step.extra}
+    cmd: dict[str, Any] = {**step.extra, "type": atype}
     if step.target:
         if atype == "navigate":
             cmd["url"] = step.target
@@ -218,9 +236,16 @@ def _build_step_command(step: ProcedureStep, params: dict[str, Any]) -> tuple[di
     if atype == "set_value":
         cmd["value"] = str(pval)
     elif atype == "set_numeric":
-        cmd["value"] = float(pval)
+        if isinstance(pval, bool):
+            return None, "set_numeric requires a number"
+        try:
+            cmd["value"] = float(pval)
+        except (TypeError, ValueError, OverflowError):
+            return None, "set_numeric requires a number"
     elif atype == "ensure_checked":
-        cmd["checked"] = bool(pval)
+        if not isinstance(pval, bool):
+            return None, "ensure_checked requires a boolean"
+        cmd["checked"] = pval
     elif atype == "select_option":
         if isinstance(pval, int) and not isinstance(pval, bool):
             cmd["index"] = pval
@@ -273,7 +298,7 @@ class ProcedureRunner:
                     proc.drift_invalidated = True
                     return f"prerequisite_failed:{pred}"
             elif self.executor is not None:
-                if not self.executor._eval_predicate(pred, pre):
+                if not await self.executor._eval_predicate_async(pred, pre):
                     proc.drift_invalidated = True
                     return f"prerequisite_failed:{pred}"
             else:
@@ -302,6 +327,20 @@ class ProcedureRunner:
         if cancel_event is not None and cancel_event.is_set():
             await self._release_inputs()
             return _receipt(proc.name, t0, ok=False, status="interrupted", fallback=False, reason="cancelled_by_user")
+        commands = []
+        for step in proc.steps:
+            cmd, cmd_err = _build_step_command(step, params or {})
+            if cmd is None:
+                return _receipt(proc.name, t0, ok=False, status="failed", fallback=True, error=cmd_err)
+            valid, reason = validate_action(cmd)
+            if not valid:
+                return _receipt(proc.name, t0, ok=False, status="failed", fallback=True, error=reason)
+            commands.append(cmd)
+        if self.executor is not None:
+            for cmd in [*({"type": "wait_until", **pre} for pre in proc.prerequisites), *commands]:
+                allowed, reason = self.executor._authorize(cmd)
+                if not allowed:
+                    return _receipt(proc.name, t0, ok=False, status="blocked", fallback=False, error=reason)
         drift = await self._check_preconditions(proc, current_app_class, current_app_version, ctx)
         if drift:
             return _receipt(
@@ -314,7 +353,7 @@ class ProcedureRunner:
         total_planner_calls = 0
         eff_ctx = ctx or ActionContext()
 
-        for idx, step in enumerate(proc.steps):
+        for idx, cmd in enumerate(commands):
             if cancel_event is not None and cancel_event.is_set():
                 await self._release_inputs()
                 return _receipt(
@@ -322,12 +361,6 @@ class ProcedureRunner:
                     planner_calls=total_planner_calls,
                     completed_prefix=idx, skipped_suffix=len(proc.steps) - idx,
                     rolled_back=False, results=results, reason="cancelled_by_user",
-                )
-            cmd, cmd_err = _build_step_command(step, params or {})
-            if cmd is None:
-                return _receipt(
-                    proc.name, t0, ok=False, status="failed", fallback=True,
-                    planner_calls=total_planner_calls, error=cmd_err,
                 )
             try:
                 if self.router is not None:

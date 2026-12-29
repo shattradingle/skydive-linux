@@ -14,8 +14,9 @@ from .ax_tree import AXTreeDiffer
 from .compiler import CompileError, TraceCompiler
 from .doctor import run_doctor
 from .mcp_server import SeatboxMCPServer
+from .migrations import migrate_procedures_store, rollback_procedures_store
 from .native_client import NativeWaylandClient
-from .policy import redact_for_log
+from .policy import SecurityPolicy, redact_for_log
 from .procedures import ProcedureRunner, ProcedureStore
 from .router import ActionContext, ActionRouter
 from .streaming_parser import StreamingCommandParser
@@ -196,6 +197,13 @@ async def cmd_win(args: argparse.Namespace) -> None:
 
 async def cmd_proc(args: argparse.Namespace) -> None:
     store = ProcedureStore(args.store or None)
+    if args.proc_cmd in ("migrate", "rollback"):
+        result = (migrate_procedures_store(store.path) if args.proc_cmd == "migrate"
+                  else rollback_procedures_store(store.path, args.backup))
+        print(json.dumps(result, indent=2))
+        if not result.get("ok"):
+            raise SystemExit(1)
+        return
     if args.proc_cmd == "list":
         print(json.dumps({"ok": True, "path": str(store.path), "procedures": store.list_summaries()}, indent=2))
         return
@@ -283,7 +291,12 @@ def main(argv: list[str] | None = None) -> None:
     dr = sub.add_parser("doctor", help="Check Wayland capture/input, Hyprland IPC, clipboard, and optional deps")
     dr.add_argument("--json", action="store_true", help="Emit JSON readiness report")
 
-    sub.add_parser("mcp", help="Run stdio MCP server")
+    mcp = sub.add_parser("mcp", help="Run stdio MCP server")
+    mcp.add_argument("--all-tools", action="store_true", help="Expose optional procedures, host tools and subtasks")
+    mcp.add_argument("--cdp-url", help="Connect host browser tools to this trusted loopback CDP endpoint")
+    mcp.add_argument("--allow-seat-browser", action="store_true", help="Allow launching private Chromium seats")
+    mcp.add_argument("--file-root", action="append", default=[], help="Permit file predicates under a directory")
+    mcp.add_argument("--upload-root", action="append", default=[], help="Allow browser uploads from a directory")
 
     wn = sub.add_parser("win", help="Window-scoped capture, fit, and guarded actions (Hyprland)")
     wsub = wn.add_subparsers(dest="win_cmd", required=True)
@@ -309,6 +322,11 @@ def main(argv: list[str] | None = None) -> None:
     psub = pr.add_subparsers(dest="proc_cmd", required=True)
     pl = psub.add_parser("list", help="List procedures in the ProcedureStore")
     pl.add_argument("--store", default="", help="Optional path to procedures.json")
+    for action in ("migrate", "rollback"):
+        migration = psub.add_parser(action, help=f"{action.capitalize()} the procedure store")
+        migration.add_argument("--store", default="", help="Path to procedures.json")
+        if action == "rollback":
+            migration.add_argument("backup", help="Backup path returned by migrate")
     prun = psub.add_parser("run", help="Replay a saved procedure at 0 VLM calls")
     prun.add_argument("name")
     prun.add_argument("--app-class", required=True)
@@ -332,6 +350,7 @@ def main(argv: list[str] | None = None) -> None:
     sv.add_argument("--port", type=int, default=8799)
     sv.add_argument("--ring", action="store_true", help="Enable background 15 FPS ring buffer")
     sv.add_argument("--allow-remote", action="store_true", help="Explicitly allow binding non-loopback host (requires --auth-token)")
+    sv.add_argument("--allow-seat-browser", action="store_true", help="Allow launching private Chromium seats")
     sv.add_argument("--auth-token", default="", help="Bearer auth token (or set SEATBOX_AUTH_TOKEN)")
 
     args = p.parse_args(argv)
@@ -346,7 +365,13 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "doctor":
         asyncio.run(cmd_doctor(as_json=args.json))
     elif args.cmd == "mcp":
-        asyncio.run(SeatboxMCPServer().serve_stdio())
+        policy = SecurityPolicy(
+            allow_seat_browser=args.allow_seat_browser, allowed_file_roots=tuple(args.file_root),
+            allowed_upload_dirs=tuple(args.upload_root),
+        )
+        asyncio.run(SeatboxMCPServer(
+            policy=policy, cdp_url=args.cdp_url, all_tools=args.all_tools,
+        ).serve_stdio())
     elif args.cmd == "win":
         asyncio.run(cmd_win(args))
     elif args.cmd == "proc":
@@ -360,7 +385,8 @@ def main(argv: list[str] | None = None) -> None:
         token = args.auth_token or os.environ.get("SEATBOX_AUTH_TOKEN", "")
         validate_serve_binding(args.host, allow_remote=args.allow_remote, auth_token=token)
         uvicorn.run(
-            create_app(enable_ring=args.ring, auth_token=token or None),
+            create_app(enable_ring=args.ring, auth_token=token or None,
+                       policy=SecurityPolicy(allow_seat_browser=args.allow_seat_browser)),
             host=args.host,
             port=args.port,
             log_level="warning",

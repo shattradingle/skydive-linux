@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from .input_guard import InputGuard
 from .native_client import NativeWaylandClient, find_wl_binary
+from .pointing import DEFAULT_POINTING_URL
 from .seat_apps import find_chromium_binary
 from .tracking import tracking_backend
 
@@ -106,7 +107,7 @@ def _probe_tracking() -> dict[str, Any]:
 
 
 def _probe_pointing(timeout_s: float = 0.25) -> dict[str, Any]:
-    endpoint = (os.environ.get("SEATBOX_GROUNDER_URL") or "http://127.0.0.1:11480").strip()
+    endpoint = (os.environ.get("SEATBOX_POINTING_URL") or DEFAULT_POINTING_URL).strip()
     reachable = False
     error = ""
     try:
@@ -115,7 +116,7 @@ def _probe_pointing(timeout_s: float = 0.25) -> dict[str, Any]:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         with socket.create_connection((host, port), timeout=timeout_s):
             reachable = True
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         error = str(exc)
     tesseract = shutil.which("tesseract") or ""
     return {
@@ -206,9 +207,11 @@ async def run_doctor() -> dict[str, Any]:
     )
 
     if not wl_bin.exists():
-        report["wayland"] = {"ok": False, "error": "binary_missing"}
-    elif not os.environ.get("WAYLAND_DISPLAY"):
+        report["error"] = "binary_missing"
+    if not os.environ.get("WAYLAND_DISPLAY"):
         report["wayland"] = {"ok": False, "error": "no_wayland_display"}
+    elif not wl_bin.exists():
+        report["wayland"] = {"ok": False, "error": "binary_missing"}
     else:
         try:
             report["wayland"] = await client.start()

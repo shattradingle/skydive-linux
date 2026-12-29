@@ -11,6 +11,7 @@ import pytest
 
 from seatbox.ax_tree import AXTreeDiffer
 from seatbox.contracts import validate_action
+from seatbox.policy import SecurityPolicy
 from seatbox.executor import DesktopExecutor, ExecutorSettings
 from seatbox.input_guard import InputGuard
 from seatbox.predicates import MAX_FILE_READ_BYTES, validate_predicate_spec
@@ -86,6 +87,7 @@ async def test_predicates_v2_dom_ax_file_process_clipboard_and_composites(tmp_pa
         ax=ax,
         settings=ExecutorSettings(press_ms=0),
         dom_provider=_dom_provider,
+        policy=SecurityPolicy(allowed_file_roots=(tmp_path,)),
     )
 
     out_file = tmp_path / "export.csv"

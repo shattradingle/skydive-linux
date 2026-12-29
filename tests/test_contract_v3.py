@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from seatbox.mcp_server import TOOLS, SeatboxMCPServer, validate_tool_args
+from seatbox.mcp_server import CORE_TOOL_NAMES, TOOLS, SeatboxMCPServer, validate_tool_args
 from seatbox.server import create_app
 from seatbox.timing import FrameMeta, epoch_ms, monotonic_ms
 
@@ -122,7 +122,13 @@ def test_contract_v3_negative_malformed_mcp_stdio_and_http_batch(monkeypatch):
     assert proc.returncode == 0, f"stdio MCP crashed (rc={proc.returncode}): {proc.stderr}"
     responses = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
     by_id = {r["id"]: r for r in responses}
-    assert len(by_id[2]["result"]["tools"]) == 19
+    assert {t["name"] for t in by_id[2]["result"]["tools"]} == CORE_TOOL_NAMES
+    assert len(CORE_TOOL_NAMES) == 10
+    full = subprocess.run(
+        [sys.executable, "-m", "seatbox.cli", "mcp", "--all-tools"],
+        input=rpc_lines.splitlines()[1] + "\n", env=env, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert json.loads(full.stdout)["result"]["tools"] == TOOLS
     # id=3: string where array expected -> structured invalid_arguments error
     r3 = json.loads(by_id[3]["result"]["content"][0]["text"])
     assert r3["ok"] is False and "invalid_arguments" in r3["error"]

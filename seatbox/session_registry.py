@@ -44,14 +44,18 @@ class SessionRegistry:
             return res
         handle = res["handle"]
         seat_id = handle.seat_id
-        rt = build_runtime(seat=handle)
+        rt = build_runtime(seat=handle, policy=self.default_runtime.executor.policy)
         try:
             rt.acquire_owner(f"mcp-{os.getpid()}-{seat_id}")
             await rt.client.start()
             await rt.sync_cursor()
         except BaseException as exc:
-            rt.release_owner()
-            self.seat_manager.stop(seat_id)
+            try:
+                await rt.close()
+            finally:
+                self.seat_manager.stop(seat_id)
+            if not isinstance(exc, Exception):
+                raise
             return {"ok": False, "status": "unavailable", "error": f"seat_runtime_start_failed:{exc}"}
         self._runtimes[seat_id] = rt
         self._last_hashes[seat_id] = ""
@@ -82,9 +86,8 @@ class SessionRegistry:
         except Exception as exc:
             logging.getLogger(__name__).warning("Could not release inputs for seat %s (%s)", key, type(exc).__name__)
         try:
-            await rt.client.close()
+            await rt.close()
         finally:
-            rt.release_owner()
             stopped = self.seat_manager.stop(key)
         return stopped
 

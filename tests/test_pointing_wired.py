@@ -111,7 +111,7 @@ async def test_vision_pointing_adapter_crop_zoom_corroboration_and_click():
             {"type": "activate", "visual_target": "Custom Gear Icon", "corroborate": True},
             ctx,
         )
-        assert res["ok"] is True and res["status"] == "verified"
+        assert res["ok"] is True and res["status"] == "completed_unverified"
         assert res["route"] == "visual_pointed"
         assert res["evidence"]["corroborated"] is True
         assert res["planner_calls"] == 2
@@ -130,7 +130,7 @@ async def test_vision_pointing_adapter_crop_zoom_corroboration_and_click():
 
 
 @pytest.mark.asyncio
-async def test_vision_pointing_negative_absent_ambiguous_and_unreachable_zero_clicks():
+async def test_vision_pointing_negative_absent_ambiguous_and_unreachable_zero_clicks(monkeypatch):
     rt, client = _make_mock_runtime()
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -166,11 +166,12 @@ async def test_vision_pointing_negative_absent_ambiguous_and_unreachable_zero_cl
     assert len(client.clicks) == 0 and len(client.moves) == 0
 
     # 4. DesktopExecutor activate(visual_target=...) also refuses dispatch cleanly on unreachable grounder
+    monkeypatch.setenv("SEATBOX_POINTING_URL", "http://127.0.0.1:19997/v1/chat/completions")
+    rt.executor.router = router_unavail
     r_ex = await rt.executor.execute({
         "type": "activate",
         "visual_target": "AnyIcon",
         "provider": "vlm",
-        "pointing_url": "http://127.0.0.1:19997/v1/chat/completions",
         "window": {"x": 0, "y": 0, "w": 640, "h": 360},
     })
     assert r_ex["ok"] is False and r_ex["status"] == "unavailable"
@@ -228,12 +229,15 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
         assert launched["ok"], launched
 
         rt = mcp.sessions.get("point-canvas")
-        # Wait until canvas renders non-uniform pixels
-        for _ in range(25):
+        # Wait for the blue button itself, not a toolbar or a renderer error screen.
+        for _ in range(100):
             rf = await rt.client.capture_region(rt.fence.next_frame_id(), rt.fence.generation, 0, 0, 520, 260, quality=92)
-            if float(np.asarray(Image.open(io.BytesIO(rf.jpeg_bytes))).std()) > 10.0:
+            rgb = np.asarray(Image.open(io.BytesIO(rf.jpeg_bytes)).convert("RGB"))
+            if np.allclose(rgb[85:95, 85:95].mean(axis=(0, 1)), (42, 114, 224), atol=15):
                 break
             await asyncio.sleep(0.05)
+        else:
+            pytest.fail("Chromium did not render the canvas in the private seat")
 
         # 1. MCP seatbox_locate with zoomed corroboration -> found, corroborated=True, ZERO clicks!
         loc_raw = await mcp._call_tool("seatbox_locate", {
@@ -247,6 +251,12 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
         assert loc["ok"] is True and loc["status"] == "found" and loc["corroborated"] is True, loc
         sx, sy = loc["screen_point"]
         assert 80 <= sx <= 240 and 80 <= sy <= 128, loc
+
+        batched = await rt.executor.execute_batch([{
+            "type": "locate", "description": "Launch", "provider": "local_ocr", "crop_rect": [0, 0, 520, 260],
+        }])
+        assert batched["verified"], batched
+        assert batched["results"][0]["evidence"]["screen_point"] == loc["screen_point"]
 
         # 2. MCP seatbox_locate on Duplicate & Missing -> ambiguous / absent
         dup_loc = json.loads((await mcp._call_tool("seatbox_locate", {
@@ -265,7 +275,7 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
             {"type": "activate", "visual_target": "Launch", "crop_rect": [0, 0, 520, 260], "corroborate": True},
             ActionContext(seat_id="point-canvas", runtime=rt),
         )
-        assert r_click["ok"] is True and r_click["status"] == "verified" and r_click["evidence"]["corroborated"] is True
+        assert r_click["ok"] is True and r_click["status"] == "completed_unverified" and r_click["evidence"]["corroborated"] is True
 
         # Independent Chromium JS oracle verifies the exact canvas click landed inside Launch [80..240, 80..128]!
         async with async_playwright() as pw:
@@ -277,3 +287,18 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
         assert 80 <= clicks[0]["x"] <= 240 and 80 <= clicks[0]["y"] <= 128, clicks
     finally:
         await mcp.sessions.close_all_isolated()
+
+
+@pytest.mark.parametrize(("url", "second"), [
+    (None, None),
+    ("https://blocked.example/v1", None),
+    ("https://allowed.example/v1", "https://blocked.example/v1"),
+])
+async def test_pointing_validates_each_api_host_before_capture(monkeypatch, url, second):
+    monkeypatch.delenv("SEATBOX_POINTING_URL", raising=False)
+    rt, client = _make_mock_runtime()
+    rt.executor.policy.allowed_api_hosts = ("allowed.example",)
+    pointer = VisionPointingAdapter(provider="vlm", url=url, corroborate_url=second)
+    result = await pointer.locate("OK", runtime=rt, corroborate=bool(second))
+    assert result["status"] == "blocked" and "disallowed_api_host" in result["reason"]
+    assert result["image_bytes"] == result["planner_calls"] == 0

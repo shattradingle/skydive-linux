@@ -7,17 +7,18 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from . import __version__
-from .adapters.atspi_adapter import AtspiSemanticAdapter
-from .adapters.browser_cdp import BrowserCdpAdapter
 from .adapters.vision_pointing import VisionPointingAdapter
 from .agent import AgentConfig, SeatboxAgent, default_model_name
-from .contracts import make_batch_result
+from .contracts import SUPPORTED_ACTION_TYPES, make_batch_result
 from .input_guard import UserInputConflict
+from .policy import SecurityPolicy
+from .privacy_mask import outbound_jpeg
 from .procedures import ProcedureRunner, ProcedureStore, procedure_from_dict
 from .router import ActionContext, ActionRouter
 from .runtime import SeatboxRuntime, build_runtime
@@ -29,7 +30,7 @@ from .timing import monotonic_ms
 TOOLS = [
     {
         "name": "seatbox_snapshot",
-        "description": "Capture the desktop in ~7ms via native Wayland screencopy + TurboJPEG, or a 1:1 native-sharpness crop region (`crop: [x,y,w,h]` in normalized 0..1000 coords) for reading small text, with in-band cursor crosshair, active window metadata, and optional AT-SPI2 AX diff (include_ax=true).",
+        "description": "Capture the desktop via native Wayland screencopy + TurboJPEG, or a 1:1 native-sharpness crop region (`crop: [x,y,w,h]` in normalized 0..1000 coords) for reading small text, with in-band cursor crosshair, active window metadata, and optional AT-SPI2 AX diff (include_ax=true).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -51,11 +52,16 @@ TOOLS = [
     },
     {
         "name": "seatbox_batch",
-        "description": "Preflight an ordered input batch, stop on failure, and optionally return a new observation with a screenshot and accessibility diff. Returns contract_version '2' with additive v3 receipt fields (ok, status, verified, route, observation_in, observation_out, predicate, planner_calls, image_bytes, elapsed_ms, failed_step, completed_prefix, skipped_suffix, rolled_back=false). Note: launch is disabled by default (SecurityPolicy). Supported action types: move, click, double_click, right_click, middle_click, drag, scroll, scroll_until, text, paste, clipboard_read, press, hotkey, hold, release, sleep, focus_window, switch_workspace, launch, vfs, set_value, activate, ensure_checked, select_option, set_numeric, grab_focus, navigate, set_input_files, terminal_run, wait_until.",
+        "description": "Preflight a batch and stop on the first failed action. Optionally include a screenshot and accessibility diff. Launch requires server permission. In an isolated seat, use launch with app set to chromium.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "actions": {"type": "array", "items": {"type": "object"}},
+                "actions": {
+                    "type": "array", "items": {
+                        "type": "object", "required": ["type"],
+                        "properties": {"type": {"type": "string", "enum": sorted(SUPPORTED_ACTION_TYPES)}},
+                    },
+                },
                 "observation_id": {"type": "string", "description": "Optional observation_id from seatbox_snapshot; batch is rejected if stale or geometry/window changed."},
                 "coord_space": {"type": "string", "enum": ["normalized", "screen"], "default": "normalized"},
                 "cursor_speed": {"type": "string", "enum": ["fast", "balanced", "deliberate", "instant"], "default": "fast"},
@@ -104,9 +110,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "goal": {"type": "string"},
+                "seat_id": {"type": "string"},
                 "model": {"type": "string", "default": ""},
-                "api_base": {"type": "string", "default": ""},
-                "api_key": {"type": "string", "default": "", "description": "Optional explicit API key override; omit to use endpoint-bound env credentials."},
                 "include_ax": {"type": "boolean", "default": False},
                 "max_turns": {"type": "integer", "default": 15},
             },
@@ -207,7 +212,6 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cdp_url": {"type": "string", "description": "Loopback CDP URL (e.g. http://127.0.0.1:9222); optional if seat_id has a running Chromium."},
                 "seat_id": {"type": "string", "description": "Optional isolated seat_id to resolve its active Chromium CDP port."},
                 "max_elements": {"type": "integer", "default": 120},
                 "max_chars": {"type": "integer", "default": 4000},
@@ -244,7 +248,6 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "store_path": {"type": "string", "description": "Optional override path to procedures.json."},
             },
         },
     },
@@ -255,7 +258,6 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "procedure": {"type": "object", "description": "Procedure dict with name, app_class, app_version, steps, and optional prerequisites."},
-                "store_path": {"type": "string", "description": "Optional override path to procedures.json."},
             },
             "required": ["procedure"],
         },
@@ -270,10 +272,8 @@ TOOLS = [
                 "params": {"type": "object", "default": {}},
                 "current_app_class": {"type": "string"},
                 "current_app_version": {"type": "string"},
-                "cdp_url": {"type": "string"},
                 "app": {"type": "string"},
                 "seat_id": {"type": "string"},
-                "store_path": {"type": "string"},
             },
             "required": ["name", "current_app_class", "current_app_version"],
         },
@@ -286,6 +286,13 @@ TOOLS = [
 ]
 
 
+CORE_TOOL_NAMES = frozenset({
+    "seatbox_snapshot", "seatbox_batch", "seatbox_ax", "seatbox_dom",
+    "seatbox_seat_create", "seatbox_seat_list", "seatbox_seat_close",
+    "seatbox_baton_pause", "seatbox_baton_resume", "seatbox_resume",
+})
+for _tool in TOOLS:
+    _tool["inputSchema"]["additionalProperties"] = False
 _TOOL_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in TOOLS}
 
 
@@ -297,7 +304,7 @@ def _json_type_matches(value: Any, expected: str) -> bool:
     if expected == "integer":
         return type(value) is int
     if expected == "number":
-        return type(value) in (int, float) and math.isfinite(float(value))
+        return type(value) in (int, float) and abs(value) <= sys.float_info.max and math.isfinite(value)
     if expected == "array":
         return isinstance(value, list)
     if expected == "object":
@@ -319,14 +326,24 @@ def validate_tool_args(name: str, args: Any) -> tuple[bool, str]:
         if req not in args or args[req] is None:
             return False, f"missing required argument '{req}'"
     for key, val in args.items():
-        if val is None or key not in props:
-            continue
+        if key not in props:
+            return False, f"unknown argument '{key}'"
+        if key == "seat_id" and (not isinstance(val, str) or not val or val != val.strip()):
+            return False, "invalid seat_id"
         spec = props[key]
         expected_type = spec.get("type")
         if expected_type and not _json_type_matches(val, expected_type):
             return False, f"argument '{key}' must be of type {expected_type}"
         if "enum" in spec and val not in spec["enum"]:
             return False, f"argument '{key}' must be one of {spec['enum']}"
+        if key in ("quality", "max_turns") and not (1 <= val <= 100):
+            return False, f"argument '{key}' must be between 1 and 100"
+        if key == "scale" and not (0 < val <= 4):
+            return False, "scale out of range"
+        if key == "settle_ms" and not (0 <= val <= 30_000):
+            return False, "settle_ms out of range"
+        if key in ("max_elements", "max_chars") and not (0 < val <= 1_000_000):
+            return False, f"argument '{key}' out of range"
         if expected_type == "array":
             if "minItems" in spec and len(val) < int(spec["minItems"]):
                 return False, f"argument '{key}' requires at least {spec['minItems']} items"
@@ -338,9 +355,22 @@ def validate_tool_args(name: str, args: Any) -> tuple[bool, str]:
     return True, ""
 
 
+def _blocked(reason: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": json.dumps({
+        "ok": False, "status": "blocked", "error": reason,
+        **({"reason": "human_baton_hold"} if reason.startswith("human_baton_hold") else {}),
+    })}]}
+
+
 class SeatboxMCPServer:
-    def __init__(self) -> None:
-        self._rt = build_runtime()
+    def __init__(
+        self, *, policy: SecurityPolicy | None = None, procedure_path: str | Path | None = None,
+        cdp_url: str | None = None, all_tools: bool = False,
+    ) -> None:
+        self._rt = build_runtime(policy=policy)
+        self._rt.executor.cdp_url = cdp_url
+        self.store = ProcedureStore(procedure_path)
+        self.tools = [t for t in TOOLS if all_tools or t["name"] in CORE_TOOL_NAMES]
         self.client = self._rt.client
         self.timing = self._rt.timing
         self.fence = self._rt.fence
@@ -349,7 +379,7 @@ class SeatboxMCPServer:
         self.vfs = self._rt.vfs
         self.executor = self._rt.executor
         self.sessions = SessionRegistry(self._rt)
-        self.cdp = BrowserCdpAdapter()
+        self.cdp = self.executor.browser
         self.pointing = VisionPointingAdapter()
         self._started = False
         self._last_hash = ""
@@ -374,7 +404,7 @@ class SeatboxMCPServer:
                 await self._rt.sync_cursor()
                 self._started = True
             except BaseException:
-                self._rt.release_owner()
+                await self._rt.close()
                 raise
 
     def _resolve_crop(self, crop: Any, coord_space: str, *, rt: SeatboxRuntime | None = None) -> tuple[int, int, int, int]:
@@ -477,7 +507,7 @@ class SeatboxMCPServer:
         return {
             "content": [
                 {"type": "text", "text": json.dumps(meta)},
-                {"type": "image", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"},
+                {"type": "image", "data": base64.b64encode(outbound_jpeg(rt, frame)[0]).decode("ascii"), "mimeType": "image/jpeg"},
             ]
         }
 
@@ -550,7 +580,7 @@ class SeatboxMCPServer:
         return {
             "content": [
                 {"type": "text", "text": json.dumps(payload)},
-                {"type": "image", "data": base64.b64encode(frame.jpeg_bytes).decode("ascii"), "mimeType": "image/jpeg"},
+                {"type": "image", "data": base64.b64encode(outbound_jpeg(rt, frame)[0]).decode("ascii"), "mimeType": "image/jpeg"},
             ]
         }
 
@@ -566,7 +596,29 @@ class SeatboxMCPServer:
                 "error": f"invalid_arguments:{args_err}",
             })}]}
         try:
-            return await self._dispatch_tool(name, args)
+            if canonical not in {"seatbox_seat_create", "seatbox_seat_close", "seatbox_seat_list"}:
+                rt, _ = self._get_runtime(args.get("seat_id"))
+                policy = rt.executor.policy
+                needs_image = canonical in {"seatbox_snapshot", "seatbox_locate", "seatbox_run_subtask"} or (
+                    canonical == "seatbox_batch" and args.get("snapshot_after", True)
+                )
+                if (needs_image or canonical in {"seatbox_ax", "seatbox_dom", "seatbox_windows", "seatbox_focus",
+                                                  "seatbox_procedure_run"}) and not policy.allow_observe:
+                    return _blocked("observation_disabled_by_policy")
+                if needs_image and not policy.allow_image_egress:
+                    return _blocked("image_egress_disabled_by_policy")
+                if canonical in {"seatbox_focus", "seatbox_procedure_run", "seatbox_run_subtask", "seatbox_set_value"}:
+                    if not policy.allow_input:
+                        return _blocked("input_disabled_by_policy")
+                    assert rt.baton is not None
+                    allowed, reason = rt.baton.check_agent_allowed()
+                    if not allowed:
+                        return _blocked(reason)
+            return await self._dispatch_tool(canonical, args)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return {"content": [{"type": "text", "text": json.dumps({
+                "ok": False, "status": "failed", "error": f"invalid_arguments:{type(exc).__name__}",
+            })}]}
         except KeyError as exc:
             err = str(exc).strip("'")
             if err.startswith("seat_not_found:"):
@@ -595,10 +647,10 @@ class SeatboxMCPServer:
             res = await self.sessions.close_seat(str(args.get("seat_id") or ""))
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
         if name == "seatbox_procedure_list":
-            store = ProcedureStore(args.get("store_path"))
+            store = self.store
             return {"content": [{"type": "text", "text": json.dumps({"ok": True, "path": str(store.path), "procedures": store.list_summaries()})}]}
         if name == "seatbox_procedure_save":
-            store = ProcedureStore(args.get("store_path"))
+            store = self.store
             raw_proc = args.get("procedure")
             if not isinstance(raw_proc, dict):
                 return {"content": [{"type": "text", "text": json.dumps({"ok": False, "status": "failed", "error": "procedure must be a JSON object"})}]}
@@ -609,24 +661,24 @@ class SeatboxMCPServer:
                 return {"content": [{"type": "text", "text": json.dumps({"ok": False, "status": "failed", "error": str(exc)})}]}
             return {"content": [{"type": "text", "text": json.dumps({"ok": True, "status": "saved", "name": proc.name, "path": str(store.path)})}]}
         if name == "seatbox_procedure_run":
-            store = ProcedureStore(args.get("store_path"))
+            store = self.store
             proc_name = str(args.get("name") or "")
             proc = store.get(proc_name)
             if proc is None:
                 return {"content": [{"type": "text", "text": json.dumps({
                     "ok": False, "status": "absent", "procedure": proc_name, "fallback_to_planner": True, "error": f"procedure_not_found:{proc_name}",
                 })}]}
-            seat_arg = args.get("seat_id")
-            cdp_url = str(args.get("cdp_url") or "").strip()
-            if not cdp_url and seat_arg:
-                handle = self.sessions.seat_manager.attach(str(seat_arg))
-                if handle is not None and getattr(handle, "cdp_port", 0):
-                    cdp_url = f"http://127.0.0.1:{int(handle.cdp_port)}"
-            rt_for_proc = self.sessions.get(str(seat_arg).strip()) if (seat_arg and str(seat_arg).strip() != "host") else self._rt
-            router = ActionRouter([self.cdp, AtspiSemanticAdapter(ax=rt_for_proc.ax)], mode="semantic_only")
+            rt_for_proc, seat_arg = self._get_runtime(args.get("seat_id"))
+            cdp_url = rt_for_proc.executor.browser_url
+            needs_native = any(step.action_type.strip().lower() in {"press", "hotkey"} for step in proc.steps)
+            if seat_arg == "host" and (not cdp_url or needs_native):
+                await self._ensure_started()
+            router = ActionRouter(
+                rt_for_proc.executor.router.ordered_adapters(mode="semantic_only"), mode="semantic_only",
+            )
             runner = ProcedureRunner(rt_for_proc.executor, router=router)
             ctx = ActionContext(
-                seat_id=(str(seat_arg).strip() if seat_arg else "host"),
+                seat_id=seat_arg,
                 app_filter=args.get("app"),
                 cdp_url=cdp_url or None,
                 runtime=rt_for_proc,
@@ -643,14 +695,11 @@ class SeatboxMCPServer:
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "seatbox_dom":
-            seat_id_arg = args.get("seat_id")
-            cdp_url = str(args.get("cdp_url") or "").strip()
-            if not cdp_url and seat_id_arg:
-                handle = self.sessions.seat_manager.attach(str(seat_id_arg))
-                if handle is not None and getattr(handle, "cdp_port", 0):
-                    cdp_url = f"http://127.0.0.1:{int(handle.cdp_port)}"
-            res = await self.cdp.snapshot_dom(
-                cdp_url,
+            rt, _ = self._get_runtime(args.get("seat_id"))
+            if not rt.executor.browser_url:
+                return _blocked("browser_not_configured_for_seat")
+            res = await rt.executor.browser.snapshot_dom(
+                rt.executor.browser_url,
                 max_elements=int(args.get("max_elements", 120)),
                 max_chars=int(args.get("max_chars", 4000)),
                 include_hidden=bool(args.get("include_hidden", False)),
@@ -712,21 +761,22 @@ class SeatboxMCPServer:
             return {"content": [{"type": "text", "text": json.dumps({"seat_id": seat_key, "active_window": win, "ax": ax_res})}]}
 
         if name == "seatbox_run_subtask":
+            rt, seat_key = self._get_runtime(seat_id)
             sub = SeatboxAgent(
                 config=AgentConfig(
-                    api_base=str(args.get("api_base") or ""),
-                    api_key=str(args.get("api_key") or ""),
+                    allowed_api_hosts=rt.executor.policy.allowed_api_hosts,
                     model=str(args.get("model") or default_model_name()),
                     include_ax=bool(args.get("include_ax", False)),
                     max_turns=int(args.get("max_turns", 15)),
                 ),
-                runtime=self._rt,
+                runtime=rt,
             )
             try:
                 res = await sub.run(str(args["goal"]))
             except httpx.HTTPError as exc:
-                res = {"ok": False, "status": "unavailable", "error": f"subtask_endpoint_error: {exc}"}
-            self._last_hash = ""
+                res = {"ok": False, "status": "unavailable", "error": f"subtask_endpoint_error:{type(exc).__name__}"}
+            finally:
+                self._set_last_hash(seat_key, "")
             return {"content": [{"type": "text", "text": json.dumps(res)}]}
 
         if name == "seatbox_resume":
@@ -813,13 +863,21 @@ class SeatboxMCPServer:
 
         try:
             while True:
-                line = await reader.readline()
+                try:
+                    line = await reader.readline()
+                except ValueError:
+                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request too large"}})
+                    continue
                 if not line:
                     break
                 try:
                     req = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (UnicodeDecodeError, ValueError, RecursionError) as exc:
                     send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                    continue
+                if (not isinstance(req, dict) or not isinstance(req.get("method"), str)
+                        or not isinstance(req.get("params", {}), dict)):
+                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
                     continue
                 req_id = req.get("id")
                 method = req.get("method", "")
@@ -837,20 +895,24 @@ class SeatboxMCPServer:
                 elif method == "notifications/initialized":
                     continue
                 elif method == "tools/list":
-                    send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.tools}})
                 elif method == "tools/call":
                     try:
-                        res = await self._call_tool(params.get("name", ""), params.get("arguments") or {})
+                        tool_name = params.get("name", "")
+                        if tool_name == "seatbox_ax_state":
+                            tool_name = "seatbox_ax"
+                        if not any(tool_name == t["name"] for t in self.tools):
+                            send({"jsonrpc": "2.0", "id": req_id, "result": {"isError": True,
+                                  "content": [{"type": "text", "text": "Unknown tool or disabled by server"}]}})
+                            continue
+                        res = await self._call_tool(tool_name, params.get("arguments", {}))
                         send({"jsonrpc": "2.0", "id": req_id, "result": res})
                     except Exception as e:
-                        send({"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": str(e)}]}})
+                        send({"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": f"Tool failed ({type(e).__name__})"}]}})
                 elif req_id is not None:
                     send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
         finally:
-            await self.cdp.close()
-            await self.sessions.close_all_isolated()
-            if self._started:
-                try:
-                    await self.client.close()
-                finally:
-                    self._rt.release_owner()
+            try:
+                await self.sessions.close_all_isolated()
+            finally:
+                await self._rt.close()

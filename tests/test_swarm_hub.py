@@ -5,7 +5,6 @@ import asyncio
 import os
 import shutil
 import signal
-import subprocess
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -19,19 +18,11 @@ from seatbox.server import create_app
 HAS_SWAY = bool(shutil.which("sway"))
 
 
-def _sway_pids() -> set[int]:
-    r = subprocess.run(["pgrep", "-x", "sway"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return set()
-    return {int(x) for x in r.stdout.split() if x.isdigit()}
-
-
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_SWAY, reason="sway not installed")
 @pytest.mark.asyncio
 async def test_swarm_hub_enforces_max_seats_reaps_sigkilled_seat_and_reallocates_plus_rest():
     """Positive: 2 concurrent seats ready, Client 3 gets busy, SIGKILL Seat 1 reaped <2s & reallocated to Client 3, + /seats REST."""
-    before_pids = _sway_pids()
     hub = SwarmSeatHub(max_seats=2, idle_ttl_s=60.0, min_free_mb=128.0, reap_interval_s=0.15)
     await hub.start_reaper()
     try:
@@ -72,7 +63,7 @@ async def test_swarm_hub_enforces_max_seats_reaps_sigkilled_seat_and_reallocates
     finally:
         await hub.close_all()
 
-    assert len(_sway_pids() - before_pids) == 0, "Orphan Sway PIDs leaked after hub.close_all()"
+    assert all(not r["handle"].any_alive() for r in (r1, r2, r3_ok))
 
     # 4. Authenticated /seats REST endpoints in server.py
     rest_hub = SwarmSeatHub(max_seats=1, min_free_mb=128.0, reap_interval_s=0.2)
@@ -92,6 +83,8 @@ async def test_swarm_hub_enforces_max_seats_reaps_sigkilled_seat_and_reallocates
             cdata = c_resp.json()
             assert cdata["ok"] is True and cdata["status"] == "ready"
             sid = cdata["seat_id"]
+            handle = rest_hub.get_handle(sid)
+            assert handle and handle.is_healthy()
 
             g_resp = tc.get("/seats", headers=hdr)
             assert g_resp.status_code == 200 and g_resp.json()["active_seats"] == 1
@@ -100,7 +93,7 @@ async def test_swarm_hub_enforces_max_seats_reaps_sigkilled_seat_and_reallocates
             assert d_resp.status_code == 200 and d_resp.json()["status"] == "stopped"
             assert tc.get("/seats", headers=hdr).json()["active_seats"] == 0
 
-    assert len(_sway_pids() - before_pids) == 0
+    assert not handle.any_alive()
 
 
 @pytest.mark.asyncio
@@ -129,3 +122,32 @@ async def test_swarm_hub_negative_insufficient_memory_refuses_without_spawning_s
     assert res["error"] == "insufficient_memory"
     assert res["mem_available_mb"] == 312.5
     assert spawn_calls == 0  # Zero Sway spawned!
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not HAS_SWAY, reason="sway not installed")
+@pytest.mark.asyncio
+async def test_http_reaper_closes_runtime_before_same_id_reuse():
+    from seatbox.server import DaemonState
+
+    hub = SwarmSeatHub(max_seats=1, min_free_mb=0)
+    state = DaemonState(hub=hub)
+    config = SeatConfig(seat_id="reuse", width=800, height=600, enable_atspi=False)
+    try:
+        old = (await hub.acquire_seat("one", config=config))["handle"]
+        rt, _ = await state.resolve_runtime("reuse")
+        proc = rt.client.proc
+        assert proc and proc.returncode is None
+        old._sway_proc.terminate()
+        await asyncio.to_thread(old._sway_proc.wait, timeout=3)
+        assert (await hub.reap_once())[0]["reason"] == "crashed"
+        assert proc.returncode is not None and not old.any_alive()
+        assert not state._seat_runtimes
+        new = (await hub.acquire_seat("two", config=config))["handle"]
+        replacement, _ = await state.resolve_runtime("reuse")
+        await state.close_seat_runtime(old)
+        assert replacement.seat is new and state._seat_runtimes["reuse"] is replacement
+    finally:
+        await hub.close_all()
+        await state._rt.close()
+    assert not state._seat_runtimes

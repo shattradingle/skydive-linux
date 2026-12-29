@@ -258,9 +258,9 @@ async def test_live_seat_browser_cdp_20_flows_and_negative_guards():
         assert "<protected>" in snap["text"]
 
         # Verify MCP seatbox_dom tool returns the same compact password-safe snapshot
-        mcp = SeatboxMCPServer()
+        mcp = SeatboxMCPServer(cdp_url=cdp_url)
         try:
-            dom_res = await mcp._call_tool("seatbox_dom", {"cdp_url": cdp_url, "max_elements": 60})
+            dom_res = await mcp._call_tool("seatbox_dom", {"max_elements": 60})
             dom_payload = json.loads(dom_res["content"][0]["text"])
             assert dom_payload["ok"] is True and dom_payload["image_bytes"] == 0
             assert "TOP_SECRET_PW_999" not in json.dumps(dom_payload)
@@ -311,6 +311,8 @@ async def test_live_seat_browser_cdp_20_flows_and_negative_guards():
             res = await router.execute(intent, ctx)
             assert res["ok"] is True, f"{name} failed: {res}"
             assert res["status"] == "verified", f"{name} not verified: {res}"
+            if intent["type"] == "activate":
+                assert res["evidence"]["click_observed"] is True
             assert res["route"] == "browser_cdp"
             assert res["planner_calls"] == 0 and res["image_bytes"] == 0
             # Poll briefly for async browser fetch() POST to hit local HTTP oracle

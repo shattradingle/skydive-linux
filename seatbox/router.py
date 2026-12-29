@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from .contracts import make_v3_receipt, validate_action
+from .input_guard import UserInputConflict
+from .predicates import PredicateContext, confirm_activation
 from .timing import monotonic_ms
 
 LADDER_ORDER: tuple[str, ...] = (
@@ -33,9 +35,9 @@ SEMANTIC_ADAPTERS: frozenset[str] = frozenset({"ipc_cli", "browser_cdp", "atspi_
 VISUAL_ADAPTERS: frozenset[str] = frozenset({"visual_tracked", "visual_pointed", "vlm_fallback"})
 VALID_ROUTER_MODES: frozenset[str] = frozenset({"auto", "semantic_only", "vlm_only"})
 
-HALT_STATUSES: frozenset[str] = frozenset({"ambiguous", "protected", "blocked", "failed"})
+HALT_STATUSES: frozenset[str] = frozenset({"ambiguous", "protected", "blocked", "failed", "unverified"})
 FALLTHROUGH_STATUSES: frozenset[str] = frozenset({"unsupported", "absent", "unavailable"})
-SUCCESS_STATUSES: frozenset[str] = frozenset({"verified", "ok", "completed_unverified"})
+SUCCESS_STATUSES: frozenset[str] = frozenset({"verified", "ok", "completed_unverified", "executed_unverified"})
 
 
 @dataclass
@@ -135,6 +137,19 @@ class ActionRouter:
                 elapsed_ms=monotonic_ms() - t0,
             )
 
+        executor = getattr(eff_ctx.runtime, "executor", None)
+        policy = getattr(executor, "policy", None)
+        if policy is not None:
+            allowed, reason = policy.check_command(intent, isolated=getattr(eff_ctx.runtime, "seat", None) is not None)
+            if not allowed:
+                return make_v3_receipt(ok=False, status="blocked", route="none", attempts=[],
+                                       seat_id=eff_ctx.seat_id, error=f"policy_denied:{reason}")
+        baton = getattr(eff_ctx.runtime, "baton", None)
+        if baton is not None:
+            allowed, reason = baton.check_agent_allowed()
+            if not allowed:
+                return make_v3_receipt(ok=False, status="blocked", route="none", attempts=[],
+                                       seat_id=eff_ctx.seat_id, error=reason)
         adapters = self.ordered_adapters(mode=eff_mode)
         attempts: list[dict[str, Any]] = []
         total_planner_calls = 0
@@ -153,17 +168,35 @@ class ActionRouter:
                 continue
 
             at0 = monotonic_ms()
-            raw_res = adapter.execute(intent, eff_ctx)
-            if inspect.isawaitable(raw_res):
-                res = await raw_res
-            else:
-                res = raw_res
+            try:
+                check = None
+                if str(intent.get("type", "")).strip().lower() == "activate" and intent.get("expect_predicate"):
+                    if executor is not None:
+                        check = executor._predicate_context(prev_window_addr=executor._active_window_addr() or "")
+                        if eff_ctx.cdp_url:
+                            check.cdp_url = eff_ctx.cdp_url
+                    else:
+                        check = PredicateContext(
+                            cdp_url=eff_ctx.cdp_url or getattr(adapter, "default_cdp_url", None),
+                            browser=adapter if adapter.name == "browser_cdp" else None,
+                            ax=getattr(adapter, "ax", None),
+                        )
+                raw_res = adapter.execute(intent, eff_ctx)
+                res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+                if check is not None and isinstance(res, dict):
+                    await confirm_activation(intent, res, check)
+            except UserInputConflict:
+                raise
+            except Exception as exc:
+                # Third-party errors can include selector text, local paths and DOM content.
+                # A mutation may already have happened. Stop without trying another adapter.
+                res = {"ok": False, "status": "failed", "error": f"{adapter.name}:{type(exc).__name__}"}
             a_ms = round(monotonic_ms() - at0, 3)
 
             if not isinstance(res, dict):
                 res = {"ok": False, "status": "failed", "error": f"invalid_adapter_result:{type(res).__name__}"}
 
-            status = str(res.get("status") or ("verified" if res.get("ok") else "failed")).strip().lower()
+            status = str(res.get("status") or ("completed_unverified" if res.get("ok") else "failed")).strip().lower()
             err = str(res.get("error") or "")
             p_calls = int(res.get("planner_calls", 0) or 0)
             i_bytes = int(res.get("image_bytes", 0) or 0)
@@ -191,14 +224,15 @@ class ActionRouter:
                     planner_calls=total_planner_calls,
                     image_bytes=total_image_bytes,
                     seat_id=eff_ctx.seat_id,
+                    predicate=str(res.get("predicate") or ""),
                     evidence=res.get("evidence") if isinstance(res.get("evidence"), dict) else {},
                     error=err or f"{adapter.name}:{status}",
                     elapsed_ms=monotonic_ms() - t0,
                     extra={"router_mode": eff_mode},
                 )
 
-            if status in SUCCESS_STATUSES or bool(res.get("ok")):
-                final_status = "verified" if status == "ok" else status
+            if status in SUCCESS_STATUSES and res.get("ok") is True:
+                final_status = "completed_unverified" if status == "ok" else status
                 return make_v3_receipt(
                     ok=True,
                     status=final_status,
@@ -207,11 +241,15 @@ class ActionRouter:
                     planner_calls=total_planner_calls,
                     image_bytes=total_image_bytes,
                     seat_id=eff_ctx.seat_id,
+                    predicate=str(res.get("predicate") or ""),
                     evidence=res.get("evidence") if isinstance(res.get("evidence"), dict) else {},
                     elapsed_ms=monotonic_ms() - t0,
                     extra={"router_mode": eff_mode},
                 )
 
+            if status in SUCCESS_STATUSES:
+                status = "failed"
+                err = err or "adapter_returned_conflicting_status"
             if status in FALLTHROUGH_STATUSES:
                 last_status = status
                 if err:

@@ -198,7 +198,7 @@ async def test_visual_tracker_adapter_1_acquire_plus_19_fast_tracked_clicks():
     for i in range(20):
         client.step_idx = i
         res = await router.execute({"type": "activate", "visual_target": "Play Badge"}, ctx)
-        assert res["ok"] is True and res["status"] == "verified", f"step {i}: {res}"
+        assert res["ok"] is True and res["status"] == "completed_unverified", f"step {i}: {res}"
         assert res["route"] == "visual_tracked"
         if i == 0:
             assert res["evidence"]["acquired"] is True

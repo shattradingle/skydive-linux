@@ -16,6 +16,7 @@ from typing import Any
 from .policy import SecurityPolicy
 from .seat import SeatHandle
 
+
 def find_chromium_binary() -> str:
     """Resolve the configured executable or find a browser on PATH."""
     configured = os.environ.get("SEATBOX_CHROMIUM_BIN", "").strip()
@@ -28,11 +29,18 @@ def find_chromium_binary() -> str:
     return ""
 
 
-def chromium_env_flags() -> list[str]:
-    """Optional container/CI flags (opt-in via SEATBOX_CHROMIUM_NO_SANDBOX=1)."""
-    if os.environ.get("SEATBOX_CHROMIUM_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
-        return ["--no-sandbox", "--test-type", "--disable-infobars", "--disable-gpu", "--disable-dev-shm-usage"]
-    return []
+def chromium_env_flags(env: dict[str, str] | None = None) -> list[str]:
+    """Match software compositors. Disabling the sandbox requires an explicit CI opt-in."""
+    source = env if env is not None else os.environ
+    flags = []
+    if source.get("SEATBOX_CHROMIUM_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes"):
+        flags.extend(["--no-sandbox", "--test-type", "--disable-infobars", "--disable-dev-shm-usage"])
+    if source.get("WLR_RENDERER") == "pixman":
+        # Chromium can leave a black surface on a live 1x -> 1.5x transition under pixman.
+        flags.extend(["--disable-gpu", "--disable-features=WaylandFractionalScaleV1"])
+    elif "--no-sandbox" in flags:
+        flags.append("--disable-gpu")
+    return flags
 
 
 def _free_loopback_port() -> int:
@@ -144,7 +152,7 @@ class SeatAppLauncher:
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-sync",
-            *chromium_env_flags(),
+            *chromium_env_flags(seat.env),
             f"--user-data-dir={prof}",
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",
@@ -166,7 +174,7 @@ class SeatAppLauncher:
             _kill_proc_group(proc)
             return {"ok": False, "status": "unavailable", "error": f"chromium_start_failed:{exc}"}
 
-        seat.cdp_port = port
+        seat.register_browser(proc, port)
         return {
             "ok": True,
             "status": "ready",

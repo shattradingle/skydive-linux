@@ -24,7 +24,7 @@ from .input_guard import ClickPacing, UserInputConflict
 from .native_client import NativeWaylandClient
 from .planner import HierarchicalConfig, HierarchicalPlanner, SEMANTIC_INTENT_TYPES, is_irreversible_command
 from .policy import redact_for_log, resolve_api_key, validate_api_endpoint
-from .privacy_mask import extract_protected_rects, mask_jpeg_regions
+from .privacy_mask import outbound_jpeg
 from .procedures import ProcedureStore
 from .router import ActionContext, ActionRouter, FALLTHROUGH_STATUSES
 from .runtime import SeatboxRuntime, build_runtime
@@ -106,10 +106,10 @@ class AgentConfig:
             self.model = default_model_name()
         if not self.api_base:
             self.api_base = os.environ.get("SEATBOX_API_BASE", "http://127.0.0.1:8795/v1")
-        self.api_key = resolve_api_key(self.api_base, self.api_key)
         ep_ok, ep_err = validate_api_endpoint(self.api_base, self.allowed_api_hosts)
         if not ep_ok:
             raise ValueError(ep_err)
+        self.api_key = resolve_api_key(self.api_base, self.api_key)
 
 
 class SeatboxAgent:
@@ -135,6 +135,9 @@ class SeatboxAgent:
         self.ax = self._rt.ax
         self.vfs = self._rt.vfs
         self.executor = self._rt.executor
+        allowed, error = validate_api_endpoint(self.config.api_base, self.executor.policy.allowed_api_hosts)
+        if not allowed:
+            raise ValueError(error)
         self.procedure_store = procedure_store
         self.router = router
         self.seat_id = seat_id or "host"
@@ -159,16 +162,15 @@ class SeatboxAgent:
             await self._rt.sync_cursor()
             return info
         except BaseException:
-            self._rt.release_owner()
+            await self._rt.close()
             raise
 
     async def close(self) -> None:
-        await self.executor.release_all()
-        if self._owns_runtime:
-            try:
-                await self.client.close()
-            finally:
-                self._rt.release_owner()
+        try:
+            await self.executor.release_all()
+        finally:
+            if self._owns_runtime:
+                await self._rt.close()
 
     async def capture_frame(self, high_res: bool = False) -> FrameMeta:
         t0 = monotonic_ms()
@@ -322,22 +324,10 @@ class SeatboxAgent:
             meta += "\nAX:\n" + ax_text[:2500]
         if frame_mode == "unchanged" or not frame.jpeg_bytes:
             return [{"type": "text", "text": meta}]
-        outbound_jpeg = frame.jpeg_bytes
-        policy = getattr(self.executor, "policy", None)
-        if policy is None or getattr(policy, "mask_protected_regions", True):
-            prot_rects = extract_protected_rects(ax_nodes=self.ax.all_nodes())
-            if prot_rects:
-                crop_bb = (frame.logical_diff_bbox or frame.diff_bbox) if frame_mode == "diff_crop" else None
-                outbound_jpeg, masked_n = mask_jpeg_regions(
-                    outbound_jpeg,
-                    prot_rects,
-                    src_size=(frame.src_width, frame.src_height),
-                    crop_bbox=crop_bb,
-                    quality=self.config.quality,
-                )
-                if masked_n > 0:
-                    meta += f"\n[Privacy: masked {masked_n} protected field region(s)]"
-        b64 = base64.b64encode(outbound_jpeg).decode("ascii")
+        jpeg, masked_n = outbound_jpeg(self._rt, frame, crop=frame.diff_bbox if frame_mode == "diff_crop" else None)
+        if masked_n:
+            meta += f"\n[Privacy: masked {masked_n} protected field region(s)]"
+        b64 = base64.b64encode(jpeg).decode("ascii")
         img_detail = "high" if (detail and frame_mode != "diff_crop") else "low"
         return [
             {"type": "text", "text": meta},
@@ -573,6 +563,7 @@ class SeatboxAgent:
         failed_status = ""
         failed_reason = ""
         verified_any = False
+        unverified_action = False
         replan_count = 0
         attempts = 0
         repeated_unchanged = 0
@@ -628,8 +619,11 @@ class SeatboxAgent:
                     finished_reason = outcome["finished_reason"]
                     failed_status = outcome["failed_status"]
                     failed_reason = outcome["failed_reason"]
-                    if outcome["verified_any"]:
-                        verified_any = True
+                    verified_any |= outcome["verified_any"]
+                    unverified_action |= any(
+                        res.get("type") != "inspect" and res.get("status") != "verified"
+                        for res in outcome["results"]
+                    )
 
                     # Keep history text-only instead of retaining old base64 screenshots.
                     history.append({"role": "user", "content": f"[Turn {turn} frame {frame.frame_id} mode={frame_mode}]"})
@@ -730,7 +724,7 @@ class SeatboxAgent:
                 finished = False
                 reason = failed_reason or failed_status
             elif finished_reason:
-                if verified_any:
+                if verified_any and not unverified_action:
                     status = "verified"
                     ok = True
                     finished = True
@@ -797,7 +791,6 @@ class SeatboxAgent:
         cdp_url: str | None = None,
         window: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        await self.start()
         trace = TaskTrace(goal=goal, trace_path=trace_path or self.config.trace_path)
         trace.record_event("task_start", {"model": self.config.model})
         eff_seat = seat_id or self.seat_id
@@ -811,7 +804,11 @@ class SeatboxAgent:
                 or intents
             )
         )
+        await self.start()
+        previous_cdp = self.executor.cdp_url
         try:
+            if eff_cdp is not None:
+                self.executor.cdp_url = eff_cdp
             if use_hierarchy:
                 self.planner.procedure_store = self.procedure_store
                 self.planner.router = self.router
@@ -841,4 +838,5 @@ class SeatboxAgent:
                 window=window,
             )
         finally:
+            self.executor.cdp_url = previous_cdp
             await self.close()

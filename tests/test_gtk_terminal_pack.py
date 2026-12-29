@@ -20,6 +20,7 @@ from seatbox.ax_tree import AXTreeDiffer, SemanticActionResult
 from seatbox.executor import DesktopExecutor, ExecutorSettings
 from seatbox.input_guard import InputGuard
 from seatbox.native_client import NativeWaylandClient
+from seatbox.policy import SecurityPolicy
 from seatbox.router import ActionContext, ActionRouter
 from seatbox.seat import SeatConfig, SeatManager
 from seatbox.timing import FrameSubmissionFence
@@ -125,7 +126,7 @@ async def main():
             assert r2["ok"] and r2["status"] == "verified", r2
             tasks_done += 1
             r3 = await router.execute({{"type": "activate", "target": "Commit"}}, ctx)
-            assert r3["ok"] and r3["status"] == "verified", r3
+            assert r3["ok"] and r3["status"] == "completed_unverified", r3
             tasks_done += 1
             dl = time.monotonic() + 2.0
             while time.monotonic() < dl and not state_file.exists():
@@ -202,18 +203,17 @@ asyncio.run(main())
             ex = DesktopExecutor(
                 client, fence=fence, guard=InputGuard(enabled=False),
                 settings=ExecutorSettings(press_ms=2.0, text_event_ms=1.0),
+                policy=SecurityPolicy(allow_launch=True, allowed_file_roots=(tmp_path,)),
             )
-            rt = SimpleNamespace(client=client, fence=fence, executor=ex)
-            t_adapter = TerminalAdapter(paste_settle_ms=40.0)
-            router = ActionRouter([t_adapter])
-            ctx = ActionContext(seat_id=seat_id, runtime=rt, window={"class": term_class, "title": "Term"})
+            ex.runtime = SimpleNamespace(client=client, fence=fence, executor=ex, seat=seat)
+            assert is_terminal_window(seat.focused_window())
 
             term_tasks = 0
             for idx in range(1, 11):
                 out_f = tmp_path / f"term_out_{idx}.txt"
                 marker = f"TERM_OK_{idx}"
                 cmd_str = f"echo {marker} > {out_f}"
-                res = await router.execute(
+                res = await ex.execute(
                     {
                         "type": "terminal_run",
                         "command": cmd_str,
@@ -221,7 +221,6 @@ asyncio.run(main())
                         "expect_marker": marker,
                         "timeout_ms": 3000,
                     },
-                    ctx,
                 )
                 assert res["ok"] is True and res["status"] == "verified", f"Term task {idx} failed: {res}"
                 assert res["evidence"]["chord"] == "ctrl+shift+v+enter"
@@ -271,7 +270,7 @@ async def test_gtk_terminal_negative_chords_and_noneditable_set_value():
 
     # 1. paste MUST dispatch ctrl+shift+v (NEVER ctrl+v!)
     r_paste = await router.execute({"type": "paste", "text": "echo hi"}, ctx)
-    assert r_paste["ok"] is True and r_paste["status"] == "verified"
+    assert r_paste["ok"] is True and r_paste["status"] == "completed_unverified"
     assert chords_sent[-1] == ["ctrl", "shift", "v"]
     assert ["ctrl", "v"] not in chords_sent
     assert clip["val"] == "orig_clip"
@@ -305,10 +304,41 @@ async def test_gtk_terminal_negative_chords_and_noneditable_set_value():
     ax.do_default_action = _fake_do_action  # type: ignore[method-assign]
     atspi = AtspiSemanticAdapter(ax)
     r_b1 = await atspi.execute({"type": "activate", "target": "Save"}, ActionContext())
-    assert r_b1["ok"] is True and r_b1["status"] == "verified"
+    assert r_b1["ok"] is True and r_b1["status"] == "completed_unverified"
     assert r_b1["evidence"].get("degenerate_bounds_bypassed") is True
 
     r_b2 = await atspi.execute({"type": "activate", "target": "CustomCanvasBtn"}, ActionContext())
     assert r_b2["ok"] is False and r_b2["status"] == "unsupported"
     assert r_b2["error"] == "degenerate_bounds_needs_window_crop"
     assert r_b2["evidence"].get("never_click_origin") is True
+
+
+@pytest.mark.asyncio
+async def test_terminal_rejects_stale_marker_and_preserves_a_new_clipboard(tmp_path):
+    from unittest.mock import AsyncMock
+
+    marker = tmp_path / "result"
+    marker.write_text("old success")
+    clip = {"value": "prior"}
+    client = SimpleNamespace(
+        clipboard_get=lambda: clip["value"],
+        clipboard_set=lambda s: not clip.update(value=s),
+        width=800, height=600, hypr=SimpleNamespace(available=False),
+    )
+    executor = DesktopExecutor(client, guard=InputGuard(enabled=False),
+                               policy=SecurityPolicy(allow_launch=True, allowed_file_roots=(tmp_path,)))
+    runtime = SimpleNamespace(client=client, executor=executor,
+                              seat=SimpleNamespace(focused_window=lambda: {"class": "foot"}))
+    executor.runtime = runtime
+    executor.press_chord = AsyncMock(side_effect=lambda keys: clip.update(value="user copy"))
+    ctx = ActionContext(runtime=runtime, window={"class": "foot"})
+    result = await TerminalAdapter(paste_settle_ms=0).execute(
+        {"type": "terminal_run", "command": "true", "marker_file": str(marker),
+         "expect_marker": "success", "timeout_ms": 25}, ctx,
+    )
+    assert not result["ok"] and result["status"] == "timed_out"
+    assert clip["value"] == "user copy"
+    executor.press_chord.reset_mock()
+    assert (await executor.execute({"type": "paste", "text": "example"}))["ok"]
+    executor.press_chord.assert_awaited_once_with(["ctrl", "shift", "v"])
+    assert clip["value"] == "user copy"

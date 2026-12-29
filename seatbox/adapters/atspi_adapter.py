@@ -17,6 +17,7 @@ from ..router import ActionContext
 
 ATSPI_SUPPORTED_INTENTS: frozenset[str] = frozenset({
     "set_value",
+    "read_value",
     "activate",
     "ensure_checked",
     "select_option",
@@ -44,7 +45,8 @@ class AtspiSemanticAdapter:
         kind = str(intent.get("type") or "").strip().lower()
         if kind not in ATSPI_SUPPORTED_INTENTS:
             return False
-        # Do not intercept browser-only CDP targets unless explicitly targeted via AT-SPI
+        if intent.get("selector") or intent.get("visual_target"):
+            return False
         return self._resolve_ax(ctx) is not None
 
     @staticmethod
@@ -95,6 +97,16 @@ class AtspiSemanticAdapter:
         element_id = intent.get("element_id")
         degenerate = self._node_has_degenerate_bounds(ax, target_name=target_name, element_id=element_id)
 
+        if kind == "read_value":
+            rb = ax.read_editable_value(
+                app_filter=app_filter, target_name=target_name, element_id=element_id, require_focused=False,
+            )
+            if rb.truncated:
+                return {"ok": False, "status": "failed", "error": "truncated_readback"}
+            if rb.status not in ("ok", "empty"):
+                return {"ok": False, "status": rb.status, "error": rb.error or "readback_unavailable"}
+            return {"ok": True, "status": "verified", "evidence": {"value": rb.value, "char_count": rb.char_count}}
+
         if kind == "set_value":
             val = str(intent.get("value", ""))
             req_focused = bool(intent.get("require_focused", False))
@@ -118,7 +130,7 @@ class AtspiSemanticAdapter:
                 element_id=element_id,
                 require_focused=False,
             )
-            if rb.status in ("ok", "empty") and rb.value == val:
+            if rb.status in ("ok", "empty") and not rb.truncated and rb.value == val:
                 ev: dict[str, Any] = {
                     "exact_value_match": True,
                     "readback_status": rb.status,
@@ -156,8 +168,8 @@ class AtspiSemanticAdapter:
                 element_id=element_id,
             )
             if res.ok:
-                res.status = "verified"
-                res.evidence = {"activated": True, "role": res.role, "name": res.name}
+                res.status = "completed_unverified"
+                res.evidence = {"dispatched": True, "role": res.role, "name": res.name}
                 if degenerate:
                     res.evidence["degenerate_bounds_bypassed"] = True
             elif degenerate and res.status == "unsupported":

@@ -21,9 +21,9 @@ SUPPORTED_ACTION_TYPES: frozenset[str] = frozenset({
 })
 
 VALID_VFS_OPS: frozenset[str] = frozenset({"list", "read", "write", "append", "search", "patch"})
-IRREVERSIBLE_ACTION_TYPES: frozenset[str] = frozenset({"launch", "submit", "delete", "send", "purchase"})
+IRREVERSIBLE_ACTION_TYPES: frozenset[str] = frozenset({"launch", "terminal_run", "submit", "delete", "send", "purchase"})
 IDEMPOTENT_RECOVERY_ACTIONS: frozenset[str] = frozenset({"set_value", "ensure_checked"})
-_COORD_FIELDS = ("x", "y", "dx", "dy", "from_x", "from_y", "to_x", "to_y")
+_COORD_FIELDS = ("x", "y", "dx", "dy", "step_dy", "from_x", "from_y", "to_x", "to_y")
 
 
 def is_irreversible_action(cmd: dict[str, Any]) -> bool:
@@ -50,7 +50,10 @@ def is_idempotent_recoverable(cmd: dict[str, Any]) -> bool:
 
 
 def _is_finite_number(v: Any) -> bool:
-    return type(v) in (int, float) and math.isfinite(float(v))
+    try:
+        return type(v) in (int, float) and math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _validate_kind_fields(kind: str, cmd: dict[str, Any]) -> tuple[bool, str]:
@@ -69,10 +72,44 @@ def _validate_kind_fields(kind: str, cmd: dict[str, Any]) -> tuple[bool, str]:
         return False, "set_value requires string 'value'"
     if kind == "ensure_checked" and "checked" in cmd and not isinstance(cmd["checked"], bool):
         return False, "ensure_checked 'checked' must be a boolean"
-    if kind == "select_option" and not isinstance(cmd.get("option"), str) and not isinstance(cmd.get("index"), int):
-        return False, "select_option requires string 'option' or int 'index'"
+    if kind == "drag":
+        for field in ("from", "to"):
+            if field in cmd:
+                pair = cmd[field]
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not all(map(_is_finite_number, pair)):
+                    return False, f"drag '{field}' must be a finite x/y pair"
+            elif field == "to" or f"{field}_x" in cmd or f"{field}_y" in cmd:
+                if f"{field}_x" not in cmd or f"{field}_y" not in cmd:
+                    return False, f"drag requires both '{field}_x' and '{field}_y'"
+    if kind == "select_option":
+        if "index" in cmd:
+            if type(cmd["index"]) is not int or cmd["index"] < 0 or "option" in cmd:
+                return False, "select_option requires one non-negative index or a string option"
+        elif not isinstance(cmd.get("option"), str):
+            return False, "select_option requires string 'option' or int 'index'"
+    if kind in ("press", "key", "hotkey"):
+        keys = cmd.get("keys") or cmd.get("key") or (cmd.get("name") if kind == "hotkey" else None)
+        if isinstance(keys, str):
+            keys = [keys]
+        if not isinstance(keys, list) or not keys or any(not isinstance(k, str) or not k for k in keys):
+            return False, f"{kind} requires a key or list of keys"
     if kind == "set_numeric" and not _is_finite_number(cmd.get("value")):
         return False, "set_numeric requires finite numeric 'value'"
+    if kind == "set_input_files":
+        files = cmd.get("files", cmd.get("path"))
+        if isinstance(files, str):
+            files = [files]
+        if not isinstance(files, list) or not files or any(not isinstance(f, str) or not f.strip() for f in files):
+            return False, "set_input_files requires a non-empty path or list of files"
+    if kind == "terminal_run" and not str(cmd.get("command") or cmd.get("text") or "").strip():
+        return False, "terminal_run requires 'command'"
+    if kind == "locate" and not any(cmd.get(key) for key in ("description", "target", "visual_target")):
+        return False, "locate requires a description or target"
+    if kind == "scroll_until":
+        if cmd.get("predicate"):
+            return validate_predicate_spec(cmd["predicate"], cmd)
+        if not (cmd.get("target") or cmd.get("selector")):
+            return False, "scroll_until requires predicate, target, or selector"
     if kind == "wait_until":
         pred = cmd.get("predicate")
         if not isinstance(pred, str) or not pred.strip():
@@ -99,10 +136,22 @@ def validate_action(cmd: Any) -> tuple[bool, str]:
     if kind not in SUPPORTED_ACTION_TYPES:
         return False, f"unknown action type: {kind}"
     for coord in _COORD_FIELDS:
-        if cmd.get(coord) is not None and not _is_finite_number(cmd[coord]):
+        if coord in cmd and not _is_finite_number(cmd[coord]):
             return False, f"{kind} has non-finite coordinate '{coord}'"
     if ("x" in cmd) != ("y" in cmd):
         return False, f"{kind} requires both 'x' and 'y'"
+    for key in ("timeout_ms", "poll_ms", "hold_ms", "duration_ms", "ms", "interval_ms", "settle_ms", "verify_poll_ms"):
+        if key in cmd and (not _is_finite_number(cmd[key]) or not 0 <= cmd[key] <= 300_000):
+            return False, f"{kind} invalid duration '{key}'"
+    for key in ("target", "selector", "visual_target", "description", "app", "command", "url", "url_contains", "button", "name", "speed", "coord_space"):
+        if key in cmd and cmd[key] is not None and not isinstance(cmd[key], str):
+            return False, f"{kind} requires string '{key}'"
+    for key in ("element_id", "page_index", "limit", "offset"):
+        if key in cmd and (type(cmd[key]) is not int or cmd[key] < 0):
+            return False, f"{kind} invalid integer '{key}'"
+    for key, maximum in (("count", 100), ("max_steps", 1000), ("max_scrolls", 1000), ("verify_retries", 100)):
+        if key in cmd and (type(cmd[key]) is not int or not 1 <= cmd[key] <= maximum):
+            return False, f"{kind} invalid repeat count '{key}'"
     return _validate_kind_fields(kind, cmd)
 
 
@@ -137,6 +186,9 @@ def make_batch_result(
     elapsed_ms: float = 0.0,
 ) -> dict[str, Any]:
     """Build a uniform contract-v2 batch result with additive v3 receipt fields."""
+    if results:
+        planner_calls = planner_calls or sum(int(step.get("planner_calls") or 0) for step in results)
+        image_bytes = image_bytes or sum(int(step.get("image_bytes") or 0) for step in results)
     if completed_prefix is None:
         completed_prefix = total_actions if ok else (failed_step if failed_step is not None else 0)
     if failed_step is not None and not ok:

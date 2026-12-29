@@ -233,6 +233,17 @@ async def test_native_client_timeout_mid_jpeg_disconnect_and_clean_restart():
         await client.capture(2, 1)
     assert client.proc is None
 
+    # Cancellation while close waits on another command must still reap the helper.
+    blocked_proc = _FakeProc()
+    client.proc = blocked_proc
+    async with client._lock:
+        task = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+    assert client.proc is None and blocked_proc.returncode == -15 and not blocked_proc.killed
+
     # Clean restart advances fence (retiring stale frame IDs)
     client.start = AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080})  # type: ignore[method-assign]
     gen_before = rt.fence.generation

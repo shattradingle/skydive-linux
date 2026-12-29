@@ -242,3 +242,99 @@ async def test_security_v2_negative_100_plus_http_ws_auth_origin_and_traversal_f
     audit_text = audit_log.read_text(encoding="utf-8") if audit_log.exists() else ""
     assert canary_token not in audit_text
     assert canary_token not in json.dumps(list(policy.audit_events))
+
+
+def _outbound_fixture(monkeypatch):
+    from seatbox.ax_tree import AXTreeDiffer
+    from seatbox.native_client import NativeWaylandClient
+
+    raw = _make_ui_frame_with_password()
+    frame = FrameMeta(1, 1, 1000, monotonic_ms(), 640, 360, 640, 360, 1, 1, "same", raw)
+    monkeypatch.setattr(NativeWaylandClient, "start", AsyncMock(return_value={}))
+    monkeypatch.setattr(NativeWaylandClient, "close", AsyncMock())
+    monkeypatch.setattr(NativeWaylandClient, "capture", AsyncMock(return_value=frame))
+    monkeypatch.setattr(AXTreeDiffer, "privacy_nodes", lambda _: [{"bounds": (120, 140, 220, 36)}])
+    return frame
+
+
+def _assert_masked(raw: bytes):
+    with Image.open(io.BytesIO(raw)) as im:
+        pixels = np.asarray(im)
+    assert pixels[149:169, 129:330].max() < 10
+    assert pixels[26:52, 26:210, 1].mean() > 200
+
+
+async def test_mcp_masks_snapshot_and_post_batch_without_include_ax(monkeypatch):
+    from seatbox.mcp_server import SeatboxMCPServer
+
+    frame = _outbound_fixture(monkeypatch)
+    original = frame.jpeg_bytes
+    srv = SeatboxMCPServer()
+    srv._ensure_started = AsyncMock()
+    for name, args in (("seatbox_snapshot", {}), ("seatbox_batch", {"actions": []})):
+        msg = await srv._call_tool(name, args)
+        _assert_masked(base64.b64decode(msg["content"][1]["data"]))
+    assert frame.jpeg_bytes is original
+    srv.executor.policy.allow_image_egress = False
+    for name, args in (("seatbox_snapshot", {}), ("seatbox_batch", {"actions": []}),
+                       ("seatbox_run_subtask", {"goal": "test"}), ("seatbox_locate", {"description": "test"})):
+        msg = await srv._call_tool(name, args)
+        assert len(msg["content"]) == 1
+        assert json.loads(msg["content"][0]["text"])["status"] == "blocked"
+
+
+def test_http_and_ws_return_only_masked_images(monkeypatch):
+    _outbound_fixture(monkeypatch)
+    with TestClient(create_app()) as client:
+        _assert_masked(client.get("/frame.jpg").content)
+        post = client.post("/batch", json={"actions": [], "snapshot_after": True})
+        _assert_masked(base64.b64decode(post.json()["frame"]["jpeg_b64"]))
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"op": "snapshot"})
+            _assert_masked(base64.b64decode(ws.receive_json()["jpeg_b64"]))
+
+
+def test_private_readback_never_serializes_otp_and_handles_invalid_bounds(monkeypatch):
+    from seatbox.privacy_mask import outbound_jpeg
+    from seatbox.runtime import build_runtime
+
+    rt = build_runtime()
+    frame = _outbound_fixture(monkeypatch)
+    marker = "example-sensitive-value"
+    snapshot = rt.ax.ingest_nodes([{
+        "native_key": "entry", "role": "entry", "name": "One-time code",
+        "states": ["editable"], "value": marker, "bounds": (0, 0, 0, 0),
+    }], disable_diff=True)
+    assert marker not in json.dumps(snapshot)
+    assert rt.ax.all_nodes()[0].raw_value is None
+    redacted, count = outbound_jpeg(rt, frame)
+    assert count == 1
+    assert np.asarray(Image.open(io.BytesIO(redacted))).max() < 10
+    rt.ax.ingest_nodes([], disable_diff=True)
+    frame.logical_diff_bbox = (120, 140, 220, 36)
+    redacted, count = outbound_jpeg(rt, frame)
+    assert count == 1 and np.asarray(Image.open(io.BytesIO(redacted))).max() < 10
+
+
+def test_truncated_privacy_walk_masks_every_pixel(monkeypatch):
+    from seatbox.ax_tree import AXTreeDiffer
+
+    monkeypatch.setattr(AXTreeDiffer, "snapshot_atspi", lambda *a, **kw: {"truncated": True})
+    assert AXTreeDiffer().privacy_nodes() == [{"protected": True, "bounds": None}]
+
+
+async def test_ring_protects_pixels_at_capture_even_after_the_field_disappears(monkeypatch):
+    from seatbox.ax_tree import AXTreeDiffer
+    from seatbox.server import DaemonState
+
+    original = _outbound_fixture(monkeypatch)
+    state = DaemonState()
+    await state.ring.start()
+    try:
+        cached = await state.ring.wait_for_change("before", timeout_ms=1000)
+        assert cached is not None
+        monkeypatch.setattr(AXTreeDiffer, "privacy_nodes", lambda _: [])
+        assert cached.jpeg_bytes != original.jpeg_bytes
+        _assert_masked(cached.jpeg_bytes)
+    finally:
+        await state.ring.stop()

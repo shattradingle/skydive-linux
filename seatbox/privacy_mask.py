@@ -9,16 +9,30 @@ Fast-path invariant:
 from __future__ import annotations
 
 import io
+import re
 from collections.abc import Iterable
 from typing import Any
 
-try:
-    from PIL import Image, ImageDraw
-except ImportError:
-    Image = None  # type: ignore[assignment]
-    ImageDraw = None  # type: ignore[assignment]
+from PIL import Image, ImageDraw
 
-_SENSITIVE_NAME_TOKENS: tuple[str, ...] = ("password", "passwd", "passcode", "2fa", "otp", "totp", "verification code")
+_SENSITIVE_FIELD = re.compile(
+    r"password|passwd|passcode|(?:^|[^a-z])(?:2fa|t?otp)(?:$|[^a-z])|verification[ _-]?code|one[ _-]?time[ _-]?code",
+    re.IGNORECASE,
+)
+
+
+def sensitive_name(name: str) -> bool:
+    return bool(_SENSITIVE_FIELD.search(name))
+
+
+def is_sensitive_node(node: Any) -> bool:
+    role = str(getattr(node, "role", "")).strip().lower()
+    states = {str(s).lower() for s in getattr(node, "states", ())}
+    name = str(getattr(node, "name", "")).strip().lower()
+    return bool(
+        getattr(node, "protected", False) or role == "password text" or states & {"protected", "secret"}
+        or sensitive_name(name)
+    )
 
 
 def extract_protected_rects(
@@ -29,15 +43,7 @@ def extract_protected_rects(
     """Collect logical (x, y, w, h) bounding boxes for password/protected/2FA fields."""
     rects: list[tuple[int, int, int, int]] = []
     for node in ax_nodes:
-        role = str(getattr(node, "role", "") or "").strip().lower()
-        states = {str(s).lower() for s in getattr(node, "states", [])}
-        name_l = str(getattr(node, "name", "") or "").strip().lower()
-        is_prot = (
-            role == "password text"
-            or "protected" in states
-            or any(tok in name_l for tok in _SENSITIVE_NAME_TOKENS)
-        )
-        if not is_prot:
+        if not is_sensitive_node(node):
             continue
         if not getattr(node, "bounds_valid", True):
             continue
@@ -79,7 +85,7 @@ def mask_jpeg_regions(
     Returns (possibly_masked_jpeg_bytes, masked_rect_count).
     Zero decode/encode overhead when `rects` is empty.
     """
-    if not rects or not jpeg_bytes or Image is None or ImageDraw is None:
+    if not rects or not jpeg_bytes:
         return jpeg_bytes, 0
 
     src_w = max(1, int(src_size[0]))
@@ -123,3 +129,35 @@ def mask_jpeg_regions(
     out = io.BytesIO()
     rgb.save(out, format="JPEG", quality=int(quality), subsampling=0)
     return out.getvalue(), masked
+
+
+def outbound_jpeg(runtime: Any, frame: Any, *, crop: tuple[int, int, int, int] | None = None) -> tuple[bytes, int]:
+    """Apply one image policy to MCP, HTTP, WebSocket, pointing and agent output.
+
+    Never modify the shared frame. Known protected controls with unreliable bounds
+    require masking the entire image. Unexposed controls cannot be inferred from AX.
+    """
+    policy = getattr(getattr(runtime, "executor", None), "policy", None)
+    if policy is not None and (not policy.allow_observe or not policy.allow_image_egress):
+        raise PermissionError("image_egress_disabled_by_policy")
+    ax = getattr(runtime, "ax", None)
+    if ax is None or not frame.jpeg_bytes or (policy and not policy.mask_protected_regions):
+        return frame.jpeg_bytes, 0
+    known = [{"bounds": n.bounds if n.bounds_valid else None} for n in ax.all_nodes() if is_sensitive_node(n)]
+    if hasattr(ax, "privacy_nodes"):
+        known.extend(ax.privacy_nodes())
+    if not known:
+        return frame.jpeg_bytes, 0
+    client = runtime.client
+    ox = int(getattr(client, "logical_x", 0))
+    oy = int(getattr(client, "logical_y", 0))
+    size = (frame.src_width, frame.src_height)
+    region = getattr(frame, "logical_diff_bbox", None) or crop
+    rects = set()
+    for node in known:
+        if not node.get("bounds"):
+            rects = {region or (0, 0, *size)}
+            break
+        x, y, w, h = node["bounds"]
+        rects.add((x - ox, y - oy, w, h))
+    return mask_jpeg_regions(frame.jpeg_bytes, sorted(rects), src_size=size, crop_bbox=region)

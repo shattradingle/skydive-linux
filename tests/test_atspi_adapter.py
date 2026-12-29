@@ -205,7 +205,19 @@ def _build_mock_ax() -> tuple[AXTreeDiffer, dict[str, _MockNode]]:
 
 
 @pytest.mark.asyncio
-async def test_atspi_adapter_all_primitives_verified_zero_pixels():
+async def test_truncated_readback_never_verifies_a_matching_prefix(monkeypatch):
+    ax, _ = _build_mock_ax()
+    monkeypatch.setattr(ax, "read_editable_value", lambda **kwargs: SimpleNamespace(
+        status="ok", value="prefix", truncated=True, char_count=10,
+    ))
+    adapter = AtspiSemanticAdapter(ax=ax)
+    for kind in ("read_value", "set_value"):
+        result = await adapter.execute({"type": kind, "target": "Username", "value": "prefix"}, ActionContext())
+        assert not result["ok"] and result["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_atspi_adapter_distinguishes_dispatch_from_readback():
     ax, nodes = _build_mock_ax()
     adapter = AtspiSemanticAdapter(ax=ax)
     router = ActionRouter([adapter])
@@ -243,7 +255,7 @@ async def test_atspi_adapter_all_primitives_verified_zero_pixels():
 
     # 5. activate + grab_focus
     r_act = await router.execute({"type": "activate", "target": "Apply"}, ctx)
-    assert r_act["ok"] is True and r_act["status"] == "verified" and nodes["btn"].action_count == 1
+    assert r_act["ok"] is True and r_act["status"] == "completed_unverified" and not r_act["verified"] and nodes["btn"].action_count == 1
 
     r_foc = await router.execute({"type": "grab_focus", "target": "Username"}, ctx)
     assert r_foc["ok"] is True and r_foc["status"] == "verified" and "focused" in nodes["entry"].states
@@ -455,7 +467,8 @@ asyncio.run(main())
         out = json.loads(dr.stdout.strip().splitlines()[-1])
         for key in ("entry", "chk", "chk_idem", "sel", "num", "btn"):
             assert out[key]["ok"] is True, f"Live GTK4 {key} failed: {out[key]}"
-            assert out[key]["status"] == "verified", f"Live GTK4 {key} not verified: {out[key]}"
+            expected = "completed_unverified" if key == "btn" else "verified"
+            assert out[key]["status"] == expected, out[key]
             assert out[key]["planner_calls"] == 0 and out[key]["image_bytes"] == 0
         assert out["chk_idem"]["evidence"]["already_satisfied"] is True
         # GTK4 CheckButton exposes 0 AT-SPI actions -> truthfully returns unsupported for router fallthrough
@@ -482,3 +495,25 @@ asyncio.run(main())
                 app_proc.kill()
         mgr.stop("atspi-gtk4")
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def test_public_batch_select_numeric_focus_and_read_value():
+    from seatbox.executor import DesktopExecutor
+
+    ax, nodes = _build_mock_ax()
+    client = SimpleNamespace(width=800, height=600, hypr=SimpleNamespace(available=False))
+    executor = DesktopExecutor(client, ax=ax)
+    result = await executor.execute_batch([
+        {"type": "select_option", "target": "Environment", "option": "Beta"},
+        {"type": "set_numeric", "target": "Volume", "value": 72.5},
+        {"type": "grab_focus", "target": "Username"},
+        {"type": "read_value", "target": "Username"},
+    ])
+    assert result["verified"], result
+    assert all(r["route"] == "atspi_direct" for r in result["results"])
+    assert result["results"][-1]["evidence"]["value"] == "old"
+    assert nodes["listbox"].selected_indices == {1}
+    assert nodes["slider"].value_range[-1] == 72.5
+    assert "focused" in nodes["entry"].states
+    denied = await executor.execute({"type": "read_value", "target": "SecretPass"})
+    assert denied["status"] == "protected" and "value" not in denied["evidence"]

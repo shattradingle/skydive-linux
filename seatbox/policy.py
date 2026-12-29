@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .predicates import normalize_predicate_name, validate_predicate_spec, validate_readonly_path
+
 _SENSITIVE_KEYS: frozenset[str] = frozenset({
     "text",
     "value",
@@ -27,9 +29,17 @@ _INPUT_ACTIONS: frozenset[str] = frozenset({
     "move", "click", "double_click", "right_click", "middle_click",
     "drag", "scroll", "text", "paste", "text_append", "press", "key",
     "hotkey", "hold", "release", "set_value", "activate", "ensure_checked",
+    "scroll_until", "switch_workspace", "focus_window", "select_option", "set_numeric",
+    "grab_focus", "navigate", "set_input_files", "terminal_run",
 })
-_CLIPBOARD_ACTIONS: frozenset[str] = frozenset({"clipboard_read", "paste"})
-_LAUNCH_ACTIONS: frozenset[str] = frozenset({"launch"})
+_CLIPBOARD_ACTIONS = frozenset({"clipboard_read", "paste", "terminal_run"})
+_LAUNCH_ACTIONS = frozenset({"launch", "terminal_run"})
+_OBSERVE_ACTIONS = frozenset({
+    "inspect", "clipboard_read", "wait_until", "scroll_until", "locate", "read_value",
+    "focus_window", "switch_workspace",
+    "set_value", "activate", "ensure_checked", "select_option", "set_numeric",
+    "grab_focus", "navigate", "set_input_files", "terminal_run",
+})
 
 
 @dataclass
@@ -40,6 +50,8 @@ class SecurityPolicy:
     allow_input: bool = True
     allow_clipboard: bool = True
     allow_launch: bool = False
+    allow_seat_browser: bool = False
+    allowed_file_roots: tuple[str | Path, ...] = ()
     allow_image_egress: bool = True
     allowed_api_hosts: tuple[str, ...] | None = None
     allowed_apps: tuple[str, ...] | None = None
@@ -68,9 +80,16 @@ class SecurityPolicy:
 
     def check_domain(self, url: str) -> tuple[bool, str]:
         """Validate a browser navigation URL against `allowed_domains` when configured."""
-        parsed = urlparse(str(url or "").strip())
+        raw = str(url or "").strip()
+        try:
+            parsed = urlparse(raw)
+            _ = parsed.port
+        except ValueError:
+            return False, "invalid_navigation_url"
+        if "\\" in raw or parsed.username is not None or any(ord(c) < 32 for c in raw):
+            return False, "invalid_navigation_url"
         scheme = parsed.scheme.lower()
-        if scheme == "about":
+        if raw == "about:blank":
             return True, ""
         if scheme not in ("http", "https") or not parsed.hostname:
             reason = f"disallowed_navigation_scheme:{scheme or 'none'}"
@@ -102,13 +121,79 @@ class SecurityPolicy:
         return False, reason
 
     def check_action(self, kind: str) -> tuple[bool, str]:
-        k = kind.lower()
+        k = kind.strip().lower()
+        if k in _OBSERVE_ACTIONS and not self.allow_observe:
+            return False, "observation_disabled_by_policy"
         if k in _LAUNCH_ACTIONS and not self.allow_launch:
             return False, "launch_disabled_by_policy"
         if k in _CLIPBOARD_ACTIONS and not self.allow_clipboard:
             return False, "clipboard_disabled_by_policy"
         if k in _INPUT_ACTIONS and not self.allow_input:
             return False, "input_disabled_by_policy"
+        return True, ""
+
+    def _check_predicate(self, name: str, spec: dict[str, Any]) -> tuple[bool, str]:
+        if "cdp_url" in spec:
+            return False, "cdp_url_is_server_configured"
+        pred = normalize_predicate_name(name)
+        if pred.startswith("file_"):
+            ok, _, reason = validate_readonly_path(spec.get("path"), self.allowed_file_roots)
+            return ok, reason
+        if pred == "clipboard_contains" and not self.allow_clipboard:
+            return False, "clipboard_disabled_by_policy"
+        if pred in ("all_of", "any_of"):
+            for child in spec["predicates"]:
+                ok, reason = self._check_predicate(child["predicate"], child)
+                if not ok:
+                    return False, reason
+        return True, ""
+
+    def check_command(self, cmd: dict[str, Any], *, isolated: bool = False) -> tuple[bool, str]:
+        """Authorize an entire action, including nested reads, before any side effect."""
+        kind = str(cmd.get("type") or "").strip().lower()
+        for key in ("allowed_roots", "allow_protected", "cdp_url", "pointing_url", "api_base"):
+            if key in cmd:
+                return False, f"{key}_is_server_configured"
+        if kind == "launch" and isolated:
+            if not (self.allow_seat_browser or self.allow_launch):
+                return False, "launch_disabled_by_policy"
+            if cmd.get("app") != "chromium" or "command" in cmd:
+                return False, "isolated_launch_requires_chromium"
+            ok, reason = self.check_app("chromium")
+            if not ok:
+                return ok, reason
+            return self.check_domain(cmd.get("url", "about:blank"))
+        ok, reason = self.check_action(kind)
+        if not ok:
+            return ok, reason
+        if cmd.get("instant_paste") and not self.allow_clipboard:
+            return False, "clipboard_disabled_by_policy"
+        if kind == "locate" or cmd.get("visual_target"):
+            if not self.allow_observe or not self.allow_image_egress:
+                return False, "image_egress_disabled_by_policy"
+            if "url" in cmd:
+                return False, "pointing_url_is_server_configured"
+        if kind == "navigate":
+            return self.check_domain(cmd.get("url", ""))
+        if kind == "terminal_run" and cmd.get("marker_file"):
+            ok, _, reason = validate_readonly_path(cmd["marker_file"], self.allowed_file_roots)
+            if not ok:
+                return False, reason
+        if kind == "set_input_files":
+            files = cmd.get("files", cmd.get("path"))
+            for file in files if isinstance(files, list) else [files]:
+                ok, reason = self.check_upload_file(file)
+                if not ok:
+                    return ok, reason
+        for field_name in ("predicate", "expect_predicate"):
+            if cmd.get(field_name):
+                name = cmd[field_name]
+                ok, reason = validate_predicate_spec(name, cmd)
+                if not ok:
+                    return False, reason
+                ok, reason = self._check_predicate(name, cmd)
+                if not ok:
+                    return False, reason
         return True, ""
 
     def check_seat_app(self, argv: list[str], *, allowlist: tuple[str, ...] | None = None) -> tuple[bool, str]:
@@ -146,10 +231,13 @@ class SecurityPolicy:
         allowed_roots: tuple[str | Path, ...] | None = None,
     ) -> tuple[bool, str]:
         """Validate a local file path for browser file-input attachment; refuse sensitive host files."""
-        raw = str(file_path or "").strip()
-        if not raw or "\x00" in raw:
+        raw = str(file_path or "")
+        if not raw or raw != raw.strip() or "\x00" in raw:
             return False, "invalid_upload_path"
-        resolved = Path(raw).expanduser().resolve()
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False, "invalid_upload_path"
         home = Path.home().resolve()
         forbidden_files = {
             Path("/etc/passwd").resolve(),
@@ -177,22 +265,16 @@ class SecurityPolicy:
                 return False, f"sensitive_path_blocked:{resolved}"
             except ValueError:
                 continue
+        constraints = [roots for roots in (self.allowed_upload_dirs, allowed_roots) if roots is not None]
+        if not constraints or not all(
+            any(resolved.is_relative_to(Path(root).expanduser().resolve()) for root in roots)
+            for roots in constraints
+        ):
+            reason = "upload_outside_allowed_workspace"
+            self.record_audit_event("upload_denied", {"reason": reason})
+            return False, reason
         if not resolved.is_file():
-            return False, f"upload_file_not_found:{resolved}"
-        eff_allowed = allowed_roots if allowed_roots is not None else self.allowed_upload_dirs
-        if eff_allowed:
-            in_allowed = False
-            for aroot in eff_allowed:
-                try:
-                    resolved.relative_to(Path(aroot).expanduser().resolve())
-                    in_allowed = True
-                    break
-                except ValueError:
-                    continue
-            if not in_allowed:
-                reason = f"upload_outside_allowed_workspace:{resolved}"
-                self.record_audit_event("upload_denied", {"reason": reason})
-                return False, reason
+            return False, "upload_file_not_found"
         return True, ""
 
 
@@ -234,15 +316,14 @@ def resolve_api_key(api_base: str, explicit_key: str = "") -> str:
     """Bind environment-derived API keys ONLY to their matching provider endpoints."""
     if explicit_key:
         return explicit_key
-    host = (urlparse(api_base).hostname or "").lower()
-    env_base = os.environ.get("SEATBOX_API_BASE", "").strip()
-    env_host = (urlparse(env_base).hostname or "").lower() if env_base else ""
-
-    if env_host and host == env_host and os.environ.get("SEATBOX_API_KEY"):
+    parsed = urlparse(api_base)
+    host = (parsed.hostname or "").lower()
+    env_base = os.environ.get("SEATBOX_API_BASE", "").strip() or "http://127.0.0.1:8795/v1"
+    if api_base.rstrip("/") == env_base.rstrip("/") and os.environ.get("SEATBOX_API_KEY"):
         return os.environ["SEATBOX_API_KEY"]
-    if is_loopback_host(host) and os.environ.get("SEATBOX_API_KEY"):
-        return os.environ["SEATBOX_API_KEY"]
-    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+    if parsed.scheme != "https" or parsed.username is not None or parsed.port not in (None, 443):
+        return "local"
+    if host == "openrouter.ai":
         return os.environ.get("OPENROUTER_API_KEY") or "local"
     if host == "api.openai.com":
         return os.environ.get("OPENAI_API_KEY") or "local"
@@ -250,13 +331,18 @@ def resolve_api_key(api_base: str, explicit_key: str = "") -> str:
 
 
 def validate_api_endpoint(api_base: str, allowed_hosts: tuple[str, ...] | None = None) -> tuple[bool, str]:
-    parsed = urlparse(api_base)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False, f"invalid_api_base:{api_base}"
+    try:
+        parsed = urlparse(api_base)
+        _ = parsed.port
+    except ValueError:
+        return False, "invalid_api_base"
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.query or parsed.fragment or "\\" in api_base or any(ord(c) < 33 for c in api_base)):
+        return False, "invalid_api_base"
     host = parsed.hostname.lower()
     if allowed_hosts is not None:
         allowed = {h.lower() for h in allowed_hosts}
-        if host not in allowed and not is_loopback_host(host):
+        if host not in allowed:
             return False, f"disallowed_api_host:{host}"
     return True, ""
 

@@ -17,11 +17,14 @@ from typing import Any
 import httpx
 
 from ..pointing import (
+    DEFAULT_POINTING_URL,
     PointingResult,
     locate_target_checked,
     locate_target_ocr,
     remap_crop_point,
 )
+from ..policy import validate_api_endpoint
+from ..privacy_mask import outbound_jpeg
 from ..router import ActionContext
 
 
@@ -148,7 +151,7 @@ class VisionPointingAdapter:
             )
         dw = int(getattr(client, "width", 0) or getattr(frame, "src_width", 1920) or 1920)
         dh = int(getattr(client, "height", 0) or getattr(frame, "src_height", 1080) or 1080)
-        return frame.jpeg_bytes, (dw, dh)
+        return outbound_jpeg(runtime, frame, crop=crop_rect)[0], (dw, dh)
 
     async def locate(
         self,
@@ -177,19 +180,31 @@ class VisionPointingAdapter:
         dh = int(getattr(client, "height", 1080) or 1080)
         eff_crop = crop_rect if crop_rect is not None else resolve_window_crop(window, (dw, dh))
 
-        jpeg, display_size = await self._capture_for_crop(runtime, eff_crop, quality=92)
-        total_image_bytes = len(jpeg)
-        planner_calls = 0
-
         eff_provider = (provider or self.provider or "auto").strip().lower()
         eff_url = url or self.url or os.environ.get("SEATBOX_POINTING_URL", "").strip() or None
         eff_model = model or self.model or os.environ.get("SEATBOX_POINTING_MODEL", "").strip() or None
+        use_vlm = eff_provider == "vlm" or (eff_provider == "auto" and (eff_url or self.http_client is not None))
+        if use_vlm:
+            eff_url = eff_url or DEFAULT_POINTING_URL
+            policy = getattr(getattr(runtime, "executor", None), "policy", None)
+            endpoints = [eff_url]
+            if corroborate and self.corroborate_url:
+                endpoints.append(self.corroborate_url)
+            for endpoint in endpoints:
+                ok, reason = validate_api_endpoint(endpoint, getattr(policy, "allowed_api_hosts", None))
+                if not ok:
+                    return {"ok": False, "status": "blocked", "reason": reason, "error": reason,
+                            "point": None, "screen_point": None, "image_bytes": 0, "planner_calls": 0}
+
+        jpeg, display_size = await self._capture_for_crop(runtime, eff_crop, quality=92)
+        total_image_bytes = len(jpeg)
+        planner_calls = 0
         ax_obj = getattr(runtime, "ax", None) if use_ax else None
 
         res: PointingResult
         if eff_provider == "local_ocr":
             res = locate_target_ocr(jpeg, desc, crop_rect=eff_crop, display_size=display_size)
-        elif eff_provider == "vlm" or (eff_provider == "auto" and (eff_url is not None or self.http_client is not None)):
+        elif use_vlm:
             planner_calls += 1
             res = await locate_target_checked(
                 jpeg,
@@ -310,7 +325,7 @@ class VisionPointingAdapter:
             crop_rect=crop_rect,
             corroborate=corroborate,
             provider=intent.get("provider"),
-            url=intent.get("url"),
+            url=self.url,
             model=intent.get("model"),
             use_ax=bool(intent.get("use_ax", False)),
         )
@@ -354,7 +369,7 @@ class VisionPointingAdapter:
 
         return {
             "ok": True,
-            "status": "verified" if loc["corroborated"] else "completed_unverified",
+            "status": "completed_unverified",
             "evidence": {
                 "source": loc["source"],
                 "point": loc["point"],

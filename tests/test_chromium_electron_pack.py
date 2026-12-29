@@ -345,3 +345,23 @@ async def test_chromium_electron_negative_sensitive_upload_and_slow_paste(tmp_pa
     )
     assert res_short["ok"] is False and res_short["status"] == "unverified"
     await asyncio.sleep(0.22)  # let background task finish cleanly
+
+
+async def test_delayed_paste_preserves_a_concurrent_clipboard_change():
+    clipboard = {"value": "old"}
+    field = {"value": ""}
+
+    def set_clip(text):
+        clipboard["value"] = text
+        return True
+
+    def paste():
+        field["value"] = clipboard["value"]
+        clipboard["value"] = "copied while the application processed paste"
+
+    receipt = await ElectronHybridHelper().paste_with_adaptive_settle(
+        "new", set_clipboard=set_clip, get_clipboard=lambda: clipboard["value"],
+        send_paste=paste, read_field=lambda: field["value"],
+    )
+    assert receipt["ok"] and field["value"] == "new"
+    assert clipboard["value"].startswith("copied while")

@@ -2,26 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-import urllib.request
 from typing import Any, Callable
 
-from ..router import ActionContext, FALLTHROUGH_STATUSES
+from ..router import ActionContext, ActionRouter
 from ..timing import monotonic_ms
 from .atspi_adapter import AtspiSemanticAdapter
-from .browser_cdp import BrowserCdpAdapter, validate_cdp_url
-
-
-def probe_cdp_port(cdp_url: str, *, timeout_s: float = 0.4) -> bool:
-    """Quick loopback HTTP probe to check whether an Electron/Chromium CDP debug port is active."""
-    ok, _ = validate_cdp_url(cdp_url)
-    if not ok:
-        return False
-    base = cdp_url.strip().rstrip("/")
-    try:
-        with urllib.request.urlopen(f"{base}/json/version", timeout=timeout_s) as resp:
-            return resp.status == 200
-    except (OSError, ValueError):
-        return False
+from .browser_cdp import BrowserCdpAdapter
 
 
 class ElectronHybridHelper:
@@ -41,21 +27,13 @@ class ElectronHybridHelper:
         self.paste_poll_ms = float(paste_poll_ms)
 
     async def execute(self, intent: dict[str, Any], ctx: ActionContext) -> dict[str, Any]:
-        """Try loopback CDP first if alive; otherwise fall back to active-window scoped AT-SPI2."""
-        cdp_url = str(intent.get("cdp_url") or ctx.cdp_url or "").strip()
-        if cdp_url and probe_cdp_port(cdp_url):
-            res = await self.cdp.execute(intent, ctx)
-            status = str(res.get("status") or "").lower()
-            if res.get("ok") or status not in FALLTHROUGH_STATUSES:
-                res.setdefault("evidence", {})
-                res["evidence"]["electron_route"] = "cdp"
-                return res
-
-        # CDP unavailable or target absent in DOM -> fall back to active-window scoped AT-SPI2
-        res_ax = await self.atspi.execute(intent, ctx)
-        res_ax.setdefault("evidence", {})
-        res_ax["evidence"]["electron_route"] = "atspi_fallback"
-        return res_ax
+        """Apply the same scoping, stop conditions and policy as the main router."""
+        router = ActionRouter([self.cdp, self.atspi], mode="semantic_only")
+        result = await router.execute(intent, ctx)
+        route = {"browser_cdp": "cdp", "atspi_direct": "atspi_fallback"}.get(result["route"])
+        if route:
+            result["evidence"]["electron_route"] = route
+        return result
 
     async def paste_with_adaptive_settle(
         self,
@@ -118,5 +96,5 @@ class ElectronHybridHelper:
             }
         finally:
             # Restore prior clipboard ONLY AFTER target readback confirmed (or budget exhausted)
-            if prev_clip is not None:
+            if prev_clip is not None and get_clipboard() == text:
                 set_clipboard(prev_clip)

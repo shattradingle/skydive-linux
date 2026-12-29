@@ -37,7 +37,15 @@ CDP_SUPPORTED_INTENTS: frozenset[str] = frozenset({
 _ALLOWED_CDP_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss"})
 _ALLOWED_NAV_SCHEMES: frozenset[str] = frozenset({"http", "https", "about"})
 
+_PROTECTED_JS = r"""(el) => {
+  const labels = Array.from(el.labels || [], n => n.textContent || '');
+  const hints = [el.type, el.autocomplete, el.name, el.id, el.placeholder,
+                 el.getAttribute('aria-label'), ...labels].join(' ');
+  return /password|passwd|passcode|(?:^|[^a-z])(?:2fa|t?otp)(?:$|[^a-z])|verification[ _-]?code|one[ _-]?time[ _-]?code/i.test(hints);
+}"""
+
 _DOM_SNAPSHOT_JS = r"""(opts) => {
+  const protectedField = """ + _PROTECTED_JS + r""";
   const maxElements = Math.max(1, opts.maxElements || 120);
   const includeHidden = !!opts.includeHidden;
   const elements = [];
@@ -114,7 +122,7 @@ _DOM_SNAPSHOT_JS = r"""(opts) => {
       if (isInteractive(el) && isVisible(el)) {
         const tag = el.tagName.toLowerCase();
         const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-        const isProtected = (tag === 'input' && inputType === 'password') || (el.getAttribute('autocomplete') || '').toLowerCase().includes('password');
+        const isProtected = protectedField(el);
         const entry = {
           dom_id: nextId++,
           tag,
@@ -215,18 +223,17 @@ class BrowserCdpAdapter:
                 self._pw = None
 
     def _resolve_cdp_url(self, intent: dict[str, Any], ctx: ActionContext) -> str:
-        url = intent.get("cdp_url") or ctx.cdp_url or self.default_cdp_url or ""
-        if url:
-            return str(url).strip()
-        seat = getattr(ctx.runtime, "seat", None) if ctx.runtime is not None else None
-        port = getattr(seat, "cdp_port", 0) if seat is not None else 0
-        if port:
-            return f"http://127.0.0.1:{int(port)}"
-        return ""
+        seat = getattr(ctx.runtime, "seat", None)
+        if seat is not None:
+            port = getattr(seat, "cdp_port", None)
+            return f"http://127.0.0.1:{int(port)}" if port else ""
+        return str(ctx.cdp_url or self.default_cdp_url or "").strip()
 
     def supports(self, intent: dict[str, Any], ctx: ActionContext) -> bool:
         kind = str(intent.get("type") or "").strip().lower()
         if kind not in CDP_SUPPORTED_INTENTS:
+            return False
+        if intent.get("element_id") is not None or intent.get("app") or ctx.app_filter:
             return False
         # Do not intercept pure pixel/canvas visual_target intents that carry no DOM selector/target
         if intent.get("visual_target") and not (intent.get("selector") or intent.get("target") or intent.get("name")):
@@ -288,6 +295,23 @@ class BrowserCdpAdapter:
                 return pages[page_index], ""
             return None, f"page_index_out_of_range:{page_index}"
         return pages[0], ""
+
+    async def predicate_state(self, cdp_url: str, predicate: str, spec: dict[str, Any]) -> dict[str, Any]:
+        """Check the live page. A compact DOM snapshot cannot establish absence."""
+        page, _ = await self._pick_page(cdp_url, page_index=spec.get("page_index"), url_contains=spec.get("url_contains"))
+        if page is None:
+            return {"ok": False}
+        if predicate in ("dom_selector_present", "dom_selector_absent"):
+            selector = (spec.get("selector") or spec.get("target") or spec.get("name")).strip()
+            locator = page.locator(selector)
+            if spec.get("predicate") == "selector_visible" or spec.get("expect_predicate") == "selector_visible":
+                locator = locator.filter(visible=True)
+            return {"selectors": {selector: await locator.count() > 0}}
+        if predicate == "dom_text_contains":
+            needle = spec.get("text", spec.get("value"))
+            found = await page.evaluate("s => document.body?.innerText.includes(s) ?? false", needle)
+            return {"text": needle if found else ""}
+        return {"url": page.url}
 
     async def snapshot_dom(
         self,
@@ -491,14 +515,18 @@ class BrowserCdpAdapter:
             """el => {
               const tag = (el.tagName || '').toLowerCase();
               const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-              const isProtected = (tag === 'input' && inputType === 'password')
-                || (el.getAttribute('autocomplete') || '').toLowerCase().includes('password');
+              const isProtected = (""" + _PROTECTED_JS + """)(el);
               const disabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true';
               return { tag, inputType, isProtected, disabled };
             }"""
         )
 
     async def execute(self, intent: dict[str, Any], ctx: ActionContext) -> dict[str, Any]:
+        if any(key in intent for key in ("cdp_url", "allowed_roots", "allow_protected")):
+            return {"ok": False, "status": "blocked", "error": "policy_denied:client_override"}
+        allowed, reason = self.policy.check_action(str(intent.get("type") or ""))
+        if not allowed:
+            return {"ok": False, "status": "blocked", "error": f"policy_denied:{reason}"}
         cdp_url = self._resolve_cdp_url(intent, ctx)
         if not cdp_url:
             return {"ok": False, "status": "unsupported", "error": "no_cdp_url", "planner_calls": 0, "image_bytes": 0}
@@ -528,10 +556,12 @@ class BrowserCdpAdapter:
             file_list = [raw_files] if isinstance(raw_files, (str, Path)) else list(raw_files or [])
             if not file_list:
                 return {"ok": False, "status": "failed", "error": "set_input_files_requires_files", "planner_calls": 0, "image_bytes": 0}
-            allowed_roots = intent.get("allowed_roots") or self.allowed_upload_roots
             resolved_paths: list[str] = []
             for fp in file_list:
-                ok_f, err_f = self.policy.check_upload_file(fp, allowed_roots=allowed_roots)
+                if str(fp) != str(fp).strip():
+                    return {"ok": False, "status": "blocked", "error": "invalid_upload_path"}
+                resolved = Path(fp).expanduser().resolve()
+                ok_f, err_f = self.policy.check_upload_file(resolved, allowed_roots=self.allowed_upload_roots)
                 if not ok_f:
                     return {
                         "ok": False,
@@ -541,7 +571,7 @@ class BrowserCdpAdapter:
                         "planner_calls": 0,
                         "image_bytes": 0,
                     }
-                resolved_paths.append(str(Path(str(fp)).expanduser().resolve()))
+                resolved_paths.append(str(resolved))
 
             loc, lstat, lerr, count = await self._resolve_unique_locator(page, intent, kind=kind)
             if loc is None:
@@ -622,7 +652,7 @@ class BrowserCdpAdapter:
 
         if kind == "set_value":
             val = str(intent.get("value", ""))
-            if meta.get("isProtected") and not bool(intent.get("allow_protected", False)):
+            if meta.get("isProtected"):
                 return {
                     "ok": False,
                     "status": "protected",
@@ -632,18 +662,6 @@ class BrowserCdpAdapter:
                     "image_bytes": 0,
                 }
             await loc.fill(val, timeout=timeout_ms)
-            if meta.get("isProtected"):
-                # Non-logged protected mode: verify exact length inside page without returning secret over CDP
-                actual_len = int(await loc.evaluate("el => String(el.value || '').length"))
-                matched = actual_len == len(val)
-                return {
-                    "ok": matched,
-                    "status": "verified" if matched else "failed",
-                    "evidence": {"exact_value_match": matched, "protected": True, "char_count": actual_len},
-                    "error": "" if matched else "protected_length_mismatch",
-                    "planner_calls": 0,
-                    "image_bytes": 0,
-                }
             actual = await loc.input_value(timeout=timeout_ms)
             used_controlled_dispatch = False
             if actual != val or bool(intent.get("dispatch_events", False)):
@@ -678,11 +696,32 @@ class BrowserCdpAdapter:
             }
 
         if kind == "activate":
-            await loc.click(timeout=timeout_ms)
+            # Successful dispatch alone cannot prove that the intended element got the click.
+            # Keep the observer off the DOM so page re-renders cannot copy its state.
+            observer = await loc.evaluate_handle("""element => {
+                let seen = false;
+                const receive = event => { if (event.isTrusted) seen = true; };
+                element.addEventListener("click", receive, true);
+                return {
+                    seen: () => seen,
+                    close: () => element.removeEventListener("click", receive, true)
+                };
+            }""", timeout=timeout_ms)
+            observed = False
+            try:
+                await loc.click(timeout=timeout_ms)
+                # A navigation can destroy this execution context before readback.
+                with contextlib.suppress(Exception):
+                    observed = await observer.evaluate("o => o.seen()")
+            finally:
+                with contextlib.suppress(Exception):
+                    await observer.evaluate("o => o.close()")
+                with contextlib.suppress(Exception):
+                    await observer.dispose()
             return {
                 "ok": True,
-                "status": "verified",
-                "evidence": {"activated": True, "tag": meta.get("tag", "")},
+                "status": "verified" if observed and not intent.get("expect_predicate") else "completed_unverified",
+                "evidence": {"activated": True, "click_observed": observed, "tag": meta.get("tag", "")},
                 "planner_calls": 0,
                 "image_bytes": 0,
             }

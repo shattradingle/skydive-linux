@@ -134,8 +134,8 @@ async def test_locate_target_checked_structured_and_two_stage_and_crop_remap():
 
 
 @pytest.mark.asyncio
-async def test_400_held_out_present_and_negative_cases_zero_false_clicks():
-    """200 present + 200 absent/ambiguous held-out evaluation verifying >=95% present and 0 wrong/negative clicks."""
+async def test_mocked_pointing_response_parsing_and_abstention():
+    """Exercise parser and abstention logic on 400 synthetic replies. No model accuracy is measured."""
     rng = random.Random(777)
     present_hits = 0
     wrong_clicks = 0
@@ -183,7 +183,7 @@ async def test_400_held_out_present_and_negative_cases_zero_false_clicks():
             else:
                 parse_errors += 1
 
-    assert present_hits / 200.0 >= 0.95
+    assert present_hits == 200
     assert wrong_clicks == 0
     assert negative_clicks == 0
     assert abstentions > 0 and parse_errors > 0

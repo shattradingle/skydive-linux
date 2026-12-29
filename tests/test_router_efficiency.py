@@ -347,7 +347,7 @@ async def test_mixed_router_actions_match_application_state():
                 {"type": "activate", "visual_target": "Pulse", "crop_rect": [0, 0, 640, 360]},
                 ctx_canvas,
             )
-            assert rec["ok"] is True and rec["status"] == "verified", f"canvas step {step}: {rec}"
+            assert rec["ok"] is True and not rec["verified"] and rec["status"] == "completed_unverified", f"canvas step {step}: {rec}"
             assert rec["route"] == "visual_tracked", f"canvas step {step} routed to {rec['route']}: {rec['attempts']}"
             if step > 0:
                 assert rec["evidence"].get("cache_hit") is True

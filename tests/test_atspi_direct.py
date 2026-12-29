@@ -209,6 +209,29 @@ async def test_direct_path_refuses_protected_disabled_and_ambiguous_with_zero_fa
 
 
 @pytest.mark.asyncio
+async def test_lost_ax_worker_does_not_repeat_a_possible_mutation():
+    client = _CountingClient()
+    ax = AXTreeDiffer()
+    ax.set_exact_reader(lambda **kwargs: ReadbackResult(
+        status="ok", value="old", char_count=3, focused=True, editable=True, role="entry", name="Query",
+    ))
+    ax.set_editable_writer(lambda **kwargs: SemanticActionResult(
+        status="failed", ok=False, route="atspi_editable_text", error="worker_lost",
+    ))
+    ax.set_action_invoker(lambda **kwargs: SemanticActionResult(
+        status="failed", ok=False, route="atspi_action", error="worker_lost",
+    ))
+    ax.set_snapshot_provider(lambda **kwargs: ax.ingest_nodes([{"native_key": "btn", "role": "push button", "name": "Send",
+                         "states": ["sensitive"], "bounds": (20, 30, 80, 30)}], disable_diff=True))
+    ex = DesktopExecutor(client, fence=FrameSubmissionFence(), guard=InputGuard(enabled=False), ax=ax)
+    for cmd in ({"type": "set_value", "target": "Query", "value": "new"},
+                {"type": "activate", "target": "Send", "prefer_semantic": True}):
+        result = await ex.execute(cmd)
+        assert not result["ok"] and result["error"] == "worker_lost"
+    assert client.click_events == client.clip_writes == client.key_events == 0
+
+
+@pytest.mark.asyncio
 async def test_fallback_to_keyboard_paste_when_editable_text_unsupported():
     client = _CountingClient()
     ax = AXTreeDiffer()
@@ -246,6 +269,13 @@ async def test_fallback_to_keyboard_paste_when_editable_text_unsupported():
     assert res["status"] == "verified"
     assert res["route"] == "keyboard_paste"
     assert store["val"] == "café 東京"
+
+    # A failed delivery must leave the existing field and selection untouched.
+    client.clipboard_set = lambda _: False
+    before = client.key_events
+    rejected = await ex.execute({"type": "set_value", "target": "Box", "value": "新しい"})
+    assert not rejected["ok"] and rejected["error"] == "clipboard_unavailable"
+    assert client.key_events == before and store["val"] == "café 東京"
 
 
 @pytest.mark.integration

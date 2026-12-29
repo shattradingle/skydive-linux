@@ -16,10 +16,12 @@ changing the framebuffer every 16 ms NEVER falsely satisfy a semantic predicate.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -77,28 +79,22 @@ def normalize_predicate_name(name: str) -> str:
     return PREDICATE_ALIASES.get(clean, clean)
 
 
-def _validate_readonly_path(raw_path: Any, allowed_roots: tuple[Path, ...] | None = None) -> tuple[bool, Path | None, str]:
+def validate_readonly_path(raw_path: Any, allowed_roots: tuple[str | Path, ...] | None = None) -> tuple[bool, Path | None, str]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return False, None, "file predicate requires non-empty string 'path'"
     if "\x00" in raw_path:
         return False, None, "file predicate path contains NUL byte"
-    # Reject obvious shell-injection attempts or relative traversal escapes
-    p = Path(raw_path).expanduser()
+    # Validation is syntactic. Only a trusted evaluation context may grant read access.
+    if allowed_roots is None:
+        return True, None, ""
+    if not allowed_roots:
+        return False, None, "file_path_outside_allowed_roots"
     try:
-        resolved = p.resolve(strict=False)
-    except OSError as exc:
-        return False, None, f"invalid_file_path:{exc}"
-    if allowed_roots:
-        ok_root = False
-        for root in allowed_roots:
-            try:
-                resolved.relative_to(root.resolve(strict=False))
-                ok_root = True
-                break
-            except ValueError:
-                continue
-        if not ok_root:
+        resolved = Path(raw_path).expanduser().resolve()
+        if not any(resolved.is_relative_to(Path(root).expanduser().resolve()) for root in allowed_roots):
             return False, None, "file_path_outside_allowed_roots"
+    except (OSError, ValueError, RuntimeError):
+        return False, None, "invalid_file_path"
     return True, resolved, ""
 
 
@@ -118,6 +114,10 @@ def validate_predicate_spec(
     pred = normalize_predicate_name(raw_name)
     data = spec if isinstance(spec, dict) else {}
 
+    if "page_index" in data and (type(data["page_index"]) is not int or data["page_index"] < 0):
+        return False, "invalid page_index"
+    if "url_contains" in data and not isinstance(data["url_contains"], str):
+        return False, "invalid url_contains"
     if pred in ("all_of", "any_of"):
         if depth >= max_depth:
             return False, f"predicate_depth_exceeded:max={max_depth}"
@@ -134,7 +134,7 @@ def validate_predicate_spec(
         return True, ""
 
     if pred in ("file_exists", "file_exists_nonempty", "file_contains"):
-        ok_p, _, err_p = _validate_readonly_path(data.get("path"))
+        ok_p, _, err_p = validate_readonly_path(data.get("path"))
         if not ok_p:
             return False, err_p
         if pred == "file_contains":
@@ -190,11 +190,12 @@ class PredicateContext:
     dom_provider: Callable[[dict[str, Any]], Any] | None = None
     prev_window_addr: str = ""
     cdp_url: str | None = None
-    allowed_file_roots: tuple[Path, ...] | None = None
+    browser: Any = None
+    allowed_file_roots: tuple[str | Path, ...] = ()
 
 
 def _eval_file_predicate(pred: str, spec: dict[str, Any], ctx: PredicateContext) -> bool:
-    ok_p, path, _ = _validate_readonly_path(spec.get("path"), ctx.allowed_file_roots)
+    ok_p, path, _ = validate_readonly_path(spec.get("path"), ctx.allowed_file_roots)
     if not ok_p or path is None:
         return False
     try:
@@ -431,23 +432,24 @@ def evaluate_predicate_sync(
     return _eval_sync_leaf(pred, spec, ctx)
 
 
-async def _fetch_dom_state_async(spec: dict[str, Any], ctx: PredicateContext) -> Any:
+async def _fetch_dom_state_async(predicate: str, spec: dict[str, Any], ctx: PredicateContext) -> Any:
     if callable(ctx.dom_provider):
         res = ctx.dom_provider(spec)
         if inspect.isawaitable(res):
             return await res
         return res
-    cdp_url = str(spec.get("cdp_url") or ctx.cdp_url or "").strip()
+    cdp_url = str(ctx.cdp_url or "").strip()
     if cdp_url:
         from .adapters.browser_cdp import BrowserCdpAdapter
-        adapter = BrowserCdpAdapter()
+        adapter = ctx.browser if ctx.browser is not None else BrowserCdpAdapter()
         try:
-            snap = await adapter.snapshot_dom(cdp_url)
-            return snap
+            return await adapter.predicate_state(cdp_url, predicate, spec)
         except Exception:
+            # A disconnected page or invalid selector is not evidence of absence.
             return {"ok": False}
         finally:
-            await adapter.close()
+            if ctx.browser is None:
+                await adapter.close()
     return None
 
 
@@ -479,7 +481,7 @@ async def evaluate_predicate(
         return False
 
     if pred in _DOM_PREDICATES:
-        dom_state = await _fetch_dom_state_async(spec, ctx)
+        dom_state = await _fetch_dom_state_async(pred, spec, ctx)
         return _eval_dom_from_state(pred, spec, dom_state)
 
     if pred == "clipboard_contains":
@@ -499,3 +501,22 @@ async def evaluate_predicate(
             return False
 
     return _eval_sync_leaf(pred, spec, ctx)
+
+
+async def confirm_activation(cmd: dict[str, Any], result: dict[str, Any], ctx: PredicateContext) -> None:
+    """An explicit postcondition supersedes delivery evidence for every activation route."""
+    predicate = cmd.get("expect_predicate")
+    if not predicate or not result.get("ok"):
+        return
+    deadline = time.monotonic() + float(cmd.get("timeout_ms", 500.0)) / 1000.0
+    poll_s = max(0.002, float(cmd.get("poll_ms", 15.0)) / 1000.0)
+    result["predicate"] = predicate
+    while True:
+        if await evaluate_predicate(predicate, cmd, ctx):
+            result.update(ok=True, status="verified", verified=True)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result.update(ok=False, status="unverified", verified=False, error=f"post_condition_not_met:{predicate}")
+            return
+        await asyncio.sleep(min(poll_s, remaining))

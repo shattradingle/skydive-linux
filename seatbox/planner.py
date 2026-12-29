@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compiler import CompileError, TraceCompiler
-from .contracts import CONTRACT_VERSION
+from .contracts import CONTRACT_VERSION, is_irreversible_action
 from .procedures import Procedure, ProcedureRunner, ProcedureStore
 from .router import ActionContext, ActionRouter
 from .telemetry import TaskTrace
@@ -43,9 +43,7 @@ class HierarchicalConfig:
 def is_irreversible_command(cmd: dict[str, Any], result: dict[str, Any] | None = None) -> bool:
     """True when an action must never be automatically retried/replanned on failure."""
     ctype = str(cmd.get("type") or "").strip().lower()
-    if bool(cmd.get("irreversible")):
-        return True
-    if ctype in ("launch",):
+    if is_irreversible_action(cmd):
         return True
     if ctype in ("press", "key") and str(cmd.get("key") or "").strip().lower() in ("enter", "return"):
         return True
@@ -114,7 +112,7 @@ class HierarchicalPlanner:
         total_planner_calls = 0
         total_image_bytes = 0
         routes_used: list[str] = []
-        verified_any = False
+        all_verified = bool(intents)
 
         for idx, intent in enumerate(intents):
             if self.router is not None:
@@ -140,12 +138,12 @@ class HierarchicalPlanner:
                     "image_bytes": total_image_bytes,
                     "routes": routes_used,
                 }
-            if res.get("status") == "verified":
-                verified_any = True
+            if res.get("status") != "verified":
+                all_verified = False
 
         return {
             "ok": True,
-            "status": "verified" if verified_any else "executed_unverified",
+            "status": "verified" if all_verified else "executed_unverified",
             "results": results,
             "planner_calls": total_planner_calls,
             "image_bytes": total_image_bytes,
@@ -242,13 +240,14 @@ class HierarchicalPlanner:
                 "fallback_to_planner": proc_res.get("fallback_to_planner"),
             })
             if proc_res.get("ok"):
-                trace.record_event("task_end", {"ok": True, "status": "verified", "route": "procedure", "attempts": 0})
+                status = proc_res["status"]
+                trace.record_event("task_end", {"ok": True, "status": status, "route": "procedure", "attempts": 0})
                 return {
                     "contract_version": CONTRACT_VERSION,
                     "ok": True,
                     "finished": True,
-                    "verified": True,
-                    "status": "verified",
+                    "verified": status == "verified",
+                    "status": status,
                     "route": "procedure",
                     "procedure": matched_proc.name,
                     "compiled_procedure": None,
@@ -375,7 +374,7 @@ class HierarchicalPlanner:
                     "procedure": None,
                     "compiled_procedure": compiled_name,
                     "planner_calls": int(ires["planner_calls"]),
-                    "reason": "semantic_intents_verified",
+                    "reason": "semantic_intents_verified" if ires["status"] == "verified" else "intents_dispatched",
                     "blocker": "",
                     "attempts": 0,
                     "micro_turns": 0,

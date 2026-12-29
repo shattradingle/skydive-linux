@@ -52,13 +52,6 @@ HAS_LIVE_DEPS = bool(
 )
 
 
-def _sway_pids() -> set[int]:
-    r = subprocess.run(["pgrep", "-x", "sway"], capture_output=True, text=True)
-    if r.returncode != 0:
-        return set()
-    return {int(x) for x in r.stdout.split() if x.isdigit()}
-
-
 class _StressWebServer:
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
@@ -213,7 +206,7 @@ async def main():
             assert r2["ok"] and r2["status"] == "verified"
             verified += 1
             r3 = await router.execute({{"type": "activate", "target": "Persist"}}, ctx)
-            assert r3["ok"] and r3["status"] == "verified"
+            assert r3["ok"] and r3["status"] == "completed_unverified"
             dl2 = time.monotonic() + 2.0
             while time.monotonic() < dl2 and not state_file.exists():
                 time.sleep(0.03)
@@ -253,7 +246,6 @@ asyncio.run(main())
 async def test_concurrent_100_job_4_app_stress(tmp_path: Path):
     """Phase 5 Gate: 100 seeded jobs (25 Chromium, 25 Electron, 25 GTK4, 25 Terminal) across 2 concurrent SwarmSeatHub seats."""
     t_start = monotonic_ms()
-    before_sway = _sway_pids()
 
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir()
@@ -266,9 +258,6 @@ async def test_concurrent_100_job_4_app_stress(tmp_path: Path):
     await hub.start_reaper()
 
     counts = {"chromium": 0, "electron": 0, "gtk4": 0, "terminal": 0}
-    false_verified = 0
-    unintended_mutations = 0
-    stuck_inputs = 0
 
     try:
         # Acquire 2 concurrent isolated seats from SwarmSeatHub!
@@ -414,7 +403,8 @@ async def test_concurrent_100_job_4_app_stress(tmp_path: Path):
                 await asyncio.sleep(0.2)
 
                 fence = FrameSubmissionFence()
-                ex = DesktopExecutor(client, fence=fence, guard=InputGuard(enabled=False), settings=ExecutorSettings(press_ms=1.5, text_event_ms=1.0))
+                ex = DesktopExecutor(client, fence=fence, guard=InputGuard(enabled=False), settings=ExecutorSettings(press_ms=1.5, text_event_ms=1.0),
+                                     policy=SecurityPolicy(allow_launch=True, allowed_file_roots=(tmp_path,)))
                 rt = SimpleNamespace(client=client, fence=fence, executor=ex)
                 router = ActionRouter([TerminalAdapter(paste_settle_ms=30.0)])
                 ctx = ActionContext(seat_id=seat2.seat_id, runtime=rt, window={"class": t_cls, "title": "P5Term"})
@@ -447,28 +437,20 @@ async def test_concurrent_100_job_4_app_stress(tmp_path: Path):
         await hub.close_all()
         srv.stop()
 
-    orphan_sway = len(_sway_pids() - before_sway)
+    assert not seat1.any_alive() and not seat2.any_alive(), "Seat processes survived hub.close_all()"
     total_jobs = sum(counts.values())
     wall_s = round((monotonic_ms() - t_start) / 1000.0, 2)
 
     assert total_jobs == 100, counts
     assert all(counts[k] == 25 for k in ("chromium", "electron", "gtk4", "terminal")), counts
-    assert false_verified == 0
-    assert unintended_mutations == 0
-    assert stuck_inputs == 0
-    assert orphan_sway == 0
 
     report = {
-        "gate": "Phase 5 Integration Gate",
+        "suite": "Concurrent GUI jobs and adapter checks",
         "concurrent_seats": 2,
-        "total_jobs": total_jobs,
-        "verified_jobs": total_jobs,
-        "verified_rate": 1.0,
+        "checks_passed": total_jobs,
         "breakdown": counts,
-        "false_verified": false_verified,
-        "unintended_mutations": unintended_mutations,
-        "stuck_inputs": stuck_inputs,
-        "orphan_sway_pids": orphan_sway,
+        "electron_checks": {"chromium_cdp": 10, "mock_ax": 5, "simulated_paste": 5, "policy_and_masking": 5},
+        "leaked_seat_processes": [s.seat_id for s in (seat1, seat2) if s.any_alive()],
         "wall_seconds": wall_s,
     }
     (tmp_path / "4app_stress.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

@@ -80,74 +80,37 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
 
     build_meta = pytest.importorskip("setuptools.build_meta", reason="setuptools required for offline PEP 517 wheel check")
 
-    # 1. Build a PEP 517 wheel offline using setuptools.build_meta (works with or without pip)
+    # Keep backend outputs (build/, *.egg-info) outside the developer's checkout.
+    source = tmp_path / "source"
+    shutil.copytree(REPO_ROOT / "seatbox", source / "seatbox", ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(REPO_ROOT / name, source / name)
     wheel_dir = tmp_path / "wheels"
     wheel_dir.mkdir()
     orig_cwd = os.getcwd()
     try:
-        os.chdir(REPO_ROOT)
+        os.chdir(source)
         whl_name = build_meta.build_wheel(str(wheel_dir))
     finally:
         os.chdir(orig_cwd)
     assert whl_name.startswith("seatbox-") and whl_name.endswith(".whl")
     assert (wheel_dir / whl_name).is_file()
 
-    # 2. Editable install in a truly clean isolated venv (no --system-site-packages)
-    # and verify `import seatbox` + `seatbox --help` from /tmp with zero PYTHONPATH
+    # Reuse only installed dependencies for this offline editable test. CI separately
+    # installs the wheel and its dependencies in a fresh interpreter.
     venv_dir = tmp_path / "venv"
     uv_bin = shutil.which("uv")
-    # Pass current environment's site-packages on PYTHONPATH only during --no-build-isolation install
-    # so setuptools is reachable without leaking any pre-installed seatbox wheel into runtime imports.
-    import setuptools
-    build_env = dict(os.environ)
-    st_root = str(Path(setuptools.__file__).resolve().parent.parent)
-    build_env["PYTHONPATH"] = f"{st_root}{os.pathsep}{build_env['PYTHONPATH']}" if build_env.get("PYTHONPATH") else st_root
-
-    if uv_bin:
-        subprocess.run(
-            [uv_bin, "venv", "--python", sys.executable, str(venv_dir)],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        vpy = venv_dir / "bin" / "python"
-        vcli = venv_dir / "bin" / "seatbox"
-        ires = subprocess.run(
-            [
-                uv_bin, "pip", "install", "--python", str(vpy),
-                "--no-deps", "--no-build-isolation",
-                "-e", str(REPO_ROOT),
-            ],
-            env=build_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    else:
-        subprocess.run(
-            [sys.executable, "-m", "venv", str(venv_dir)],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        vpy = venv_dir / "bin" / "python"
-        vcli = venv_dir / "bin" / "seatbox"
-        ires = subprocess.run(
-            [
-                str(vpy), "-m", "pip", "install",
-                "--no-deps", "--no-build-isolation",
-                "-e", str(REPO_ROOT),
-            ],
-            env=build_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-    assert ires.returncode == 0, f"editable install failed:\n{ires.stdout}\n{ires.stderr}"
-
+    vpy = venv_dir / "bin" / "python"
+    vcli = venv_dir / "bin" / "seatbox"
+    create = ([uv_bin, "venv", "--python", sys.executable] if uv_bin else [sys.executable, "-m", "venv"])
+    subprocess.run([*create, "--system-site-packages", str(venv_dir)], check=True, timeout=30)
+    install = ([uv_bin, "pip", "install", "--python", str(vpy)] if uv_bin else [str(vpy), "-m", "pip", "install"])
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    ires = subprocess.run(
+        [*install, "--no-deps", "--no-build-isolation", "-e", str(source)],
+        env=clean_env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert ires.returncode == 0, f"editable install failed:\n{ires.stdout}\n{ires.stderr}"
     imp = subprocess.run(
         [str(vpy), "-c", "import seatbox, pathlib; print(pathlib.Path(seatbox.__file__).resolve())"],
         cwd="/tmp",
@@ -157,16 +120,13 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         timeout=10,
     )
     assert imp.returncode == 0, f"import seatbox failed from /tmp:\n{imp.stderr}"
-    assert str(REPO_ROOT / "seatbox") in imp.stdout
+    assert str(source / "seatbox") in imp.stdout
     assert vcli.is_file() and os.access(vcli, os.X_OK), f"console script missing: {vcli}"
 
-    installed_cli = shutil.which("seatbox")
-    cli_cmd = [installed_cli, "--help"] if installed_cli else [sys.executable, "-m", "seatbox.cli", "--help"]
-    cli_env = clean_env if installed_cli else {**clean_env, "PYTHONPATH": str(REPO_ROOT)}
     cli = subprocess.run(
-        cli_cmd,
-        cwd="/tmp",
-        env=cli_env,
+        [str(vcli), "--help"],
+        cwd=tmp_path,
+        env=clean_env,
         capture_output=True,
         text=True,
         timeout=10,

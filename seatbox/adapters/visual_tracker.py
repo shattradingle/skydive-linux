@@ -135,7 +135,7 @@ class VisualTrackerAdapter:
                     }
                 return {
                     "ok": True,
-                    "status": "verified",
+                    "status": "completed_unverified",
                     "evidence": {
                         "cache_hit": True,
                         "backend": cached.backend,
@@ -178,7 +178,7 @@ class VisualTrackerAdapter:
             crop_rect=crop_rect,
             corroborate=bool(intent.get("corroborate", False)),
             provider=intent.get("provider"),
-            url=intent.get("url"),
+            url=getattr(self.pointing_adapter, "url", None),
             model=intent.get("model"),
         )
         total_bytes = img_bytes + int(loc.get("image_bytes", 0))
@@ -216,7 +216,7 @@ class VisualTrackerAdapter:
 
         return {
             "ok": True,
-            "status": "verified",
+            "status": "completed_unverified",
             "evidence": {
                 "cache_hit": False,
                 "acquired": True,

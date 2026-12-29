@@ -7,6 +7,7 @@ zero impact on the host desktop.
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
 import re
@@ -114,7 +115,7 @@ def validate_seat_config(cfg: SeatConfig) -> tuple[bool, str]:
     if not isinstance(cfg.transform, str) or cfg.transform not in VALID_TRANSFORMS:
         return False, f"invalid_transform:{cfg.transform!r}"
     if cfg.seat_id is not None:
-        if not isinstance(cfg.seat_id, str) or not _SEAT_ID_RE.match(cfg.seat_id) or cfg.seat_id.lower() == "host":
+        if not isinstance(cfg.seat_id, str) or not _SEAT_ID_RE.fullmatch(cfg.seat_id) or cfg.seat_id.lower() == "host":
             return False, f"invalid_seat_id:{cfg.seat_id!r}"
     return True, ""
 
@@ -133,11 +134,50 @@ class SeatHandle:
     output: dict[str, Any]
     boot_ms: float
     status: str = "ready"
-    cdp_port: int | None = None
+    _cdp_port: int | None = field(default=None, repr=False)
+    _browser_proc: subprocess.Popen[Any] | None = field(default=None, repr=False)
     _procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
     _app_procs: list[subprocess.Popen[Any]] = field(default_factory=list, repr=False)
     _pids: list[int] = field(default_factory=list, repr=False)
     _sway_proc: subprocess.Popen[Any] | None = field(default=None, repr=False)
+
+    @property
+    def cdp_port(self) -> int | None:
+        if self._browser_proc is not None and self._browser_proc.poll() is not None:
+            self._browser_proc = None
+            self._cdp_port = None
+        return self._cdp_port
+
+    def register_browser(self, proc: subprocess.Popen[Any], port: int) -> None:
+        self._browser_proc = proc
+        self._cdp_port = port
+
+    def focused_window(self) -> dict[str, Any]:
+        """Query this compositor only. Never infer terminal focus from request fields."""
+        if not self.swaysock or not self.is_healthy():
+            return {}
+        try:
+            tree = subprocess.run(
+                ["swaymsg", "-s", self.swaysock, "-r", "-t", "get_tree"], env=self.env,
+                check=True, timeout=1, capture_output=True,
+            )
+            pending = [json.loads(tree.stdout)]
+            while pending:
+                node = pending.pop()
+                if node.get("focused"):
+                    rect = node.get("rect") or {}
+                    return {
+                        "address": str(node["id"]),
+                        "class": node.get("app_id") or (node.get("window_properties") or {}).get("class", ""),
+                        "title": node.get("name") or "",
+                        "at": [rect.get("x", 0), rect.get("y", 0)],
+                        "size": [rect.get("width", 0), rect.get("height", 0)],
+                    }
+                pending.extend(node.get("nodes", []))
+                pending.extend(node.get("floating_nodes", []))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return {}
 
     def track_process(self, proc: subprocess.Popen[Any]) -> None:
         self._app_procs.append(proc)
@@ -176,6 +216,7 @@ def _build_seat_env(runtime_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     for key in (
         "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "SWAYSOCK",
         "I3SOCK",
@@ -189,6 +230,8 @@ def _build_seat_env(runtime_dir: Path) -> dict[str, str]:
     env["WLR_LIBINPUT_NO_DEVICES"] = "1"
     env["XDG_SESSION_TYPE"] = "wayland"
     env["GDK_BACKEND"] = "wayland"
+    if env.get("WLR_RENDERER") == "pixman":
+        env.setdefault("GSK_RENDERER", "cairo")
     env["QT_QPA_PLATFORM"] = "wayland"
     env["GTK_A11Y"] = "atspi"
     env["ACCESSIBILITY_ENABLED"] = "1"

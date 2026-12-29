@@ -151,7 +151,7 @@ async def test_mcp_batch_handles_user_input_conflict_cleanly():
     server._ensure_started = AsyncMock()
     server.executor.execute = AsyncMock(side_effect=[{"ok": True}, UserInputConflict("pointer moved")])
     res = await server._call_tool("seatbox_batch", {
-        "actions": [{"type": "move"}, {"type": "click"}, {"type": "press"}],
+        "actions": [{"type": "move", "x": 50, "y": 50}, {"type": "click"}, {"type": "press", "key": "a"}],
         "snapshot_after": False,
     })
     payload = json.loads(res["content"][0]["text"])
@@ -288,7 +288,7 @@ async def test_agent_shared_runtime_does_not_restart_or_close_daemon():
     from seatbox.runtime import SeatboxRuntime
 
     client = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
-    executor = SimpleNamespace(release_all=AsyncMock())
+    executor = SimpleNamespace(release_all=AsyncMock(), policy=SimpleNamespace(allowed_api_hosts=None))
     sync_cursor = AsyncMock()
     rt = SimpleNamespace(
         client=client,
@@ -330,7 +330,9 @@ async def test_mcp_subtask_reuses_runtime_and_clears_last_hash(monkeypatch):
         run = AsyncMock(return_value={"ok": True, "finished": True, "reason": "done"})
 
     monkeypatch.setattr("seatbox.mcp_server.SeatboxAgent", FakeAgent)
-    out = await srv._call_tool("seatbox_run_subtask", {"goal": "click ok", "api_key": "k"})
+    monkeypatch.setenv("SEATBOX_API_KEY", "k")
+    monkeypatch.setenv("SEATBOX_API_BASE", "http://127.0.0.1:8795/v1")
+    out = await srv._call_tool("seatbox_run_subtask", {"goal": "click ok"})
     assert json.loads(out["content"][0]["text"])["ok"] is True
     assert captured["runtime"] is srv._rt
     assert captured["config"].api_key == "k"

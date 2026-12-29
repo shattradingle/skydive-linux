@@ -118,9 +118,14 @@ class SeatboxRLEnv:
         self._step_index: int = 0
         self._done: bool = False
         self._last_error_category: str = ""
+        self._sway_procs: list[subprocess.Popen[Any]] = []
         self._step_overheads_ms: list[float] = []
         self._episode_procs: list[subprocess.Popen[Any]] = []
         self._episode_cleanups: list[Callable[[], None]] = []
+
+    @property
+    def live_sway_pids(self) -> set[int]:
+        return {p.pid for p in self._sway_procs if p.poll() is None}
 
     @property
     def step_overheads_ms(self) -> list[float]:
@@ -138,6 +143,8 @@ class SeatboxRLEnv:
         seat = self._seat_mgr.attach(sid)
         assert seat is not None
         self._seat = seat
+        if seat._sway_proc is not None:
+            self._sway_procs.append(seat._sway_proc)
         self._wl_client = NativeWaylandClient(env=seat.env)
         await self._wl_client.start()
         return seat

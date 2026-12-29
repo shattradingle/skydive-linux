@@ -458,8 +458,9 @@ async def _run_trial_malformed_sse_stream(rng: random.Random) -> dict[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest, tmp_path):
+async def test_chaos_soak_seeded_trials(request: pytest.FixtureRequest, tmp_path):
     trials = int(request.config.getoption("--trials"))
+    assert trials >= len(FAULT_CLASSES), "run at least one trial per fault class"
     inject_bug = bool(request.config.getoption("--inject-unguarded-bug"))
     rng = random.Random(20261225)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .ax_tree import AXTreeDiffer
+from .ax_worker import SeatAXTree
 from .baton import BatonController
 from .executor import DesktopExecutor, ExecutorSettings
 from .input_guard import ClickPacing, InputGuard
@@ -87,6 +88,7 @@ class SeatboxRuntime:
     baton: BatonController | None = None
 
     def __post_init__(self) -> None:
+        self.executor.runtime = self
         if self.baton is None:
             self.baton = BatonController(self)
 
@@ -101,7 +103,19 @@ class SeatboxRuntime:
         if not self.owner.try_acquire(owner_id):
             raise RuntimeError(f"desktop_owner_busy: lock held at {self.owner.lock_path}")
 
+    async def close(self) -> None:
+        """Close all seat-bound transports before releasing desktop ownership."""
+        try:
+            await self.executor.browser.close()
+        finally:
+            try:
+                await self.client.close()
+            finally:
+                self.release_owner()
+
     def release_owner(self) -> None:
+        if isinstance(self.ax, SeatAXTree):
+            self.ax.close()
         self.owner.release()
 
     def validate_observation(
@@ -155,7 +169,7 @@ def build_runtime(
     timing = AVASTiming()
     fence = FrameSubmissionFence()
     guard = InputGuard()
-    ax = AXTreeDiffer()
+    ax = SeatAXTree(seat) if seat is not None else AXTreeDiffer()
     vfs = TaskVFS()
     session_id = str(getattr(seat, "seat_id", "") or "") if seat is not None else ""
     observations = ObservationRegistry(fence=fence, session_id=session_id)

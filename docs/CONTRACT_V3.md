@@ -6,7 +6,7 @@ This reference describes the MCP, HTTP, WebSocket, and CLI interfaces. MCP batch
 
 ### Statuses
 - `verified` — independent oracle / readback / predicate confirmed the intended state.
-- `executed_unverified` — OS inputs were delivered without an independent post-condition predicate.
+- `executed_unverified` / `completed_unverified` — the action was dispatched without an independent result check.
 - `blocked` — preflight / policy / `observation_id` / `HUMAN_HOLD` / lock prevented side effects (`0` OS mutations).
 - `interrupted` — `InputGuard` detected human pointer drift, focus steal, or keyboard takeover and released held inputs.
 - `failed` — preflight validation, malformed arguments, or execution error.
@@ -20,7 +20,7 @@ This reference describes the MCP, HTTP, WebSocket, and CLI interfaces. MCP batch
 - `resumed` / `saved` / `ready` / `stopped` — lifecycle state transitions.
 
 ### Additive v3 Receipt Fields
-Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` receipt includes:
+Common receipt fields include the following. A batch can be successful with unverified actions. Check each result when the difference matters.
 - `ok` (`bool`)
 - `status` (`string`)
 - `verified` (`bool`)
@@ -39,7 +39,13 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 
 ---
 
-## 2. MCP Tool Catalog (`seatbox.mcp_server.TOOLS` — 19 Tools)
+## 2. MCP tools
+
+`seatbox mcp` exposes snapshot, batch, AX, DOM, seat create/list/close, baton pause/resume and input resume. Use `seatbox mcp --all-tools` to enable all 19 entries below. Disabled tools cannot be called. Tool arguments reject unknown fields.
+
+Use `--allow-seat-browser` to permit launching Chromium on private seats and `--cdp-url` for an existing loopback host browser. File predicates and uploads require separate operator permissions via `--file-root` and `--upload-root`. Both flags accept repeated directories. The server reads `SEATBOX_PROCEDURES_PATH`, `SEATBOX_API_BASE`, `SEATBOX_API_KEY` and `SEATBOX_POINTING_URL` from its environment. Keep credentials out of tool arguments.
+
+Private seats isolate compositor and session bus state. Processes still share Unix account privileges. A domain allowlist checks browser actions. Enforce network isolation separately. Image masking depends on accessible controls and bounds. It cannot detect every secret on screen. Raw native captures contain unfiltered pixels.
 
 | Tool | Required Args | Properties & Defaults |
 |---|---|---|
@@ -48,7 +54,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 | `seatbox_windows` | — | *(none)* |
 | `seatbox_focus` | — | `window_class`, `title`, `address`, `workspace` |
 | `seatbox_ax` | — | `app`, `disable_diff` (`false`), `seat_id` |
-| `seatbox_run_subtask` | `goal` | `goal`, `model` (`""` -> `SEATBOX_MODEL` or `gpt-4o-mini`), `api_base` (`""`), `api_key` (`""`), `include_ax` (`false`), `max_turns` (`15`) |
+| `seatbox_run_subtask` | `goal` | `goal`, `model` (`""` -> `SEATBOX_MODEL` or `gpt-4o-mini`), `seat_id`, `include_ax` (`false`), `max_turns` (`15`) |
 | `seatbox_set_value` | `value` | `value`, `target`, `element_id`, `app`, `observation_id`, `seat_id` |
 | `seatbox_resume` | `observation_id` | `observation_id`, `seat_id` |
 | `seatbox_baton_pause` | `reason` | `reason` (`login`\|`2fa`\|`captcha`\|`kyc`\|`approval`), `note` (`""`), `seat_id` |
@@ -56,17 +62,17 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 | `seatbox_seat_create` | — | `width` (`1920`), `height` (`1080`), `scale` (`1.0`), `transform` (`"normal"`), `enable_atspi` (`true`), `seat_id` |
 | `seatbox_seat_list` | — | *(none)* |
 | `seatbox_seat_close` | `seat_id` | `seat_id` |
-| `seatbox_dom` | — | `cdp_url`, `seat_id`, `max_elements` (`120`), `max_chars` (`4000`), `include_hidden` (`false`) |
+| `seatbox_dom` | — | `seat_id`, `max_elements` (`120`), `max_chars` (`4000`), `include_hidden` (`false`) |
 | `seatbox_locate` | `description` | `description`, `window`, `crop` (`[x,y,w,h]`), `corroborate` (`false`), `provider` (`"auto"`\|`"local_ocr"`\|`"vlm"`), `observation_id`, `seat_id` |
-| `seatbox_procedure_list` | — | `store_path` |
-| `seatbox_procedure_save` | `procedure` | `procedure` (`object`), `store_path` |
-| `seatbox_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `cdp_url`, `app`, `seat_id`, `store_path` |
+| `seatbox_procedure_list` | — | *(none)* |
+| `seatbox_procedure_save` | `procedure` | `procedure` (`object`) |
+| `seatbox_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `app`, `seat_id` |
 | `seatbox_timing` | — | *(none)* |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
 - JSON-RPC `-32601`: unknown JSON-RPC method.
-- `isError: true`: unknown MCP tool name (`Unknown tool: <name>`).
+- `isError: true`: unknown or disabled tool.
 - Structured tool JSON `{"ok": false, "status": "failed", "error": "invalid_arguments:..."}`: missing required arg, wrong JSON type, invalid enum, or out-of-range array length.
 - Structured tool JSON `{"ok": false, "status": "absent", "error": "seat_not_found:<seat_id>"}`: nonexistent `seat_id`.
 
@@ -100,4 +106,4 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 - `seatbox mcp` — Stdio JSON-RPC MCP server.
 - `seatbox serve [--host 127.0.0.1] [--port 8799] [--ring] [--allow-remote --auth-token ...]` — HTTP/WS + `SwarmSeatHub` daemon.
 - `seatbox win {cap,act,fit}` — Window-scoped capture, dry-run/guarded actions, and floating fit.
-- `seatbox proc {list,run,compile}` — List, replay (`0` VLM calls), or compile parameterized procedures.
+- `seatbox proc {list,run,compile,migrate,rollback}` — List, replay or compile parameterized procedures, migrate a store or restore a backup.

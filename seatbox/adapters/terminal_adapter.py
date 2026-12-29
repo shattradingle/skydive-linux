@@ -12,9 +12,9 @@ Security invariants:
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import Any
 
+from ..predicates import MAX_FILE_READ_BYTES, validate_readonly_path
 from ..router import ActionContext
 from ..timing import monotonic_ms
 
@@ -60,8 +60,6 @@ class TerminalAdapter:
 
     @staticmethod
     def _resolve_window(intent: dict[str, Any], ctx: ActionContext) -> dict[str, Any]:
-        if isinstance(intent.get("window"), dict) and intent["window"]:
-            return intent["window"]
         if isinstance(ctx.window, dict) and ctx.window:
             return ctx.window
         if ctx.runtime is not None and getattr(ctx.runtime.client, "hypr", None) is not None:
@@ -102,6 +100,13 @@ class TerminalAdapter:
             return {"ok": False, "status": "unavailable", "error": "no_runtime", "planner_calls": 0, "image_bytes": 0}
         client = ctx.runtime.client
         executor = ctx.runtime.executor
+        policy = getattr(executor, "policy", None)
+        if policy is not None:
+            allowed, reason = policy.check_command(intent)
+            if not allowed:
+                return {"ok": False, "status": "blocked", "error": f"policy_denied:{reason}"}
+        if kind == "terminal_run" and policy is None:
+            return {"ok": False, "status": "blocked", "error": "terminal_policy_required"}
 
         if kind == "paste":
             text = str(intent.get("text") or "")
@@ -113,11 +118,11 @@ class TerminalAdapter:
                 if self.paste_settle_ms > 0:
                     await asyncio.sleep(self.paste_settle_ms / 1000.0)
             finally:
-                if prev_clip is not None:
+                if prev_clip is not None and client.clipboard_get() == text:
                     client.clipboard_set(prev_clip)
             return {
                 "ok": True,
-                "status": "verified",
+                "status": "completed_unverified",
                 "evidence": {
                     "chord": "ctrl+shift+v",
                     "sigint_safe": True,
@@ -146,6 +151,20 @@ class TerminalAdapter:
             command = str(intent.get("command") or intent.get("text") or "").strip()
             if not command:
                 return {"ok": False, "status": "failed", "error": "terminal_run_requires_command", "planner_calls": 0, "image_bytes": 0}
+            marker_file = intent.get("marker_file")
+            before = None
+            if marker_file:
+                roots = policy.allowed_file_roots
+                allowed, mf, reason = validate_readonly_path(marker_file, roots)
+                if not allowed or mf is None:
+                    return {"ok": False, "status": "blocked", "error": reason}
+                try:
+                    st = mf.stat()
+                    before = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return {"ok": False, "status": "failed", "error": "marker_stat_failed"}
             prev_clip = client.clipboard_get()
             if not client.clipboard_set(command):
                 return {"ok": False, "status": "failed", "error": "clipboard_set_failed", "planner_calls": 0, "image_bytes": 0}
@@ -155,24 +174,31 @@ class TerminalAdapter:
                     await asyncio.sleep(self.paste_settle_ms / 1000.0)
                 await self._send_chord(executor, ["enter"])
             finally:
-                if prev_clip is not None:
+                if prev_clip is not None and client.clipboard_get() == command:
                     client.clipboard_set(prev_clip)
 
-            # Optional deterministic marker-based output verification (zero OCR!)
-            marker_file = intent.get("marker_file")
+            # A matching file left by an earlier command proves nothing about this invocation.
             expect_marker = str(intent.get("expect_marker") or "")
             if marker_file:
-                mf = Path(str(marker_file))
                 timeout_s = float(intent.get("timeout_ms", 3000.0)) / 1000.0
                 deadline = monotonic_ms() + timeout_s * 1000.0
                 matched = False
                 content = ""
                 while monotonic_ms() <= deadline:
-                    if mf.is_file():
-                        content = mf.read_text(encoding="utf-8", errors="replace")
-                        if not expect_marker or expect_marker in content:
-                            matched = True
-                            break
+                    allowed, mf, reason = validate_readonly_path(marker_file, roots)
+                    if not allowed or mf is None:
+                        return {"ok": False, "status": "blocked", "error": reason}
+                    try:
+                        st = mf.stat()
+                        current = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+                        if current != before and mf.is_file():
+                            with mf.open("rb") as fh:
+                                content = fh.read(MAX_FILE_READ_BYTES).decode("utf-8", errors="replace")
+                            if not expect_marker or expect_marker in content:
+                                matched = True
+                                break
+                    except OSError:
+                        pass
                     await asyncio.sleep(0.02)
                 return {
                     "ok": matched,

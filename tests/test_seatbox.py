@@ -211,9 +211,9 @@ async def test_live_wayland_capture_and_mcp_handshake():
     finally:
         await client.close()
 
-    # Live stdio MCP handshake + 7-tool surface + snapshot + crop + windows
+    # Full tool catalog, including host-only window control
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "seatbox.cli", "mcp",
+        sys.executable, "-m", "seatbox.cli", "mcp", "--all-tools",
         cwd=str(ROOT),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
