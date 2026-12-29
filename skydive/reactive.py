@@ -1053,6 +1053,12 @@ class ReactiveControl:
             slot_cy = int(round(rgb0.shape[0] * 0.452))
             cards, cm, sm = _extract_pairs(rgb0)
             if len(cards) >= 2:
+                # Settle briefly so CSS entrance fade finishes before computing silhouette masks
+                await asyncio.sleep(0.18)
+                rgb0, _, _ = await self.capture_rgb()
+                cards2, cm2, sm2 = _extract_pairs(rgb0)
+                if len(cards2) >= len(cards):
+                    cards, cm, sm = cards2, cm2, sm2
                 break
             await asyncio.sleep(0.08)
         if len(cards) < 2:
@@ -1163,6 +1169,11 @@ class ReactiveControl:
             if len(brows) < 8:
                 return None
             by0, by1 = int(brows[0]) + py0, int(brows[-1]) + py0
+            ph = max(1, py1 - py0)
+            bh = by1 - by0
+            # Reject corrupted mid-transition belt detections (must sit below the robot base and match belt thickness)
+            if bh < 18 or bh > int(ph * 0.48) or by0 < py0 + int(ph * 0.22) or by0 > py0 + int(ph * 0.68):
+                return None
             bcols = np.where(dark[brows[0] : brows[-1] + 1, :].mean(axis=0) > 0.40)[0]
             if len(bcols) < 50:
                 return None
@@ -1438,7 +1449,7 @@ class ReactiveControl:
                 now = time.monotonic()
                 frames += 1
 
-                if geom is None or frames % 60 == 1:
+                if geom is None:
                     g_new = _find_topview_geom(rgb)
                     if g_new is not None:
                         geom = g_new
@@ -1457,6 +1468,10 @@ class ReactiveControl:
                         flash_first_color = None
                         prev_item_xs.clear()
                         prev_item_luma.clear()
+                        status_open = None
+                        # Ensure gripper starts high & reset cleanly at every new level transition
+                        last_drag_xy = [None, None]
+                        await _hold_key_s(w_key, 0.35)
                     if rules:
                         cached_rules.update(rules)
 

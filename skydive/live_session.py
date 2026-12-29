@@ -81,7 +81,7 @@ Use the provided tools to control the desktop cleanly and efficiently:
     - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
     - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
     - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
-    - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> `{"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}` (ONLY for single-image slideshow + thumbnail grid tasks).
+    - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> ALWAYS bundle `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]` in Turn 1! NEVER click thumbnails manually! (ONLY for single-image slideshow + thumbnail grid tasks).
     - Triggering on a heard melody/phrase or beat (no piano keyboard on screen) -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length! Use this — NEVER `rhythm_lanes` — whenever there is no piano keyboard on screen).
     - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
     - Falling notes onto a VISIBLE labeled piano keyboard (+ partner highlight echo; NEVER use without a visible piano keyboard, and NEVER for melody-trigger or sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
@@ -107,7 +107,8 @@ Rules:
 - Act immediately on new spoken instructions heard in the live audio stream.
 - Whenever a row of small colored target dots/swatches appears directly above larger clickable glowing color-cycling bulbs (even mid-level after a transition), IMMEDIATELY call `{"kind": "match_color_row", "track_timeout_ms": 12000}` — do NOT click the bulbs manually one by one!
 - Whenever dashed gray silhouette slots appear directly above colored icon/poster cards, IMMEDIATELY call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` for 100% accurate shape matching in one pass!
-- When assigning icons/items into a schedule grid with a corner checkmark button, do NOT call `wait_settle` or `memory_set` during scheduling! IMMEDIATELY place ALL unplaced badges from the bottom tray into open stage/time slots in ONE batched `act` call (alternating click-badge, click-slot for every badge, honoring any remembered constraints!), visually confirm zero badges remain in the bottom tray, and ONLY THEN click the corner checkmark button. Never stop early after placing just 1 badge!
+- When matching a single center symbol card to one of the smaller colored bin buttons directly underneath (`"Match the parcel symbol"`), click the bin button with the exact matching SHAPE (circle->circle, triangle->triangle, star->star) — NEVER guess blindly or wait for the timer!
+- During brief `'Remember every request'` / `'Change'` / outage preview cards (before matching mini-games), remember EVERY icon's stage/time/before/after/excluded-slot constraint. When the schedule grid with a corner checkmark button appears, do NOT call `wait_settle` or `memory_set` during scheduling! Place ALL unplaced badges from the bottom tray into the exact constraint-satisfying open stage/time slots in ONE batched `act` call (alternating click-badge, click-slot for every badge; honor every remembered `'Before'`, `'After'`, `'Change'`, and outage/forbidden-time rule!), visually confirm zero badges remain in the bottom tray, and ONLY THEN click the corner checkmark button. Never stop early after placing just 1 badge!
 """
 
 _QUERY_SECRET_RE = re.compile(
@@ -1964,8 +1965,9 @@ class LiveOmniSession:
                                     )
                                 ]
                                 has_autonomous = bool(autonomous_steps)
+                                reactive_kinds = tuple(sorted({str(s.get("kind")) for s in autonomous_steps})) if has_autonomous else ()
                                 reactive_sig = (
-                                    json.dumps(autonomous_steps, sort_keys=True, default=str)
+                                    json.dumps(reactive_kinds)
                                     if has_autonomous
                                     else ""
                                 )
