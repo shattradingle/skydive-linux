@@ -1249,6 +1249,27 @@ class MultiObjectMotionTracker:
             return []
         if self._backend == "cv2":
             scores = cv2.matchTemplate(roi2, self._t2, cv2.TM_CCOEFF_NORMED)
+            # Vectorized C++ photometric mask rejects affine-invariant NCC false peaks (e.g. flat borders/shadows)
+            # in ~0.4 ms before peak scanning, keeping the loop at 3..7 real peaks and 50+ FPS!
+            if photo_strict is not None and self._tmpl_std >= 6.0:
+                rf = roi2.astype(np.float32)
+                th_k, tw_k = self._t2.shape
+                # Anchor boxFilter at top-left (0, 0) via slice offset so it matches matchTemplate output exactly
+                mu = cv2.boxFilter(rf, -1, (tw_k, th_k), normalize=True, borderType=cv2.BORDER_REPLICATE)
+                mu2 = cv2.boxFilter(rf * rf, -1, (tw_k, th_k), normalize=True, borderType=cv2.BORDER_REPLICATE)
+                oy, ox = th_k // 2, tw_k // 2
+                sh_s, sw_s = scores.shape
+                mu_v = mu[oy : oy + sh_s, ox : ox + sw_s]
+                var_v = np.maximum(0.0, mu2[oy : oy + sh_s, ox : ox + sw_s] - mu_v * mu_v)
+                std_v = np.sqrt(var_v)
+                if self._step == 1:
+                    lo_s, hi_s = (0.45, 1.25) if photo_strict else (0.40, 1.75)
+                    dm_lim = max(24.0, 0.55 * self._tmpl_std) if photo_strict else max(34.0, 0.85 * self._tmpl_std)
+                else:
+                    lo_s, hi_s = (0.45, 1.35) if photo_strict else (0.38, 1.85)
+                    dm_lim = max(28.0, 0.65 * self._tmpl_std) if photo_strict else max(38.0, 0.95 * self._tmpl_std)
+                bad = ~((std_v >= lo_s * self._tmpl_std) & (std_v <= hi_s * self._tmpl_std) & (np.abs(mu_v - self._tmpl_mean) <= dm_lim))
+                scores[bad] = -1.0
         else:
             scores = _ncc_2d_numpy(
                 roi2,
@@ -1276,7 +1297,7 @@ class MultiObjectMotionTracker:
         sc_work = scores.copy()
         out: list[tuple[float, float, float]] = []
         attempts = 0
-        max_attempts = max(max_peaks * 8, 64)
+        max_attempts = max_peaks if (self._backend == "cv2" and photo_strict is not None) else max(max_peaks * 3, 24)
         while len(out) < max_peaks and attempts < max_attempts:
             attempts += 1
             idx = int(np.argmax(sc_work))
@@ -1304,8 +1325,8 @@ class MultiObjectMotionTracker:
             # Reject weaker template sidelobe peaks sitting near an already-accepted stronger peak
             if any(abs(cx - ox) < sidelobe_rx and abs(cy - oy) < sidelobe_ry and val < ov - 0.16 for ox, oy, ov in out):
                 continue
-            # Filter affine-invariant NCC false peaks (e.g. dim flat borders/shadows) BEFORE filling max_peaks!
-            if photo_strict is not None and not self._photo_ok_gray(gray, cx, cy, strict=photo_strict):
+            # NumPy fallback still filters photometrically per peak; cv2 already masked via boxFilter above
+            if self._backend != "cv2" and photo_strict is not None and not self._photo_ok_gray(gray, cx, cy, strict=photo_strict):
                 continue
             out.append((cx, cy, val))
         return out

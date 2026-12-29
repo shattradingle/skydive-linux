@@ -1044,6 +1044,9 @@ class ReactiveControl:
         cm: list[Any] = []
         sm: list[Any] = []
         slot_cy = 0
+        # Park pointer off the card/slot area so the cursor never corrupts icon masks
+        await self.move((10, 10))
+        await asyncio.sleep(0.05)
         wait_end = min(self.deadline, time.monotonic() + 2.5)
         while time.monotonic() < wait_end and not self.interrupted():
             rgb0, _, _ = await self.capture_rgb()
