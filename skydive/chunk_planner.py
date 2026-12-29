@@ -381,7 +381,7 @@ Batch visible inputs: click_many(targets), drag(target,drag_to), drag_many(drags
 Choose the right local real-time control for fast tasks (arm it in the SAME chunk as clicking Start, and re-arm on new rounds):
 - Identical objects physically shuffling/swapping -> watch_and_track(repeat:<total rounds>, follow_cursor:true, click_after:true) (NEVER for slideshows, grids, drawing, or audio).
 - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> select_by_speech(repeat:30, track_timeout_ms:300000) (ONLY for single-image slideshow + thumbnail grid tasks — NEVER for sorting/order/table tasks!).
-- Side-scrolling platformer/walker needing flat bridges across open gaps -> bridge_gaps(track_timeout_ms:300000) (auto-detects solid banks and draws minimal-ink flat lines in real time; do NOT manually draw steep arcs!).
+- Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> bridge_gaps(track_timeout_ms:300000) (auto-detects solid banks and draws minimal-ink flat lines in real time; do NOT manually drag bridges!).
 - Drawing curves/bridges/roofs -> draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220). Prefer flat low-ink bridges across open gaps from bank to bank (do not waste ink over solid ground or tall arcs); if 'Eraser on' is shown, press E once to switch back to draw mode first; if ink drops below 35%, press E to erase old behind-you strokes and press E again to draw.
 - Repeated keypress while listening for an addressed direct stop command -> speech_loop(keys, interval_ms:140, addressee:"<your name>", stop_keys, repeat:10, track_timeout_ms:300000).
 - Triggering on a heard melody/phrase or beat -> audio_trigger(keys, sample_notes (N or -1 auto), transpose:true, reset_on_pause_ms:1000, on_beat, repeat:60, track_timeout_ms:300000).
@@ -611,8 +611,8 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
 _TURN1_STRATEGY_CHECKLIST = (
     "[Turn-1 Strategy Selection — decide BEFORE acting and pin in memory_set.strategy]:\n"
     "Inspect the goal instructions and screenshot, pick the matching reusable control mode, and "
-    "if a Start button is visible, emit BOTH the Start click (@xy:X,Y) AND the local controller "
-    "in the SAME Turn-1 steps list when real-time perception/audio begins immediately:\n"
+    "if a Start button is visible, ALWAYS emit BOTH the Start click (@xy:X,Y) AND the local controller "
+    "in the SAME Turn-1 steps list (NEVER click Start alone first when a real-time controller applies, or you will miss Round 1!):\n"
     "- Moving/shuffling identical objects after a brief reveal -> watch_and_track "
     "(click_after:true, follow_cursor:true, repeat:<total rounds>).\n"
     "- Sequential single-image previews + spoken relative time reference ('previous', 'two before', corrections) "
@@ -627,7 +627,8 @@ _TURN1_STRATEGY_CHECKLIST = (
     "rhythm_lanes(keys:'<comma-separated white/main keys>', black_keys:'<idx:key,...>', repeat:500, track_timeout_ms:300000).\n"
     "- Animated events with shrinking countdown cue bars ('Ready' -> 'Play now') -> "
     "watch_cue_bars(keys:'1,2,3,4,5', repeat:60, track_timeout_ms:300000).\n"
-    "- Side-scrolling platformer/walker needing bridges across open gaps -> click Start, then bridge_gaps(track_timeout_ms:300000).\n"
+    "- Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> "
+    "bridge_gaps(track_timeout_ms:300000) (bundle with Start click; do NOT manually drag bridges!).\n"
     "- Freehand drawing non-gap curves/shields -> click Start, then emit ALL needed strokes in one draw_paths(paths:[[[x,y],...],...], drag_duration_ms:220).\n"
     "- Velocity-lead firing/clicking on a single fast 2D target (NOT 3D robot/conveyor/drag-sorting tasks) -> click Start, then servo_target.\n"
     "- Multi-step UI editing, sorting, scheduling, memory Q&A, or spreadsheets -> interactive chunks using "

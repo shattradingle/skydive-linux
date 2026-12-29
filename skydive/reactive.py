@@ -540,24 +540,24 @@ class ReactiveControl:
             min_gap_w = max(16, int(round(w * 0.02)))
             max_gap_w = int(round(w * 0.48))
             gaps: list[tuple[float, float, float, float]] = []
-            for (_a0, a1, ay), (b0, _b1, by) in zip(plats, plats[1:]):
-                gw = b0 - a1
+            for (_lx0, lx1, ly), (rx0, _rx1, ry) in zip(plats, plats[1:]):
+                gw = rx0 - lx1
                 if gw < min_gap_w or gw > max_gap_w:
                     continue
                 # Check if a bright stroke already spans the gap near bank height
-                gy0 = max(0, min(ay, by) - max(18, int(h * 0.05)))
-                gy1 = min(h, max(ay, by) + max(10, int(h * 0.025)))
-                gp = rgb[gy0:gy1, a1 + 2 : b0 - 2]
+                gy0 = max(0, min(ly, ry) - max(18, int(h * 0.05)))
+                gy1 = min(h, max(ly, ry) + max(10, int(h * 0.025)))
+                gp = rgb[gy0:gy1, lx1 + 2 : rx0 - 2]
                 if gp.size:
                     st_m = (gp[:, :, 0] > 195) & (gp[:, :, 1] > 220) & (gp[:, :, 2] > 235)
                     if float(st_m.any(axis=0).mean()) >= 0.58:
                         continue
                 # Overlap slightly onto both banks so walker never falls into seam
                 ov = max(8, int(round(w * 0.012)))
-                x_start = max(10.0, float(a1 - ov)) * 1000.0 / max(1, w - 1)
-                x_end = min(float(w - 10), float(b0 + ov)) * 1000.0 / max(1, w - 1)
-                y_start = float(max(20, ay - 1)) * 1000.0 / max(1, h - 1)
-                y_end = float(max(20, by - 1)) * 1000.0 / max(1, h - 1)
+                x_start = max(10.0, float(lx1 - ov)) * 1000.0 / max(1, w - 1)
+                x_end = min(float(w - 10), float(rx0 + ov)) * 1000.0 / max(1, w - 1)
+                y_start = float(max(20, ly - 1)) * 1000.0 / max(1, h - 1)
+                y_end = float(max(20, ry - 1)) * 1000.0 / max(1, h - 1)
                 gaps.append((x_start, y_start, x_end, y_end))
             return gaps
 
@@ -828,6 +828,12 @@ class ReactiveControl:
                     echo_last_fire = now
                     ek = echo_queue.popleft()
                     echo_played_since_partner = True
+                    # Prevent post-echo hit-burst/glow on the echoed key from triggering a duplicate cool-lane press
+                    for li, ln in enumerate(lanes):
+                        if ln["key"] == ek:
+                            lane_armed[li] = False
+                            lane_off_frames[li] = 0
+                            lane_last_fire[li] = now
                     await self.actor._press_chord(ek, hold_ms=16.0)
                     hits += 1
                     echoed += 1
@@ -843,17 +849,18 @@ class ReactiveControl:
             # 2. Color-separated contiguous falling blocks:
             #    - Cool/blue/cyan/violet blocks -> player's own notes (press exact centroid lane)
             #    - Warm/amber/gold blocks -> partner demonstration notes (record into echo_queue, DO NOT press)
-            #    Skip cool detection while an echo bar is entering the strip (prevents glowing bar strays).
+            #    Skip cool detection while an echo bar is entering OR right after an echo press (hit-burst glow).
+            echo_glow_active = echo_last_fire > 0.0 and (now - echo_last_fire) < 0.34
             cool_mask = (b_c > 170.0) & ((b_c - r_c) > 10.0) & (sat_c > 42.0)
             warm_mask = (r_c > 185.0) & ((r_c - b_c) > 48.0)
             exit_run_px = max(6, min_run_px // 3)
-            cool_lanes = set() if (max_cov >= 0.45 or listen_active) else _find_block_lanes(cool_mask)
-            cool_occ = set() if (max_cov >= 0.45 or listen_active) else _find_block_lanes(cool_mask, min_w=exit_run_px)
+            cool_lanes = set() if (max_cov >= 0.45 or listen_active or echo_glow_active) else _find_block_lanes(cool_mask)
+            cool_occ = set() if (max_cov >= 0.45 or listen_active or echo_glow_active) else _find_block_lanes(cool_mask, min_w=exit_run_px)
             warm_lanes = _find_block_lanes(warm_mask)
             warm_occ = _find_block_lanes(warm_mask, min_w=exit_run_px)
 
-            # Fallback for non-color-coded monochrome/neutral falling tiles ONLY when not in partner/Listen mode
-            if not cool_lanes and not warm_lanes and not warm_occ and not listen_active and max_cov < 0.45:
+            # Fallback for non-color-coded monochrome/neutral falling tiles ONLY when not in partner/Listen/echo mode
+            if not cool_lanes and not warm_lanes and not warm_occ and not listen_active and not echo_glow_active and max_cov < 0.45:
                 gen_mask = (diff_l > 48.0) & (sat_c > 48.0) & (strip.max(axis=2) > 170.0)
                 cool_lanes = _find_block_lanes(gen_mask)
                 cool_occ = _find_block_lanes(gen_mask, min_w=exit_run_px)
@@ -1182,8 +1189,8 @@ class ReactiveControl:
             if t.strip()
         ]
         orig_partial = getattr(self.source, "partial_interval_s", None)
-        if isinstance(orig_partial, (int, float)) and orig_partial > 0.14:
-            self.source.partial_interval_s = 0.14
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.22:
+            self.source.partial_interval_s = 0.22
 
         client = self.actor.client
         held = False
@@ -1192,6 +1199,7 @@ class ReactiveControl:
         card_rgb_ref: Any = None
         label_colors: dict[str, Any] = {}
         last_intent_onset = -1e9
+        last_release_recv = -1e9
         vx_norm = 0.0
         last_pt_t = 0.0
         last_ocr_s = 0.0
@@ -1362,10 +1370,11 @@ class ReactiveControl:
         try:
             while time.monotonic() < self.deadline and not self.interrupted():
                 for ev in self.speech():
-                    if ev.onset < last_intent_onset - 0.05:
-                        continue
                     kind, val = _parse_voice_intent(ev.text)
                     if kind == "release":
+                        if ev.received < last_release_recv - 0.02:
+                            continue
+                        last_release_recv = max(last_release_recv, ev.received)
                         last_intent_onset = max(last_intent_onset, ev.onset)
                         if held:
                             await client.button("left", False)
@@ -1376,6 +1385,8 @@ class ReactiveControl:
                         vx_norm = 0.0
                         switches += 1
                     elif kind == "target" and val.casefold() != active_label.casefold():
+                        if ev.onset < last_intent_onset - 0.05:
+                            continue
                         last_intent_onset = max(last_intent_onset, ev.onset)
                         if held:
                             await client.button("left", False)
