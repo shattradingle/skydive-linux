@@ -310,6 +310,43 @@ class FastOCR:
                     continue
                 out[i] = hit
 
+        # White lettering inside a small dark translucent pill over a bright gradient button
+        # (e.g. frosted labels on orange/cyan buttons) merges in global thresholds.
+        if is_dark and any(out[i] is None for i in text_indices):
+            try:
+                import numpy as _np
+
+                p_arr = _np.asarray(img, dtype=_np.int16)
+                b3_arr = _np.asarray(img.filter(ImageFilter.BoxBlur(radius=3)), dtype=_np.int16)
+                b4_arr = _np.asarray(img.filter(ImageFilter.BoxBlur(radius=4)), dtype=_np.int16)
+                pill_masks = (
+                    (p_arr >= 220) & (b3_arr < 205),
+                    (p_arr >= 200) & ((p_arr - b4_arr) >= 35),
+                )
+                for pm in pill_masks:
+                    if not any(out[i] is None for i in text_indices):
+                        break
+                    pill_arr = _np.where(pm, 0, 255).astype(_np.uint8)
+                    words_pill = self._scan_gray_bytes(pill_arr.tobytes(), iw, ih)
+                    for i in text_indices:
+                        if out[i] is not None:
+                            continue
+                        hit = _match_phrase(words_pill, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+                        if hit is None or hit.point is None:
+                            continue
+                        px, py = hit.point[0] * iw / 1000, hit.point[1] * ih / 1000
+                        if require_isolated_single and len(token_sets[i]) == 1 and any(
+                            len(w.word) >= 2
+                            and w.x1 <= px <= w.x2
+                            and w.y1 <= py <= w.y2
+                            and not _is_isolated_span(words1, n, 1)
+                            for n, w in enumerate(words1)
+                        ):
+                            continue
+                        out[i] = hit
+            except Exception:
+                pass
+
         # If any text targets were missed on 1x (common for 9-11px UI text like 3-letter acronyms on scaled captures),
         # retry on a 2x upscaled grayscale pass before paying for slow VLM fallback.
         if any(out[i] is None for i in text_indices) and max(iw, ih) <= 1600:

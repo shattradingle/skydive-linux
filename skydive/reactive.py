@@ -2134,8 +2134,8 @@ class ReactiveControl:
             if t.strip()
         ]
         orig_partial = getattr(self.source, "partial_interval_s", None)
-        if isinstance(orig_partial, (int, float)) and orig_partial > 0.14:
-            self.source.partial_interval_s = 0.14
+        if isinstance(orig_partial, (int, float)) and orig_partial > 0.09:
+            self.source.partial_interval_s = 0.09
 
         client = self.actor.client
         held = False
