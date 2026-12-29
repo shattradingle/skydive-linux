@@ -1579,9 +1579,10 @@ class FastActor:
                         mot: Any = None
                         burst_meta: dict[str, Any] = {}
 
+                        _hypr_priv = getattr(self.client, "hypr", None)
                         raw_ok = (
                             eff_region is None
-                            and not self.privacy_masking
+                            and not (self.privacy_masking and bool(_hypr_priv is not None and getattr(_hypr_priv, "available", False)))
                             and callable(getattr(self.client, "capture_raw", None))
                         )
 
@@ -1661,7 +1662,7 @@ class FastActor:
                                     break
                                 live_frames += 1
                                 now_ms = monotonic_ms()
-                                if step.follow_cursor and (now_ms - last_follow_ms) >= 45.0:
+                                if step.follow_cursor and (now_ms - last_follow_ms) >= 16.0:
                                     fx, fy = self._norm_to_screen(pt_now, eff_region)
                                     self.takeover.note_agent_move(fx, fy)
                                     await self.client.move_abs(fx, fy)
