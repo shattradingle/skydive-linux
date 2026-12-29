@@ -1539,7 +1539,7 @@ class _GeminiLiveCueClassifier:
             return None
         b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         async with self._lock:
-            wait_s = 0.15 - (monotonic_s() - self._last_call_s)
+            wait_s = 1.2 - (monotonic_s() - self._last_call_s)
             if wait_s > 0.0:
                 await asyncio.sleep(wait_s)
             for attempt in range(2):
@@ -1605,6 +1605,74 @@ class _GeminiLiveCueClassifier:
             await _close_ws_bounded(ws, timeout=0.8)
 
 
+class _OpenAICompatCueClassifier:
+    """Lightweight OpenAI-compatible local VLM cue classifier (zero cloud quota)."""
+
+    def __init__(self, base_url: str, model: str = "local", api_key: str = "") -> None:
+        self._endpoint = f"{base_url.rstrip('/')}/v1/chat/completions"
+        self._model = str(model or "local").strip()
+        self._api_key = str(api_key or "")
+        self._client: Any = None
+        self._lock = asyncio.Lock()
+
+    async def _ensure_client(self) -> Any:
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.AsyncClient(timeout=4.5)
+        return self._client
+
+    async def classify(self, jpeg_bytes: bytes, prompt: str) -> dict[str, Any] | None:
+        if not jpeg_bytes:
+            return None
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        payload = {
+            "model": self._model,
+            "temperature": 0.0,
+            "max_tokens": 40,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }
+            ],
+        }
+        async with self._lock:
+            try:
+                client = await self._ensure_client()
+                resp = await client.post(self._endpoint, json=payload, headers=headers)
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                txt = str(data["choices"][0]["message"]["content"] or "").strip()
+                m = re.search(r"\{.*?\}", txt, re.DOTALL)
+                if not m:
+                    return None
+                parsed = json.loads(m.group(0))
+                if not isinstance(parsed, dict):
+                    return None
+                k = parsed.get("key")
+                return {
+                    "seen": str(parsed.get("seen") or ""),
+                    "key": "" if k is None else str(k).strip().lower(),
+                }
+            except Exception:
+                return None
+
+    async def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
+
 class LiveOmniSession:
     """Full-duplex streaming omni-modal desktop session over WebSocket + LiveMotorController."""
 
@@ -1652,18 +1720,28 @@ class LiveOmniSession:
         self._cancelled_call_ids: set[str] = set()
         self._active_reactive_job: tuple[str, str] | None = None
         self._active_ws: Any = None
-        self._cue_classifier: _GeminiLiveCueClassifier | None = None
+        self._cue_classifier: _GeminiLiveCueClassifier | _OpenAICompatCueClassifier | None = None
+        import os as _os
+
+        local_clf_url = str(_os.environ.get("SKYDIVE_LOCAL_CLASSIFIER_URL") or "").strip()
         eff_clf_url = str(self.config.url or (DEFAULT_GEMINI_LIVE_URL if self.config.protocol == "gemini_live" else ""))
-        if (
-            getattr(self.actor, "classifier_fn", None) is None
-            and self.config.protocol == "gemini_live"
-            and self.config.api_key
-            and "generativelanguage.googleapis.com" in eff_clf_url
-        ):
-            self._cue_classifier = _GeminiLiveCueClassifier(
-                eff_clf_url, self.config.model, self.config.api_key
-            )
-            self.actor.classifier_fn = self._cue_classifier.classify
+        if getattr(self.actor, "classifier_fn", None) is None:
+            if local_clf_url:
+                self._cue_classifier = _OpenAICompatCueClassifier(
+                    local_clf_url,
+                    model=str(_os.environ.get("SKYDIVE_LOCAL_CLASSIFIER_MODEL") or "local"),
+                    api_key=str(_os.environ.get("SKYDIVE_LOCAL_CLASSIFIER_KEY") or ""),
+                )
+                self.actor.classifier_fn = self._cue_classifier.classify
+            elif (
+                self.config.protocol == "gemini_live"
+                and self.config.api_key
+                and "generativelanguage.googleapis.com" in eff_clf_url
+            ):
+                self._cue_classifier = _GeminiLiveCueClassifier(
+                    eff_clf_url, self.config.model, self.config.api_key
+                )
+                self.actor.classifier_fn = self._cue_classifier.classify
         self._ws_send_lock = asyncio.Lock()
         self._closed: bool = False
 

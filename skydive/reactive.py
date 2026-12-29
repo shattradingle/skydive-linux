@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import io
 import math
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -1617,24 +1618,53 @@ class ReactiveControl:
             return runs
 
         def _make_cue_jpeg(rgb_now: Any) -> bytes:
-            # Single crisp frame with top app chrome cropped so subtle anticipation cues remain razor-sharp.
+            # Crop strictly to the main animated viewport (above bottom buttons, below app chrome)
+            # so subtle anticipation cues stay razor-sharp and local VLMs run faster.
             h_p = rgb_now.shape[0]
-            y_crop = int(h_p * 0.14)
-            im_b = Image.fromarray(rgb_now[y_crop:], mode="RGB").resize((768, 412), Image.Resampling.BILINEAR)
+            y_top = int(h_p * 0.14)
+            y_bot = int(h_p * 0.76)
+            im_b = Image.fromarray(rgb_now[y_top:y_bot], mode="RGB").resize((768, 340), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
-            im_b.save(buf, format="JPEG", quality=76)
+            im_b.save(buf, format="JPEG", quality=82)
             raw_j = buf.getvalue()
             mask_fn = getattr(self.actor, "_apply_privacy_mask", None)
             return mask_fn(raw_j, self.region) if callable(mask_fn) else raw_j
 
+        def _read_button_legend(rgb_now: Any) -> str:
+            """Read bottom numbered button word labels left-to-right via local FastOCR (0 hardcoding)."""
+            ocr = getattr(self.actor, "ocr", None)
+            if ocr is None or not getattr(ocr, "available", False):
+                return ""
+            try:
+                h_p, w_p = rgb_now.shape[:2]
+                sub = rgb_now[int(h_p * 0.895) : int(h_p * 0.96), :]
+                if not sub.size:
+                    return ""
+                buf = io.BytesIO()
+                Image.fromarray(sub, mode="RGB").save(buf, format="JPEG", quality=92)
+                raw_txt = str(ocr.extract_text(buf.getvalue()) or "")
+                words = [tok for tok in re.findall(r"[A-Za-z]{3,}", raw_txt)]
+                if len(words) >= 2:
+                    pairs = [f"{valid_keys[i]}: {w.capitalize()}" for i, w in enumerate(words[: len(valid_keys)])]
+                    return ", ".join(pairs)
+            except Exception:
+                return ""
+            return ""
+
+        cached_legend: str = ""
+        last_legend_s: float = 0.0
+
         def _cue_signature(rgb_a: Any, rgb_b: Any) -> Any:
-            """Extract an in-memory normalized motion/glyph patch signature (never persisted across runs)."""
+            """Extract an in-memory normalized motion/glyph patch signature (only for static-bg scenes)."""
             if rgb_a is None or rgb_b is None or rgb_a.shape != rgb_b.shape:
                 return None
             h_p, w_p = rgb_b.shape[:2]
             ya, yb = int(h_p * 0.28), int(h_p * 0.72)
             xa, xb = int(w_p * 0.08), int(w_p * 0.92)
             diff = np.abs(rgb_b[ya:yb, xa:xb].astype(np.int16) - rgb_a[ya:yb, xa:xb].astype(np.int16)).max(axis=2)
+            # Reject scrolling-camera backgrounds where >18% of pixels change globally
+            if float(np.mean(diff > 28)) > 0.18:
+                return None
             ys, xs = np.nonzero(diff > 32)
             if ys.size < 45:
                 return None
@@ -1656,6 +1686,7 @@ class ReactiveControl:
         cue_sig_cache: list[tuple[Any, str]] = []
 
         async def _classify_cue(entry: dict[str, Any], rgb_a: Any, rgb_b: Any, exclude_keys: list[str]) -> None:
+            nonlocal cached_legend, last_legend_s
             sig = _cue_signature(rgb_a, rgb_b) if not exclude_keys else None
             if sig is not None and cue_sig_cache:
                 best_sim, best_key = max(((float(np.dot(sig, cs)), ck) for cs, ck in cue_sig_cache), default=(0.0, ""))
@@ -1663,15 +1694,20 @@ class ReactiveControl:
                     entry["key"] = best_key
                     entry["done"].set()
                     return
+            now_l = time.monotonic()
+            if not cached_legend or (now_l - last_legend_s) >= 2.5:
+                leg = await asyncio.to_thread(_read_button_legend, rgb_b)
+                if leg:
+                    cached_legend = leg
+                last_legend_s = now_l
             excl = f" Ignore any already-queued action ({', '.join(exclude_keys)})." if exclude_keys else ""
+            btns = f"Buttons: {cached_legend}." if cached_legend else f"Button keys: {valid_keys}."
             prompt = (
-                f"Instructions:\n{goal_hint}\n\n"
-                f"This scene shows animated visual anticipation cues preparing an event right BEFORE its countdown triggers. "
-                f"Look closely for ALL active cue indicators (directional chevrons/arrows, emitted wave/speech lines, "
-                f"falling/tilting/approaching objects, ringing/vibration arcs, splash/ripple marks, or active glowing silhouettes). "
-                f"Ignore static background scenery and the top countdown progress bar.{excl} "
-                f"Read the exact text label on every numbered button at the bottom and match the event/sound about to happen when this cue completes. "
-                f'Return ONLY JSON: {{"seen": "<4-6 words>", "key": "<one of {valid_keys} or none>"}}'
+                f"{btns} Ignore static background scenery and countdown header/bar. "
+                f"Look closely for the SINGLE active visual cue/anticipation indicator "
+                f"(directional chevrons/arrows, emitted wave/speech lines, falling/tilting/approaching objects, "
+                f"ringing/vibration arcs, splash/ripple marks, flashes, or active glowing silhouettes).{excl} "
+                f'Match it to one button key. Return ONLY JSON: {{"seen": "<2-4 words>", "key": "<one of {valid_keys} or none>"}}'
             )
             try:
                 jpeg = await asyncio.to_thread(_make_cue_jpeg, rgb_b)
