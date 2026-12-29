@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+native/seatbox_wl
+native/seatbox_wl_asan
+native/gen/
+*.orig
+*.swp

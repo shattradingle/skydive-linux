@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxkbcommon-dev libturbojpeg0-dev
+
+      - name: Build native Wayland daemon from clean tree (-Werror, parallel + ASan/UBSan)
+        run: make -C native clean && make -C native -j4 all && make -C native asan
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and install the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir /tmp/dist
+          python -m pip install /tmp/dist/seatbox-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
+
+      - name: Lint with Ruff
+        run: ruff check seatbox tests
+
+      - name: Verify CLI outside checkout
+        run: (cd /tmp && seatbox --help >/dev/null)
+
+      - name: Verify raw benchmark CSV and demo trace integrity (zero-dep stdlib)
+        run: |
+          python3 scripts/verify_benchmarks.py
+          python3 scripts/verify_demo_trace.py
+
+      - name: Run display-free unit test suite
+        run: pytest -q -m "not integration"
+
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t seatbox:ci .
+
+      - name: Live smoke-test self-contained headless Sway container (<20s, zero host Wayland)
+        run: |
+          t0=$(date +%s)
+          out=$(docker run --rm seatbox:ci)
+          t1=$(date +%s)
+          elapsed=$((t1 - t0))
+          echo "$out"
+          echo "docker_run_elapsed_s=$elapsed"
+          test "$elapsed" -lt 20
+          printf '%s\n' "$out" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["ok"] is True, d
+          assert d["gui_button_clicked"] is True, d
+          assert d["jpeg_bytes"] > 0, d
+          assert d["diff_bytes"] == 0, d
+          assert d["diff_after_click_changed"] is True and d["diff_after_click_bytes"] > 0, d
+          assert d["protocols"]["screencopy"] is True, d
+          assert d["protocols"]["virtual_pointer"] is True, d
+          assert d["protocols"]["virtual_keyboard"] is True, d
+          '
+          docker run --rm seatbox:ci seatbox --help >/dev/null
+
+  integration-sway:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Wayland, headless Sway, AT-SPI, and test deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxkbcommon-dev libturbojpeg0-dev \
+            sway wl-clipboard dbus-x11 at-spi2-core zenity foot tesseract-ocr \
+            python3-gi gir1.2-atspi-2.0 gir1.2-gtk-4.0 python3-venv \
+            libreoffice-calc libreoffice-writer
+
+      - name: Build native Wayland daemon
+        run: make -C native -j4 all
+
+      - name: Install Python dependencies and Chromium
+        run: |
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install -e '.[all,dev]'
+          .venv/bin/python -m playwright install --with-deps chromium
+          browser=$(.venv/bin/python -c 'from playwright.sync_api import sync_playwright
+          with sync_playwright() as playwright:
+              print(playwright.chromium.executable_path)')
+          test -x "$browser"
+          printf 'SEATBOX_CHROMIUM_BIN=%s\n' "$browser" >> "$GITHUB_ENV"
+          printf 'SEATBOX_CHROMIUM_NO_SANDBOX=1\n' >> "$GITHUB_ENV"
+
+      - name: Test two resolutions on private headless Sway
+        run: |
+          run_suite() (
+            runtime_dir=$(mktemp -d)
+            export XDG_RUNTIME_DIR="$runtime_dir"
+            export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+            unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
+            printf 'output HEADLESS-1 resolution %s\n' "$1" > "$runtime_dir/sway.conf"
+            sway -c "$runtime_dir/sway.conf" > "$runtime_dir/sway.log" 2>&1 &
+            sway_pid=$!
+            trap 'kill "$sway_pid" 2>/dev/null || true; wait "$sway_pid" 2>/dev/null || true; rm -rf -- "${runtime_dir:?}"' EXIT
+            for attempt in {1..50}; do
+              for socket in "$runtime_dir"/wayland-*; do
+                if [[ -S "$socket" ]]; then
+                  export WAYLAND_DISPLAY="${socket##*/}"
+                  break 2
+                fi
+              done
+              if ! kill -0 "$sway_pid" 2>/dev/null; then break; fi
+              sleep 0.1
+            done
+            if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+              cat "$runtime_dir/sway.log" >&2
+              exit 1
+            fi
+            dbus-run-session -- .venv/bin/python -m pytest -q -rs -m integration
+            if [[ $1 == 1280x720 ]]; then
+              dbus-run-session -- .venv/bin/python benchmarks/bench_latency.py -n 15 --diff --json
+            fi
+          )
+          run_suite 1920x1080
+          run_suite 1280x720

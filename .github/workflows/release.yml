@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxkbcommon-dev libturbojpeg0-dev
+
+      - name: Build release binary (-Werror) and verify ASan/UBSan build
+        run: |
+          make -C native clean && make -C native -j4 all && make -C native asan
+          mkdir -p dist-release
+          cp native/seatbox_wl dist-release/seatbox_wl-linux-x86_64
+          chmod +x dist-release/seatbox_wl-linux-x86_64
+
+      - name: Set up Python and build wheel
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Python wheel and SHA256SUMS.txt
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist-release
+          (cd dist-release && sha256sum seatbox_wl-linux-x86_64 seatbox-*.whl > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist-release
+
+      - name: Build and smoke-test Docker image
+        run: |
+          TAG="${GITHUB_REF_NAME:-latest}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/seatbox"
+          docker build -t "${IMAGE}:latest" -t "${IMAGE}:${TAG}" .
+          out=$(docker run --rm "${IMAGE}:${TAG}")
+          echo "$out"
+          printf '%s\n' "$out" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["ok"] is True and d["gui_button_clicked"] is True and d["jpeg_bytes"] > 0 and d["diff_bytes"] == 0 and d["diff_after_click_changed"] is True, d
+          '
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push GHCR images
+        run: |
+          TAG="${GITHUB_REF_NAME:-latest}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/seatbox"
+          docker push "${IMAGE}:latest"
+          if [[ "$TAG" != "latest" ]]; then
+            docker push "${IMAGE}:${TAG}"
+          fi
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          NOTES="## seatbox ${TAG}
+
+          - **1-command container (macOS / GNOME / KDE / Linux servers):** \`docker run --rm ghcr.io/${OWNER_LC}/seatbox\`
+          - **Prebuilt native binary:** \`seatbox_wl-linux-x86_64\` (Ubuntu 24.04 x86_64, C99 \`-O3 -Wall -Wextra -Werror\`)
+          - **Python wheel:** \`seatbox-*.whl\`
+          - **Checksums:** \`SHA256SUMS.txt\` (verify with \`sha256sum -c SHA256SUMS.txt\`)
+
+          See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md) and [docs/benchmarks/seatbox_vs_xvfb_raw.csv](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/benchmarks/seatbox_vs_xvfb_raw.csv) for full raw benchmark evidence."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --title "seatbox ${TAG}" --notes "$NOTES"
+          fi

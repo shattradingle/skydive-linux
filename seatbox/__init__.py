@@ -1,0 +1,2 @@
+"""seatbox: low-latency Wayland/wlroots computer-use engine and MCP server."""
+__version__ = "0.4.2"

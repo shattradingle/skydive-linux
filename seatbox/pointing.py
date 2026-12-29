@@ -1,0 +1,479 @@
+"""Single-target and presence-first pointing with AX preference, crop remapping, and local Qwen3-VL llama-server."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+DEFAULT_POINTING_URL = "http://127.0.0.1:11480/v1/chat/completions"
+DEFAULT_POINTING_MODEL = "qwen3-vl:2b-instruct"
+
+# Legacy bare [x1,y1,x2,y2] grammar (kept for backwards compatibility with locate_target)
+BBOX_ARRAY_GRAMMAR = 'root ::= "[" num "," num "," num "," num "]"\nnum ::= [0-9]{1,4}\n'
+
+# Presence-aware grammar requiring an explicit found / absent / ambiguous decision before dispatch
+PRESENCE_BBOX_GRAMMAR = (
+    'root ::= found | absent | ambiguous\n'
+    'found ::= "{\\"status\\":\\"found\\",\\"bbox_2d\\":[" num "," num "," num "," num "]}"\n'
+    'absent ::= "{\\"status\\":\\"absent\\"}"\n'
+    'ambiguous ::= "{\\"status\\":\\"ambiguous\\",\\"count\\":" count "}"\n'
+    'num ::= [0-9]{1,4}\n'
+    'count ::= [2-9] | [1-9][0-9]\n'
+)
+
+PRESENCE_ONLY_GRAMMAR = (
+    'root ::= "{\\"status\\":\\"found\\"}" | "{\\"status\\":\\"absent\\"}" | '
+    '"{\\"status\\":\\"ambiguous\\",\\"count\\":" count "}"\n'
+    'count ::= [2-9] | [1-9][0-9]\n'
+)
+
+
+@dataclass
+class PointingResult:
+    """Structured presence + localization outcome."""
+
+    status: str  # "found" | "absent" | "ambiguous" | "error"
+    point: tuple[float, float] | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    source: str = "vision_full"  # "ax" | "vision_crop" | "vision_full" | "tracker"
+    match_count: int = 0
+    reason: str = ""
+    corroborated: bool = False
+
+
+def _is_norm_coord(n: object) -> bool:
+    return type(n) in (int, float) and 0 <= n <= 1000
+
+
+def _box_center(box: object) -> tuple[float, float]:
+    if not (isinstance(box, list) and len(box) == 4 and all(_is_norm_coord(n) for n in box)):
+        raise ValueError("Expected one normalized box")
+    left, top, right, bottom = box
+    if left >= right or top >= bottom:
+        raise ValueError("Empty or inverted box")
+    return (left + right) / 2, (top + bottom) / 2
+
+
+def parse_point(text: str) -> tuple[float, float]:
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.S)
+    value = json.loads(fenced[1] if fenced else text)
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    from_dict = isinstance(value, dict)
+    if from_dict:
+        keys = value.keys() & {"point", "point_2d", "bbox_2d"}
+        if len(keys) != 1:
+            raise ValueError("Expected one point")
+        key = keys.pop()
+        value = value[key]
+        if key == "bbox_2d":
+            return _box_center(value)
+    if not from_dict and isinstance(value, list) and len(value) == 4:
+        return _box_center(value)
+    if not (isinstance(value, list) and len(value) == 2 and all(_is_norm_coord(n) for n in value)):
+        raise ValueError("Expected one normalized point")
+    return tuple(value)
+
+
+def _parse_status_dict(obj: dict[str, Any], raw: str, source: str) -> PointingResult:
+    st = str(obj.get("status", "")).strip().lower()
+    if st == "absent":
+        return PointingResult(status="absent", source=source, match_count=0, reason="model_reported_absent")
+    if st == "ambiguous":
+        cnt = int(obj.get("count", 2) or 2)
+        return PointingResult(status="ambiguous", source=source, match_count=max(2, cnt), reason="model_reported_ambiguous")
+    if st != "found":
+        return PointingResult(status="error", source=source, reason=f"unknown_status:{st}")
+    if "bbox_2d" in obj:
+        try:
+            box = obj["bbox_2d"]
+            pt = _box_center(box)
+            return PointingResult(
+                status="found", point=pt,
+                bbox=(float(box[0]), float(box[1]), float(box[2]), float(box[3])),
+                source=source, match_count=1,
+            )
+        except ValueError as exc:
+            return PointingResult(status="error", source=source, reason=f"invalid_bbox:{exc}")
+    if "point" in obj or "point_2d" in obj:
+        try:
+            return PointingResult(status="found", point=parse_point(raw), source=source, match_count=1)
+        except ValueError as exc:
+            return PointingResult(status="error", source=source, reason=f"invalid_point:{exc}")
+    return PointingResult(status="found", point=None, source=source, match_count=1)
+
+
+def parse_pointing_response(text: str, *, source: str = "vision_full") -> PointingResult:
+    """Parse structured presence/bbox output, keeping parse errors distinct from 'absent'."""
+    try:
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.S)
+        raw = fenced[1] if fenced else text.strip()
+        obj = json.loads(raw)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return PointingResult(status="error", source=source, reason=f"parse_error:{exc}")
+
+    if isinstance(obj, dict) and "status" in obj:
+        return _parse_status_dict(obj, raw, source)
+
+    try:
+        pt = parse_point(text)
+        bbox = None
+        if isinstance(obj, list) and len(obj) == 4 and all(_is_norm_coord(v) for v in obj):
+            bbox = (float(obj[0]), float(obj[1]), float(obj[2]), float(obj[3]))
+        return PointingResult(status="found", point=pt, bbox=bbox, source=source, match_count=1)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return PointingResult(status="error", source=source, reason=f"parse_error:{exc}")
+
+
+def remap_crop_point(
+    pt: tuple[float, float],
+    crop_rect: tuple[int, int, int, int],
+    display_size: tuple[int, int],
+) -> tuple[float, float]:
+    """Map a 0..1000 normalized point inside `crop_rect` (rx, ry, rw, rh) to 0..1000 full-display coords."""
+    rx, ry, rw, rh = crop_rect
+    dw, dh = max(1, display_size[0]), max(1, display_size[1])
+    gx_px = rx + (pt[0] / 1000.0) * rw
+    gy_px = ry + (pt[1] / 1000.0) * rh
+    gx = max(0.0, min(1000.0, gx_px / dw * 1000.0))
+    gy = max(0.0, min(1000.0, gy_px / dh * 1000.0))
+    return (gx, gy)
+
+
+def _locate_via_ax(
+    ax: Any,
+    description: str,
+    display_size: tuple[int, int],
+) -> PointingResult | None:
+    """Return unique AX hit or 'ambiguous' if multiple AX controls match; None if AX cannot decide."""
+    if ax is None or not hasattr(ax, "all_nodes"):
+        return None
+    desc_l = description.strip().lower()
+    if not desc_l:
+        return None
+    nodes = ax.all_nodes()
+    exact = [n for n in nodes if n.name.strip().lower() == desc_l and "disabled" not in n.states]
+    matches = exact or [n for n in nodes if desc_l in n.name.strip().lower() and "disabled" not in n.states]
+    if len(matches) > 1:
+        return PointingResult(
+            status="ambiguous",
+            source="ax",
+            match_count=len(matches),
+            reason=f"ax_multiple_matches:{len(matches)}",
+        )
+    if len(matches) == 1:
+        node = matches[0]
+        center = node.center()
+        if center is None:
+            return None  # Degenerate or missing bounds -> fall back to visual crop
+        dw, dh = max(1, display_size[0]), max(1, display_size[1])
+        nx = max(0.0, min(1000.0, center[0] / dw * 1000.0))
+        ny = max(0.0, min(1000.0, center[1] / dh * 1000.0))
+        return PointingResult(
+            status="found",
+            point=(nx, ny),
+            source="ax",
+            match_count=1,
+            corroborated=True,
+        )
+    return None
+
+
+async def _post_vision(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    model_name: str,
+    image_uri: str,
+    prompt: str,
+    *,
+    grammar: str | None = None,
+    max_tokens: int = 48,
+) -> str:
+    payload: dict[str, object] = {
+        "model": model_name,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": image_uri}},
+            {"type": "text", "text": prompt},
+        ]}],
+    }
+    if grammar:
+        payload["grammar"] = grammar
+    response = await client.post(endpoint, json=payload)
+    response.raise_for_status()
+    return str(response.json()["choices"][0]["message"]["content"])
+
+
+async def locate_target(
+    jpeg: bytes,
+    description: str,
+    *,
+    url: str | None = None,
+    model: str | None = None,
+    use_grammar: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[float, float]:
+    endpoint = url or os.environ.get("SEATBOX_POINTING_URL", DEFAULT_POINTING_URL)
+    model_name = model or os.environ.get("SEATBOX_POINTING_MODEL", DEFAULT_POINTING_MODEL)
+    image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    prompt = f"Locate the {description}. Output its bounding box in JSON format."
+    grammar = BBOX_ARRAY_GRAMMAR if use_grammar else None
+    max_tokens = 20 if use_grammar else 48
+
+    if client is not None:
+        raw = await _post_vision(client, endpoint, model_name, image, prompt, grammar=grammar, max_tokens=max_tokens)
+        return parse_point(raw)
+
+    async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
+        raw = await _post_vision(temp_client, endpoint, model_name, image, prompt, grammar=grammar, max_tokens=max_tokens)
+        return parse_point(raw)
+
+
+def _ocr_tsv_hits(
+    gray_arr: Any,
+    scale: int,
+    target_tokens: list[str],
+    env: dict[str, str],
+) -> list[tuple[float, float, int, int, int, int]]:
+    from PIL import Image
+
+    img = Image.fromarray(gray_arr)
+    up = img.resize((img.width * scale, img.height * scale), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    up.save(buf, format="PNG")
+    proc = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+        input=buf.getvalue(),
+        env=env,
+        capture_output=True,
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        return []
+
+    words: list[tuple[tuple[int, int, int], str, int, int, int, int]] = []
+    for ln in proc.stdout.decode("utf-8", errors="ignore").splitlines()[1:]:
+        cols = ln.split("\t")
+        if len(cols) < 12:
+            continue
+        raw_w = cols[11].strip().strip(".,:;!?[]()'\"’‘“”").lower()
+        if not raw_w:
+            continue
+        try:
+            line_key = (int(cols[2]), int(cols[3]), int(cols[4]))
+            x = int(cols[6]) // scale
+            y = int(cols[7]) // scale
+            bw = int(cols[8]) // scale
+            bh = int(cols[9]) // scale
+        except ValueError:
+            continue
+        if bw > 0 and bh > 0:
+            words.append((line_key, raw_w, x, y, x + bw, y + bh))
+
+    n_tok = len(target_tokens)
+    hits: list[tuple[float, float, int, int, int, int]] = []
+    for i in range(len(words) - n_tok + 1):
+        span = words[i : i + n_tok]
+        if n_tok > 1 and any(w[0] != span[0][0] for w in span[1:]):
+            continue
+        if [w[1] for w in span] == target_tokens:
+            x1 = min(w[2] for w in span)
+            y1 = min(w[3] for w in span)
+            x2 = max(w[4] for w in span)
+            y2 = max(w[5] for w in span)
+            hits.append(((x1 + x2) / 2.0, (y1 + y2) / 2.0, x1, y1, x2, y2))
+    return hits
+
+
+def locate_target_ocr(
+    jpeg: bytes,
+    description: str,
+    *,
+    crop_rect: tuple[int, int, int, int] | None = None,
+    display_size: tuple[int, int] = (1920, 1080),
+) -> PointingResult:
+    """Local Tesseract TSV text locator using a dual-pass border-suppressed RGB contrast filter."""
+    if not shutil.which("tesseract"):
+        return PointingResult(status="unavailable", source="local_ocr", reason="tesseract_not_installed")
+    tokens = [t.strip(".,:;!?[]()'\"’‘“”").lower() for t in description.strip().split() if t.strip(".,:;!?[]()'\"’‘“”")]
+    if not tokens:
+        return PointingResult(status="error", source="local_ocr", reason="empty_description")
+    try:
+        import numpy as np
+        from PIL import Image, ImageFilter
+    except ImportError as exc:
+        return PointingResult(status="unavailable", source="local_ocr", reason=f"pillow_numpy_unavailable:{exc}")
+
+    try:
+        img_rgb = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        iw, ih = max(1, img_rgb.width), max(1, img_rgb.height)
+        rgb = np.asarray(img_rgb)
+        min_ch = rgb.min(axis=2)
+        blur_min = np.asarray(Image.fromarray(min_ch).filter(ImageFilter.BoxBlur(radius=9)))
+        bright_on_color = np.where((min_ch > 180) & (blur_min > 180), 255, 255 - min_ch).astype(np.uint8)
+        max_ch = rgb.max(axis=2)
+        dark_on_light = np.where(max_ch > 150, 255, max_ch).astype(np.uint8)
+
+        env = dict(os.environ)
+        env["OMP_THREAD_LIMIT"] = "1"
+        hits = _ocr_tsv_hits(bright_on_color, 2, tokens, env)
+        hits.extend(_ocr_tsv_hits(dark_on_light, 2, tokens, env))
+    except Exception as exc:
+        return PointingResult(status="error", source="local_ocr", reason=f"ocr_failed:{exc}")
+
+    dedup: list[tuple[float, float, int, int, int, int]] = []
+    for h in hits:
+        if not any(abs(h[0] - d[0]) < 16 and abs(h[1] - d[1]) < 16 for d in dedup):
+            dedup.append(h)
+
+    if not dedup:
+        return PointingResult(status="absent", source="local_ocr", match_count=0, reason="ocr_not_found")
+    if len(dedup) > 1:
+        return PointingResult(
+            status="ambiguous",
+            source="local_ocr",
+            match_count=len(dedup),
+            reason=f"ocr_multiple_matches:{len(dedup)}",
+        )
+
+    cx, cy, x1, y1, x2, y2 = dedup[0]
+    norm_pt = (max(0.0, min(1000.0, cx / iw * 1000.0)), max(0.0, min(1000.0, cy / ih * 1000.0)))
+    norm_bbox = (
+        max(0.0, min(1000.0, x1 / iw * 1000.0)),
+        max(0.0, min(1000.0, y1 / ih * 1000.0)),
+        max(0.0, min(1000.0, x2 / iw * 1000.0)),
+        max(0.0, min(1000.0, y2 / ih * 1000.0)),
+    )
+    if crop_rect is not None:
+        norm_pt = remap_crop_point(norm_pt, crop_rect, display_size)
+    return PointingResult(
+        status="found",
+        point=norm_pt,
+        bbox=norm_bbox,
+        source="local_ocr",
+        match_count=1,
+    )
+
+
+async def locate_target_checked(
+    jpeg: bytes,
+    description: str,
+    *,
+    ax: Any = None,
+    crop_rect: tuple[int, int, int, int] | None = None,
+    display_size: tuple[int, int] = (1920, 1080),
+    strategy: str = "structured",  # "structured" | "two_stage"
+    corroborate: bool = False,
+    corroborate_url: str | None = None,
+    corroborate_model: str | None = None,
+    corroborate_jpeg: bytes | None = None,
+    url: str | None = None,
+    model: str | None = None,
+    use_grammar: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> PointingResult:
+    """Presence-first localization: unique AX -> window crop / full frame with explicit absent/ambiguous."""
+    ax_hit = _locate_via_ax(ax, description, display_size)
+    if ax_hit is not None:
+        return ax_hit
+
+    endpoint = url or os.environ.get("SEATBOX_POINTING_URL", DEFAULT_POINTING_URL)
+    model_name = model or os.environ.get("SEATBOX_POINTING_MODEL", DEFAULT_POINTING_MODEL)
+    image = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    source = "vision_crop" if crop_rect is not None else "vision_full"
+
+    async def _run(http: httpx.AsyncClient) -> PointingResult:
+        if strategy == "two_stage":
+            p_prompt = (
+                f'Is the "{description}" uniquely visible? Reply JSON: '
+                '{"status":"found"} or {"status":"absent"} or {"status":"ambiguous","count":N}.'
+            )
+            raw_p = await _post_vision(
+                http, endpoint, model_name, image, p_prompt,
+                grammar=PRESENCE_ONLY_GRAMMAR if use_grammar else None,
+                max_tokens=24,
+            )
+            p_res = parse_pointing_response(raw_p, source=source)
+            if p_res.status != "found":
+                return p_res
+            loc_prompt = (
+                f'Locate the "{description}". Output JSON: '
+                '{"status":"found","bbox_2d":[x1,y1,x2,y2]} or {"status":"absent"}.'
+            )
+            raw_loc = await _post_vision(
+                http, endpoint, model_name, image, loc_prompt,
+                grammar=PRESENCE_BBOX_GRAMMAR if use_grammar else None,
+                max_tokens=40,
+            )
+            res = parse_pointing_response(raw_loc, source=source)
+        else:
+            prompt = (
+                f'Locate the "{description}" if uniquely visible. Output JSON: '
+                '{"status":"found","bbox_2d":[x1,y1,x2,y2]}, {"status":"absent"}, '
+                'or {"status":"ambiguous","count":N}.'
+            )
+            raw = await _post_vision(
+                http, endpoint, model_name, image, prompt,
+                grammar=PRESENCE_BBOX_GRAMMAR if use_grammar else None,
+                max_tokens=40,
+            )
+            res = parse_pointing_response(raw, source=source)
+
+        if res.status == "found" and res.point is not None:
+            if corroborate:
+                c_endpoint = corroborate_url or endpoint
+                c_model = corroborate_model or model_name
+                c_jpeg = corroborate_jpeg if corroborate_jpeg is not None else jpeg
+                independent = (
+                    (c_endpoint != endpoint)
+                    or (c_model != model_name)
+                    or (c_jpeg != jpeg)
+                )
+                if not independent:
+                    # Do not pretend re-asking the same model on the exact same image is corroboration.
+                    res.corroborated = False
+                    res.reason = res.reason or "no_independent_corroborator"
+                else:
+                    c_image = "data:image/jpeg;base64," + base64.b64encode(c_jpeg).decode("ascii")
+                    c_prompt = (
+                        f'Confirm whether "{description}" is still uniquely present. '
+                        'Output {"status":"found"} or {"status":"absent"} or {"status":"ambiguous","count":N}.'
+                    )
+                    raw_c = await _post_vision(
+                        http, c_endpoint, c_model, c_image, c_prompt,
+                        grammar=PRESENCE_ONLY_GRAMMAR if use_grammar else None,
+                        max_tokens=24,
+                    )
+                    c_res = parse_pointing_response(raw_c, source=source)
+                    if c_res.status != "found":
+                        return PointingResult(
+                            status=c_res.status if c_res.status in ("absent", "ambiguous") else "error",
+                            source=source,
+                            reason=f"corroboration_failed:{c_res.status}",
+                        )
+                    res.corroborated = True
+            if crop_rect is not None:
+                res.point = remap_crop_point(res.point, crop_rect, display_size)
+        return res
+
+    try:
+        if client is not None:
+            return await _run(client)
+        async with httpx.AsyncClient(trust_env=False, timeout=30) as temp_client:
+            return await _run(temp_client)
+    except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError, OSError) as exc:
+        return PointingResult(
+            status="unavailable",
+            source=source,
+            match_count=0,
+            reason=f"grounder_unreachable:{type(exc).__name__}",
+        )

@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seatbox"
+dynamic = ["version"]
+readme = "README.md"
+description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
+
+[project.scripts]
+seatbox = "seatbox.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "seatbox.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["seatbox*"]
+exclude = ["native*", "tests*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: requires a live or headless Wayland wlroots compositor",
+    "tracking: requires optional opencv-python-headless and numpy",
+    "atspi: requires a running AT-SPI2 accessibility registry",
+]
+
+[project.optional-dependencies]
+tracking = ["numpy", "pillow"]
+tracking-cv2 = ["opencv-python-headless", "numpy"]
+bench = ["pillow"]
+browser = ["playwright"]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+all = ["numpy", "pillow", "playwright"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "UP", "RUF034"]
+ignore = ["B008", "B023", "UP017", "UP035"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402"]
+"benchmarks/*" = ["E402"]
+"scripts/*" = ["E402"]

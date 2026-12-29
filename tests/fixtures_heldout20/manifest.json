@@ -1,0 +1,127 @@
+{
+  "suite_id": "heldout20-v1",
+  "frozen_date": "2026-12-25",
+  "description": "20 unseen held-out multi-step workflows across Browser, Electron-style, GTK4, and Cross-Window Terminal+Browser+File with independent oracles.",
+  "workflows": [
+    {
+      "id": "HO-01",
+      "category": "browser_research_form_modal",
+      "title": "Lab requisition multi-field form with confirmation modal",
+      "oracle_expected": {"kind": "ho01", "reagent": "Cobalt-Nitrate-99", "grade": "analytical", "hazmat": true, "confirmed": true}
+    },
+    {
+      "id": "HO-02",
+      "category": "browser_research_form_modal",
+      "title": "Delayed research catalog filter + Shadow DOM drawer SKU copy into claim",
+      "oracle_expected": {"kind": "ho02", "sku": "SKU-8841-KYOTO", "notes": "Verified cryogenic seal"}
+    },
+    {
+      "id": "HO-03",
+      "category": "browser_research_form_modal",
+      "title": "Nested same-origin iframe shipping manifest with Unicode CJK/diacritics + modal",
+      "oracle_expected": {"kind": "ho03", "consignee": "Åsa Lindström — 大阪物流", "priority": "express", "approved": true}
+    },
+    {
+      "id": "HO-04",
+      "category": "browser_research_form_modal",
+      "title": "Workspace dossier upload + controlled React form + validation modal",
+      "oracle_expected": {"kind": "ho04", "batch_code": "BATCH-772", "file": "ho04_assay.csv", "validated": true}
+    },
+    {
+      "id": "HO-05",
+      "category": "browser_research_form_modal",
+      "title": "3-step grant review wizard (query -> tier + confirm modal -> commit)",
+      "oracle_expected": {"kind": "ho05", "topic": "photonics-array", "tier": "fellowship", "confirmed": true}
+    },
+    {
+      "id": "HO-06",
+      "category": "electron_delayed_table_scroll",
+      "title": "Delayed ledger table hydration + bounded virtualized scroll to invoice #241",
+      "oracle_expected": {"record_id": "INV-0241", "approved": true, "decoy_mutations": 0}
+    },
+    {
+      "id": "HO-07",
+      "category": "electron_delayed_table_scroll",
+      "title": "450-row virtualized inventory scroll to #389 (duplicate-prefix guard) + CDP quantity edit",
+      "oracle_expected": {"record_id": "PART-0389", "quantity": "42", "electron_route": "cdp"}
+    },
+    {
+      "id": "HO-08",
+      "category": "electron_delayed_table_scroll",
+      "title": "Electron CDP-unavailable AT-SPI fallback + adaptive slow-paste UTF-8 + clipboard restore",
+      "oracle_expected": {"field": "Release v3.4 — Zürich_東京", "clipboard_restored": "KEEP_ME_USER_CLIP", "electron_route": "atspi_fallback"}
+    },
+    {
+      "id": "HO-09",
+      "category": "electron_delayed_table_scroll",
+      "title": "Electron credential form with password visual black-box masking + metadata submit",
+      "oracle_expected": {"masked_count": 1, "max_masked_luma": 5, "metadata_label": "Vault-Prod-EU"}
+    },
+    {
+      "id": "HO-10",
+      "category": "electron_delayed_table_scroll",
+      "title": "Electron 16-button dense command bar 1:1 tile click + policy blocks /etc/shadow",
+      "oracle_expected": {"icon_hit": "Export Ledger", "policy_denied_shadow": true, "workspace_allowed": true}
+    },
+    {
+      "id": "HO-11",
+      "category": "gtk_pref_dialog_unicode",
+      "title": "GTK4 preferences dialog with Unicode label + dark-sync switch + Apply Settings",
+      "oracle_expected": {"workspace_name": "München_拠点_11", "dark_sync": true, "decoy_touched": false}
+    },
+    {
+      "id": "HO-12",
+      "category": "gtk_pref_dialog_unicode",
+      "title": "GTK4 duplicate-label decoy avoidance + degenerate-bounds safe action",
+      "oracle_expected": {"workspace_name": "Backup-Alpha-12", "dark_sync": false, "decoy_touched": false}
+    },
+    {
+      "id": "HO-13",
+      "category": "gtk_pref_dialog_unicode",
+      "title": "GTK4 multi-field localization panel (Author Alias + Locale Tag + checkbox)",
+      "oracle_expected": {"author": "René_佐藤", "locale": "ja_JP.UTF-8", "strict_utf8": true}
+    },
+    {
+      "id": "HO-14",
+      "category": "gtk_pref_dialog_unicode",
+      "title": "GTK4 idempotent preference toggle (True -> True -> False -> True) + persist",
+      "oracle_expected": {"workspace_name": "IdemCheck-14", "dark_sync": true, "decoy_touched": false}
+    },
+    {
+      "id": "HO-15",
+      "category": "gtk_pref_dialog_unicode",
+      "title": "GTK4 dialog with Baton Pass approval hold, stale obs block, fresh resume + commit",
+      "oracle_expected": {"workspace_name": "Approved-Post-Baton-15", "dark_sync": true, "stale_blocked": true}
+    },
+    {
+      "id": "HO-16",
+      "category": "cross_window_terminal_browser_file",
+      "title": "Terminal writes JSON report in workspace -> Browser uploads report -> HTTP oracle",
+      "oracle_expected": {"kind": "ho16", "file": "ho16_telemetry.json", "marker": "HO16_METRIC_OK"}
+    },
+    {
+      "id": "HO-17",
+      "category": "cross_window_terminal_browser_file",
+      "title": "Browser renders dynamic ticket token -> Terminal writes signed receipt file (0 SIGINTs)",
+      "oracle_expected": {"token": "TKT-9042-HELD", "sigint": false}
+    },
+    {
+      "id": "HO-18",
+      "category": "cross_window_terminal_browser_file",
+      "title": "Terminal computes real SHA-256 of fixture -> Browser submits digest to audit form",
+      "oracle_expected": {"kind": "ho18", "algorithm": "sha256"}
+    },
+    {
+      "id": "HO-19",
+      "category": "cross_window_terminal_browser_file",
+      "title": "Terminal creates UTF-8 config file -> Browser registers path & summary -> dual oracle",
+      "oracle_expected": {"kind": "ho19", "summary": "Cfg_café_19", "file_exists": true}
+    },
+    {
+      "id": "HO-20",
+      "category": "cross_window_terminal_browser_file",
+      "title": "Compiled 0-VLM procedure replay across Browser + Terminal cross-window handoff",
+      "oracle_expected": {"kind": "ho20", "ticket": "PROC-REPLAY-20", "planner_calls": 0, "receipt_ok": true}
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "create_incident_ticket": {
+    "name": "create_incident_ticket",
+    "app_class": "chromium",
+    "app_version": "1.0",
+    "steps": [
+      {
+        "action_type": "set_value",
+        "target": "Ticket Title",
+        "param_key": "title",
+        "predicate": "",
+        "extra": {}
+      },
+      {
+        "action_type": "select_option",
+        "target": "Severity",
+        "param_key": "severity",
+        "predicate": "",
+        "extra": {}
+      },
+      {
+        "action_type": "set_value",
+        "target": "Shadow Notes",
+        "param_key": "shadow_notes",
+        "predicate": "",
+        "extra": {}
+      },
+      {
+        "action_type": "ensure_checked",
+        "target": "Require ASan Gate",
+        "param_key": "asan_gate",
+        "predicate": "",
+        "extra": {}
+      },
+      {
+        "action_type": "activate",
+        "target": "Create Ticket",
+        "param_key": "",
+        "predicate": "",
+        "extra": {}
+      }
+    ],
+    "prerequisites": [
+      {
+        "predicate": "selector_visible",
+        "selector": "#f_title"
+      }
+    ],
+    "schema_version": "1",
+    "success_count": 0,
+    "drift_invalidated": false
+  }
+}
