@@ -69,18 +69,18 @@ DEFAULT_OPENAI_MODEL = "gpt-realtime"
 
 LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation agent receiving live screen video and live audio.
 PRIORITY RULE — 60-FPS LOCAL CONTROLLERS (prefer these over manual `click`/`drag`/`hotkey` whenever they match the screen!):
+- Identical unlabeled objects hiding a marker and physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects!).
+- Dashed gray silhouette slots above colored icon/poster cards -> IMMEDIATELY `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` (NEVER drag cards manually!).
+- Schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, `'Arrival notes'`, and orange corner checkmark -> IMMEDIATELY `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` (EVEN on Level 1/2 — NEVER drag or place badges manually!).
+- Small colored target dots/swatches above glowing color-cycling bulbs -> IMMEDIATELY `{"kind": "match_color_row", "track_timeout_ms": 12000}`.
+- Side-scrolling platformer/walker drawing bridges across gaps -> Turn 1 `[click Start, {"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}]`.
+- 3D robot-arm conveyor color sorting (right-side orthographic `'Top view · drag'` viewport + A/B/C bins ONLY) -> Turn 1 `[click Start, {"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}]`.
+- Single-image slideshow + thumbnail grid selected by spoken time references -> Turn 1 `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]`.
 - Listening to a heard sample melody/tune and pressing Space (or clicking the trigger button) on the final note of each matching phrase in continuous audio (no piano keyboard) -> Turn 1 `[click Start, {"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}]` (NEVER click Start alone first!).
 - Repeatedly pressing Enter while listening to spoken voice commands until hearing your assigned name + stop phrase (then pressing Space) -> Turn 1 `[click Start, {"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}]`.
 - Falling notes onto a VISIBLE labeled piano keyboard -> Turn 1 `[click Start, {"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}]`.
 - Animated dark-stage filmstrip with 3-5 numbered square sound-effect buttons (`1..5`) at the bottom and horizontal `'Ready'` -> `'Play now'` countdown bars -> Turn 1 `[click Start, {"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}]`.
-- Single-image slideshow + thumbnail grid selected by spoken time references -> Turn 1 `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]`.
 - Press-and-hold covering/redacting moving labeled fields with voice target switching -> Turn 1 `[click Start, {"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}]`.
-- Side-scrolling platformer/walker drawing bridges across gaps -> Turn 1 `[click Start, {"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}]`.
-- 3D robot-arm conveyor color sorting (right-side orthographic `'Top view · drag'` viewport + A/B/C bins ONLY) -> Turn 1 `[click Start, {"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}]`.
-- Dashed gray silhouette slots above colored icon/poster cards -> IMMEDIATELY `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` (NEVER drag cards manually!).
-- Schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, `'Arrival notes'`, and orange corner checkmark -> IMMEDIATELY `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` (EVEN on Level 1/2 — NEVER drag or place badges manually!).
-- Small colored target dots/swatches above glowing color-cycling bulbs -> IMMEDIATELY `{"kind": "match_color_row", "track_timeout_ms": 12000}`.
-- Identical unlabeled objects hiding a marker and physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects!).
 
 Tools:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
@@ -2059,6 +2059,18 @@ class LiveOmniSession:
                                     if late_clicks:
                                         parsed_steps = late_clicks + [s for s in parsed_steps if s.kind != "click"]
                                         step_kinds = [s.kind for s in parsed_steps]
+                                # If Start was already clicked on an earlier turn, drop the redundant leading Start
+                                # click so a bundled [click Start, <autonomous_controller>] never aborts with not_found.
+                                if (
+                                    has_autonomous
+                                    and len(parsed_steps) >= 2
+                                    and parsed_steps[0].kind == "click"
+                                    and "start" in str(getattr(parsed_steps[0], "target", "") or "").strip().lower()
+                                    and self._latest_masked_jpeg
+                                    and not await self._splash_start_visible(self._latest_masked_jpeg)
+                                ):
+                                    parsed_steps = parsed_steps[1:]
+                                    step_kinds = [s.kind for s in parsed_steps]
                                 st_before = self.motor.active_state()
                                 active_is_autonomous = (
                                     bool(st_before["running"])
