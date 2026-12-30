@@ -77,9 +77,9 @@ PRIORITY RULE — 60-FPS LOCAL CONTROLLERS (prefer these over manual `click`/`dr
 - 3D robot-arm conveyor color sorting (right-side orthographic `'Top view · drag'` viewport + A/B/C bins ONLY) -> Turn 1 `[click Start, {"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}]`.
 - Single-image slideshow + thumbnail grid selected by spoken time references -> Turn 1 `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]`.
 - Listening to a heard sample melody/tune and pressing Space (or clicking the trigger button) on the final note of each matching phrase in continuous audio (no piano keyboard) -> Turn 1 `[click Start, {"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}]` (NEVER click Start alone first!).
-- Repeated keypress until addressed stop command (`"keys": "enter"`, `"stop_keys": "space"`, NEVER `"space"` as `"keys"`) -> Turn 1 `[click Start, {"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}]`.
+- Repeatedly pressing Enter while listening to spoken voice commands until hearing your assigned name + stop phrase (then pressing Space) -> Turn 1 `[click Start, {"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}]`.
 - Falling notes onto a VISIBLE labeled piano keyboard -> Turn 1 `[click Start, {"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}]`.
-- Animated scene with numbered `1..5` sound-effect buttons and countdown cue bars (`'Ready'` -> `'Play now'`) -> Turn 1 `[click Start, {"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}]`.
+- Animated dark-stage filmstrip with 3-5 numbered square sound-effect buttons (`1..5`) at the bottom and horizontal `'Ready'` -> `'Play now'` countdown bars -> Turn 1 `[click Start, {"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}]`.
 - Press-and-hold covering/redacting moving labeled fields with voice target switching -> Turn 1 `[click Start, {"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}]`.
 
 Tools:
@@ -802,9 +802,9 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
     if status == "blocked_safety":
         return "Blocked by safety policy. Stop this action."
     if status == "not_found":
-        if last_kind == "watch_and_track":
+        if last_kind in ("watch_and_track", "watch_cue_bars"):
             return (
-                "No shuffling objects were detected. Pick the matching controller for this screen instead "
+                "Controller found no matching visual cues on screen. Pick the matching controller for this screen instead "
                 "(audio_trigger for heard melody/tune matching, speech_loop for spoken stop commands, "
                 "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, "
                 "bridge_gaps for drawing bridges, sort_topview for top-view conveyor, "

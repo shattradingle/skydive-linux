@@ -2739,6 +2739,7 @@ class ReactiveControl:
         prev_cyan_centers: list[float] = []
         last_warm_spawn_s = 0.0
         last_cyan_fire_s = 0.0
+        last_cue_activity_s = time.monotonic()
         awaiting_fire: deque[tuple[float, dict[str, Any]]] = deque(maxlen=6)
 
         try:
@@ -2871,6 +2872,7 @@ class ReactiveControl:
                             t.add_done_callback(pending_tasks.discard)
                             awaiting_fire.append((now, ent))
                     last_cyan_fire_s = now
+                    last_cue_activity_s = now
                 elif warm_cnt == 0 and prev_warm_count > 0 and cyan_cnt == 0 and ready_queue:
                     # 1-phase shrinking warm bar finished without a cyan phase
                     ent = ready_queue.popleft()
@@ -2907,12 +2909,16 @@ class ReactiveControl:
                             self._last_cue_key_s = now
                             last_fired_at[chosen] = now
                             hits += 1
+                            last_cue_activity_s = now
                             if hits >= max_hits:
                                 break
                     elif (now - onset_s) <= 1.15:
                         still_waiting.append((onset_s, ent))
                 awaiting_fire = still_waiting
                 if hits >= max_hits:
+                    break
+                if (now - last_cue_activity_s) >= 22.0 and not ready_queue and not awaiting_fire:
+                    self.result.status = "not_found"
                     break
                 await asyncio.sleep(0.004)
         finally:
