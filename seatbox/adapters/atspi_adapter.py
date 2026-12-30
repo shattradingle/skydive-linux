@@ -45,7 +45,9 @@ class AtspiSemanticAdapter:
         kind = str(intent.get("type") or "").strip().lower()
         if kind not in ATSPI_SUPPORTED_INTENTS:
             return False
-        if intent.get("selector") or intent.get("visual_target"):
+        if intent.get("visual_target") or any(intent.get(k) is not None for k in (
+            "selector", "page_index", "frame", "iframe", "url_contains",
+        )):
             return False
         return self._resolve_ax(ctx) is not None
 

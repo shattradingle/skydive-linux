@@ -210,8 +210,8 @@ class ClickPacing:
     deadline_ms: float = 3000.0
     reviewer: Callable[[dict], Awaitable[bool]] | None = None
 
-    async def gate(self, action: dict) -> bool:
-        if self.mode != "review" or self.reviewer is None:
+    async def gate(self, action: dict, *, force: bool = False) -> bool:
+        if (not force and self.mode != "review") or self.reviewer is None:
             return True
         try:
             return bool(await asyncio.wait_for(self.reviewer(action), timeout=self.deadline_ms / 1000.0))

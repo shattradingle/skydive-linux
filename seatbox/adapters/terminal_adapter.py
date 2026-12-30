@@ -134,15 +134,28 @@ class TerminalAdapter:
             }
 
         if kind == "clipboard_read":
-            # Copy current terminal selection safely with ctrl+shift+c (NEVER ctrl+c SIGINT!)
-            if bool(intent.get("copy_selection", True)):
+            copy_selection = intent.get("copy_selection", True)
+            txt = client.clipboard_get()
+            if copy_selection:
+                before = txt
                 await self._send_chord(executor, ["ctrl", "shift", "c"])
-                await asyncio.sleep(0.03)
-            txt = client.clipboard_get() or ""
+                # Clipboard ownership changes asynchronously. Returning the previous
+                # contents as a new selection can disclose unrelated data.
+                deadline = monotonic_ms() + 250
+                while True:
+                    await asyncio.sleep(0.025)
+                    txt = client.clipboard_get()
+                    if txt is not None and txt != before:
+                        break
+                    if monotonic_ms() >= deadline:
+                        return {"ok": False, "status": "unverified", "error": "selection_copy_not_observed"}
+            if txt is None:
+                return {"ok": False, "status": "unavailable", "error": "clipboard_unavailable"}
             return {
                 "ok": True,
                 "status": "verified",
-                "evidence": {"chord": "ctrl+shift+c", "sigint_safe": True, "text": txt, "char_count": len(txt)},
+                "evidence": {"chord": "ctrl+shift+c" if copy_selection else "", "sigint_safe": True,
+                             "text": txt, "char_count": len(txt)},
                 "planner_calls": 0,
                 "image_bytes": 0,
             }

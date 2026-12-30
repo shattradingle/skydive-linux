@@ -248,6 +248,9 @@ async def test_chromium_electron_25_fixtures_live(tmp_path: Path):
         assert e1["ok"] and e1["evidence"]["electron_route"] == "cdp"
         passed += 1
 
+        miss = await electron.execute({"type": "set_value", "target": "Missing Label", "value": "no"}, ctx)
+        assert not miss["ok"] and miss["status"] == "absent" and ax_val["v"] == ""
+
         # 22: Electron with unreachable CDP port -> falls back cleanly to scoped AT-SPI2!
         e2 = await electron.execute(
             {"type": "set_value", "target": "Search", "value": "ElectronAX"},

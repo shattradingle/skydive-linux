@@ -178,3 +178,17 @@ async def test_live_trace_compile_canary_alice_replay_bob_42_zero_vlm(tmp_path):
         await cdp.close()
         mgr.stop("compile-web")
         oracle.stop()
+
+
+def test_compiler_preserves_review_and_target_scope_and_refuses_incomplete_replay():
+    def compile_step(**fields):
+        trace = TaskTrace(goal="Save")
+        trace.record_action({"type": "activate", "target": "Save", **fields}, {"ok": True, "status": "verified"})
+        return TraceCompiler().compile(trace, name="save", app_class="demo", app_version="1").steps[0]
+
+    scope = {"irreversible": True, "exact": False, "page_index": 0, "frame": "#child"}
+    assert compile_step(**scope).extra == scope
+    with pytest.raises(CompileError, match="unreplayable_target"):
+        compile_step(url_contains="customer")
+    with pytest.raises(CompileError, match="unreplayable_predicate"):
+        compile_step(expect_predicate="file_exists", path="/tmp/done")

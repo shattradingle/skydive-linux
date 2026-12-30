@@ -262,6 +262,8 @@ async def test_gtk_terminal_negative_chords_and_noneditable_set_value():
     class _FakeExec:
         async def press_chord(self, chord: list[str]) -> None:
             chords_sent.append(list(chord))
+            if list(chord) == ["ctrl", "shift", "c"]:
+                clip["val"] = "fresh selection"
 
     rt = SimpleNamespace(client=_FakeClient(), executor=_FakeExec())
     t_adapter = TerminalAdapter(paste_settle_ms=0.0)
@@ -280,6 +282,13 @@ async def test_gtk_terminal_negative_chords_and_noneditable_set_value():
     assert r_copy["ok"] is True and r_copy["status"] == "verified"
     assert chords_sent[-1] == ["ctrl", "shift", "c"]
     assert ["ctrl", "c"] not in chords_sent
+    assert r_copy["evidence"]["text"] == "fresh selection"
+    stale = await router.execute({"type": "clipboard_read"}, ctx)
+    assert not stale["ok"] and stale["status"] == "unverified"
+    assert "fresh selection" not in str(stale)
+    clip["val"] = None
+    missing = await router.execute({"type": "clipboard_read", "copy_selection": False}, ctx)
+    assert not missing["ok"] and missing["status"] == "unavailable"
 
     # 3. set_value on a terminal MUST refuse safely (status=='unsupported') and send 0 keystrokes!
     chords_before = len(chords_sent)

@@ -218,6 +218,9 @@ async def test_mcp_create_launch_navigate_form_and_upload(tmp_path: Path):
             self.wfile.write(b"""<input id="customer"><select id="plan"><option>Free</option>
                 <option>Pro</option></select><input id="file" type="file">
                 <div class="busy">Saving</div><button id="noop">Apply</button>
+                <button onclick="document.querySelector('#customer').value='Changed'">Save As</button>
+                <button>Duplicate</button><a href="#next">Duplicate</a>
+                <button>Nested</button><iframe srcdoc="<button>Nested</button>"></iframe>
                 <input autocomplete="one-time-code" id="otp" value="hidden-otp">""")
 
         def log_message(self, *args):
@@ -248,6 +251,9 @@ async def test_mcp_create_launch_navigate_form_and_upload(tmp_path: Path):
         assert result["ok"], result
         assert result["results"][-1]["evidence"]["value"] == "Sample"
         assert all(r["route"] == "browser_cdp" and r["verified"] for r in result["results"][1:])
+        for target, status in (("Save", "absent"), ("Duplicate", "ambiguous"), ("Nested", "ambiguous")):
+            rejected = await batch({"type": "activate", "target": target})
+            assert rejected["status"] == status and not rejected["ok"], str(rejected)
         wait = {"type": "wait_until", "predicate": "all_of", "timeout_ms": 200, "predicates": [
             {"predicate": "dom_selector_present", "selector": "div.busy", "page_index": 0},
             {"predicate": "text_present", "text": "Saving", "url_contains": "127.0.0.1"},

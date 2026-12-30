@@ -118,6 +118,11 @@ def validate_predicate_spec(
         return False, "invalid page_index"
     if "url_contains" in data and not isinstance(data["url_contains"], str):
         return False, "invalid url_contains"
+    if pred in ("ax_node_present", "ax_node_absent", "ax_state_contains"):
+        target = data.get("target") or data.get("name")
+        element_id = data.get("element_id")
+        if not (isinstance(target, str) and target.strip()) and not (type(element_id) is int and element_id > 0):
+            return False, f"{pred} requires a target or element_id"
     if pred in ("all_of", "any_of"):
         if depth >= max_depth:
             return False, f"predicate_depth_exceeded:max={max_depth}"
@@ -186,7 +191,7 @@ class PredicateContext:
 
     client: Any = None
     ax: Any = None
-    find_ax_matches: Callable[..., list[Any]] | None = None
+    find_ax_matches: Callable[..., list[Any] | None] | None = None
     dom_provider: Callable[[dict[str, Any]], Any] | None = None
     prev_window_addr: str = ""
     cdp_url: str | None = None
@@ -257,6 +262,8 @@ def _eval_ax_selected_equals(spec: dict[str, Any], ctx: PredicateContext) -> boo
 
     # Mode 1: target names the option directly (or want names the option) and check 'selected'/'checked' state
     matches = ctx.find_ax_matches(target=target or want, element_id=element_id, app_filter=app_filter)
+    if matches is None:
+        return False
     for node in matches:
         states = {str(s).lower() for s in getattr(node, "states", [])}
         node_val = str(getattr(node, "value", "") or "").strip()
@@ -272,7 +279,7 @@ def _eval_ax_selected_equals(spec: dict[str, Any], ctx: PredicateContext) -> boo
     # Mode 2: container specified by target; check if any AX node matching `want` has state 'selected'
     if want and target and target.strip().lower() != want.lower():
         opt_matches = ctx.find_ax_matches(target=want, element_id=None, app_filter=app_filter)
-        for node in opt_matches:
+        for node in opt_matches or ():
             states = {str(s).lower() for s in getattr(node, "states", [])}
             if "selected" in states or "checked" in states:
                 return True
@@ -364,23 +371,17 @@ def _eval_sync_leaf(pred: str, spec: dict[str, Any], ctx: PredicateContext) -> b
         tl = str(target).lower()
         return tl in str(win.get("class") or "").lower() or tl in str(win.get("title") or "").lower()
 
-    if pred == "ax_node_present":
+    if pred in ("ax_node_present", "ax_node_absent", "ax_state_contains"):
         if ctx.find_ax_matches is None:
             return False
         matches = ctx.find_ax_matches(target=target, element_id=spec.get("element_id"), app_filter=app_filter)
-        return len(matches) > 0
-
-    if pred == "ax_node_absent":
-        if ctx.find_ax_matches is None:
+        if matches is None:
             return False
-        matches = ctx.find_ax_matches(target=target, element_id=spec.get("element_id"), app_filter=app_filter)
-        return len(matches) == 0
-
-    if pred == "ax_state_contains":
-        if ctx.find_ax_matches is None:
-            return False
+        if pred == "ax_node_present":
+            return bool(matches)
+        if pred == "ax_node_absent":
+            return not matches
         want_state = str(spec.get("state") or "").strip().lower()
-        matches = ctx.find_ax_matches(target=target, element_id=spec.get("element_id"), app_filter=app_filter)
         return len(matches) == 1 and want_state in matches[0].states
 
     if pred == "ax_value_equals":

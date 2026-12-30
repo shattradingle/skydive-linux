@@ -109,6 +109,7 @@ class SeatAXTree(AXTreeDiffer):
         try:
             return self._request("snapshot_atspi", *args, **kwargs)
         except OSError as exc:
+            self.ingest_nodes([])
             return {"mode": "unavailable", "error": str(exc), "text": "", "count": 0}
 
     def privacy_nodes(self) -> list[dict[str, Any]]:

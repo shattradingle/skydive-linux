@@ -28,7 +28,10 @@ class ElectronHybridHelper:
 
     async def execute(self, intent: dict[str, Any], ctx: ActionContext) -> dict[str, Any]:
         """Apply the same scoping, stop conditions and policy as the main router."""
-        router = ActionRouter([self.cdp, self.atspi], mode="semantic_only")
+        router = ActionRouter(
+            [self.cdp, self.atspi], mode="semantic_only",
+            allow_unavailable_cdp_fallback=self.atspi.ax is not None or getattr(ctx.runtime, "ax", None) is not None,
+        )
         result = await router.execute(intent, ctx)
         route = {"browser_cdp": "cdp", "atspi_direct": "atspi_fallback"}.get(result["route"])
         if route:

@@ -18,11 +18,11 @@ from typing import Any
 
 import httpx
 
-from .contracts import CONTRACT_VERSION, validate_action
+from .contracts import CONTRACT_VERSION, can_replan_after, is_irreversible_command, validate_action
 from .executor import ExecutorSettings
 from .input_guard import ClickPacing, UserInputConflict
 from .native_client import NativeWaylandClient
-from .planner import HierarchicalConfig, HierarchicalPlanner, SEMANTIC_INTENT_TYPES, is_irreversible_command
+from .planner import HierarchicalConfig, HierarchicalPlanner, SEMANTIC_INTENT_TYPES
 from .policy import redact_for_log, resolve_api_key, validate_api_endpoint
 from .privacy_mask import outbound_jpeg
 from .procedures import ProcedureStore
@@ -389,7 +389,7 @@ class SeatboxAgent:
         failed_status = ""
         failed_reason = ""
         failed_cmd_type = ""
-        failed_irreversible = False
+        irreversible = False
         finished_reason = ""
         verified_any = False
         first_tok_recorded = False
@@ -483,6 +483,7 @@ class SeatboxAgent:
                             turn_results.append({"ok": False, "status": "blocked", "error": "Request fresh AX data first"})
                             failed_status = "blocked"
                             failed_reason = "missing_ax_snapshot"
+                            stop_now = True
                             break
                         if first_action:
                             self.timing.record("sendToFirstAction", monotonic_ms() - t_send)
@@ -496,6 +497,7 @@ class SeatboxAgent:
                             finished_reason = f"interrupted: {e}"
                             break
                         if upd.op == "ready":
+                            irreversible |= is_irreversible_command(cmd, res)
                             turn_results.append(res)
                             if trace is not None:
                                 trace.record_action(cmd, res, turn=turn)
@@ -508,7 +510,6 @@ class SeatboxAgent:
                                     res.get("error") or res.get("skipped") or res.get("cancelled") or "action_failed"
                                 )
                                 failed_cmd_type = ctype
-                                failed_irreversible = is_irreversible_command(cmd, res)
                                 stop_now = True
                                 break
                             if res.get("status") == "verified":
@@ -532,7 +533,7 @@ class SeatboxAgent:
             "failed_status": failed_status,
             "failed_reason": failed_reason,
             "failed_cmd_type": failed_cmd_type,
-            "failed_irreversible": failed_irreversible,
+            "irreversible": irreversible,
             "verified_any": verified_any,
             "finished_reason": finished_reason,
         }
@@ -564,6 +565,7 @@ class SeatboxAgent:
         failed_reason = ""
         verified_any = False
         unverified_action = False
+        irreversible = False
         replan_count = 0
         attempts = 0
         repeated_unchanged = 0
@@ -620,8 +622,9 @@ class SeatboxAgent:
                     failed_status = outcome["failed_status"]
                     failed_reason = outcome["failed_reason"]
                     verified_any |= outcome["verified_any"]
+                    irreversible |= outcome["irreversible"]
                     unverified_action |= any(
-                        res.get("type") != "inspect" and res.get("status") != "verified"
+                        res.get("ok") and res.get("type") != "inspect" and res.get("status") != "verified"
                         for res in outcome["results"]
                     )
 
@@ -632,16 +635,8 @@ class SeatboxAgent:
 
                     # Allow at most one automatic replan on a recoverable, non-irreversible failure.
                     just_replanned = False
-                    recoverable_fail = (
-                        bool(failed_status)
-                        and not interrupted
-                        and not outcome.get("failed_irreversible", False)
-                        and (
-                            failed_status in ("absent", "unverified")
-                            or "stale" in failed_reason
-                            or "focus" in failed_reason
-                            or "timed_out" in failed_status
-                        )
+                    recoverable_fail = not interrupted and can_replan_after(
+                        failed_status, irreversible=irreversible or unverified_action,
                     )
                     if recoverable_fail and replan_count < eff_max_replans and turn < eff_max_turns:
                         replan_count += 1

@@ -41,6 +41,27 @@ def is_irreversible_action(cmd: dict[str, Any]) -> bool:
     return False
 
 
+def is_irreversible_command(cmd: dict[str, Any], result: dict[str, Any] | None = None) -> bool:
+    """True when an action must never be automatically retried/replanned on failure."""
+    ctype = str(cmd.get("type") or "").strip().lower()
+    if is_irreversible_action(cmd):
+        return True
+    if ctype in ("press", "key") and str(cmd.get("key") or "").strip().lower() in ("enter", "return"):
+        return True
+    if isinstance(result, dict):
+        if bool(result.get("irreversible")):
+            return True
+        err = str(result.get("error") or result.get("reason") or result.get("skipped") or "")
+        if "policy_denied" in err or "irreversible" in err:
+            return True
+    return False
+
+
+def can_replan_after(status: str, *, irreversible: bool) -> bool:
+    """Only pre-dispatch misses can safely hand control back to the planner."""
+    return not irreversible and status in {"absent", "unsupported"}
+
+
 def is_idempotent_recoverable(cmd: dict[str, Any]) -> bool:
     """Only readback-verified idempotent mutations (set_value, ensure_checked) may auto-retry once."""
     if not isinstance(cmd, dict) or is_irreversible_action(cmd):
@@ -143,9 +164,12 @@ def validate_action(cmd: Any) -> tuple[bool, str]:
     for key in ("timeout_ms", "poll_ms", "hold_ms", "duration_ms", "ms", "interval_ms", "settle_ms", "verify_poll_ms"):
         if key in cmd and (not _is_finite_number(cmd[key]) or not 0 <= cmd[key] <= 300_000):
             return False, f"{kind} invalid duration '{key}'"
-    for key in ("target", "selector", "visual_target", "description", "app", "command", "url", "url_contains", "button", "name", "speed", "coord_space"):
+    for key in ("frame", "iframe", "role", "target", "selector", "visual_target", "description", "app", "command", "url", "url_contains", "button", "name", "speed", "coord_space"):
         if key in cmd and cmd[key] is not None and not isinstance(cmd[key], str):
             return False, f"{kind} requires string '{key}'"
+    for key in ("exact", "irreversible", "copy_selection"):
+        if key in cmd and type(cmd[key]) is not bool:
+            return False, f"{kind} requires boolean '{key}'"
     for key in ("element_id", "page_index", "limit", "offset"):
         if key in cmd and (type(cmd[key]) is not int or cmd[key] < 0):
             return False, f"{kind} invalid integer '{key}'"

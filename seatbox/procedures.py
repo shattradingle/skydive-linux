@@ -5,11 +5,12 @@ import asyncio
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from .contracts import CONTRACT_VERSION, validate_action
+from .contracts import CONTRACT_VERSION, can_replan_after, is_irreversible_command, validate_action
 from .executor import DesktopExecutor
 from .input_guard import UserInputConflict
 from .predicates import validate_predicate_spec
@@ -323,7 +324,7 @@ class ProcedureRunner:
         t0 = monotonic_ms()
         ok, err = validate_procedure(proc)
         if not ok:
-            return _receipt(proc.name, t0, ok=False, status="failed", fallback=True, error=err)
+            return _receipt(proc.name, t0, ok=False, status="failed", fallback=False, error=err)
         if cancel_event is not None and cancel_event.is_set():
             await self._release_inputs()
             return _receipt(proc.name, t0, ok=False, status="interrupted", fallback=False, reason="cancelled_by_user")
@@ -331,17 +332,20 @@ class ProcedureRunner:
         for step in proc.steps:
             cmd, cmd_err = _build_step_command(step, params or {})
             if cmd is None:
-                return _receipt(proc.name, t0, ok=False, status="failed", fallback=True, error=cmd_err)
+                return _receipt(proc.name, t0, ok=False, status="failed", fallback=False, error=cmd_err)
             valid, reason = validate_action(cmd)
             if not valid:
-                return _receipt(proc.name, t0, ok=False, status="failed", fallback=True, error=reason)
+                return _receipt(proc.name, t0, ok=False, status="failed", fallback=False, error=reason)
             commands.append(cmd)
         if self.executor is not None:
             for cmd in [*({"type": "wait_until", **pre} for pre in proc.prerequisites), *commands]:
                 allowed, reason = self.executor._authorize(cmd)
                 if not allowed:
                     return _receipt(proc.name, t0, ok=False, status="blocked", fallback=False, error=reason)
-        drift = await self._check_preconditions(proc, current_app_class, current_app_version, ctx)
+        eff_ctx = ctx or ActionContext()
+        if self.executor is not None and eff_ctx.runtime is None:
+            eff_ctx = replace(eff_ctx, runtime=self.executor.runtime or SimpleNamespace(executor=self.executor))
+        drift = await self._check_preconditions(proc, current_app_class, current_app_version, eff_ctx)
         if drift:
             return _receipt(
                 proc.name, t0, ok=False, status="blocked", fallback=True,
@@ -350,8 +354,8 @@ class ProcedureRunner:
 
         results: list[dict[str, Any]] = []
         verified_steps = 0
+        irreversible = False
         total_planner_calls = 0
-        eff_ctx = ctx or ActionContext()
 
         for idx, cmd in enumerate(commands):
             if cancel_event is not None and cancel_event.is_set():
@@ -380,12 +384,14 @@ class ProcedureRunner:
                 )
             total_planner_calls += int(res.get("planner_calls", 0) or 0)
             results.append(res)
+            irreversible |= is_irreversible_command(cmd, res)
             if not res.get("ok"):
                 st = str(res.get("status") or "failed")
                 if st in ("absent", "ambiguous", "unverified", "unsupported"):
                     proc.drift_invalidated = True
                 return _receipt(
-                    proc.name, t0, ok=False, status=st, fallback=True,
+                    proc.name, t0, ok=False, status=st,
+                    fallback=verified_steps == idx and can_replan_after(st, irreversible=irreversible),
                     planner_calls=total_planner_calls,
                     drift_invalidated=proc.drift_invalidated,
                     failed_step=idx, completed_prefix=idx, skipped_suffix=len(proc.steps) - idx - 1,

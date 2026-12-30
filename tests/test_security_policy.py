@@ -287,7 +287,9 @@ def test_http_and_ws_return_only_masked_images(monkeypatch):
     _outbound_fixture(monkeypatch)
     with TestClient(create_app()) as client:
         _assert_masked(client.get("/frame.jpg").content)
-        post = client.post("/batch", json={"actions": [], "snapshot_after": True})
+        assert client.post("/batch", json={"actions": [], "cursor_speed": "fastest"}).status_code == 422
+        post = client.post("/batch", json={"actions": [], "snapshot_after": True, "cursor_speed": "instant"})
+        assert post.status_code == 200
         _assert_masked(base64.b64decode(post.json()["frame"]["jpeg_b64"]))
         with client.websocket_connect("/ws") as ws:
             ws.send_json({"op": "snapshot"})
@@ -338,3 +340,41 @@ async def test_ring_protects_pixels_at_capture_even_after_the_field_disappears(m
         _assert_masked(cached.jpeg_bytes)
     finally:
         await state.ring.stop()
+
+
+async def test_failed_privacy_scan_keeps_completed_batch_and_masks_every_pixel(monkeypatch):
+    from seatbox.ax_tree import AXTreeDiffer
+    from seatbox.mcp_server import SeatboxMCPServer
+
+    _outbound_fixture(monkeypatch)
+
+    def disconnected(_ax):
+        raise OSError("private_atspi_disconnected")
+
+    monkeypatch.setattr(AXTreeDiffer, "privacy_nodes", disconnected)
+    srv = SeatboxMCPServer()
+    srv._ensure_started = AsyncMock()
+    action = {"type": "vfs", "op": "write", "path": "receipt", "content": "done"}
+    msg = await srv._call_tool("seatbox_batch", {"actions": [action], "snapshot_after": True})
+    receipt = json.loads(msg["content"][0]["text"])
+    assert receipt["ok"] and receipt["completed_prefix"] == 1, receipt
+    raw = base64.b64decode(msg["content"][1]["data"])
+    assert np.asarray(Image.open(io.BytesIO(raw))).max() < 10
+
+
+async def test_post_batch_native_failure_keeps_action_receipts(monkeypatch):
+    from seatbox.mcp_server import SeatboxMCPServer
+    from seatbox.native_client import NativeWaylandClient
+
+    _outbound_fixture(monkeypatch)
+    monkeypatch.setattr(NativeWaylandClient, "capture", AsyncMock(side_effect=RuntimeError("disconnected")))
+    srv = SeatboxMCPServer()
+    srv._ensure_started = AsyncMock()
+    args = {"actions": [{"type": "vfs", "op": "write", "path": "receipt", "content": "ok"}], "snapshot_after": True}
+    msg = await srv._call_tool("seatbox_batch", args)
+    with TestClient(create_app()) as client:
+        post = client.post("/batch", json=args)
+        assert post.status_code == 200
+    for receipt in (json.loads(msg["content"][0]["text"]), post.json()):
+        assert receipt["ok"] and receipt["completed_prefix"] == 1
+        assert receipt["snapshot_error"] and "frame" not in receipt

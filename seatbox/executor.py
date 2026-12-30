@@ -13,7 +13,7 @@ from .adapters.electron_helper import ElectronHybridHelper
 from .adapters.terminal_adapter import TerminalAdapter, is_terminal_window
 from .adapters.vision_pointing import VisionPointingAdapter
 from .adapters.visual_tracker import VisualTrackerAdapter
-from .ax_tree import ACTIONABLE_ROLES, AXTreeDiffer
+from .ax_tree import ACTIONABLE_ROLES, TOGGLE_ROLES, AXTreeDiffer
 from .contracts import (
     is_idempotent_recoverable,
     is_irreversible_action,
@@ -658,8 +658,10 @@ class DesktopExecutor:
         element_id: int | None = None,
         app_filter: str | None = None,
         prefer_actionable: bool = False,
-    ) -> list[Any]:
-        self.ax.snapshot_atspi(app_filter=app_filter, disable_diff=True)
+    ) -> list[Any] | None:
+        snapshot = self.ax.snapshot_atspi(app_filter=app_filter, disable_diff=True)
+        if snapshot.get("mode") == "unavailable" or snapshot.get("truncated"):
+            return None
         if element_id is not None:
             node = self.ax.get_element(int(element_id))
             return [node] if node is not None else []
@@ -716,6 +718,8 @@ class DesktopExecutor:
             matches = self._find_ax_matches(
                 target=target, element_id=element_id, app_filter=app_filter, prefer_actionable=True,
             )
+            if matches is None:
+                return {"ok": False, "status": "unavailable", "type": "activate", "error": "incomplete_ax_snapshot"}
             if not matches:
                 return {"ok": False, "status": "absent", "type": "activate", "error": f"target_absent:{target or element_id}"}
             if len(matches) > 1:
@@ -756,6 +760,8 @@ class DesktopExecutor:
         desired = bool(cmd.get("checked", True))
 
         matches = self._find_ax_matches(target=target, element_id=element_id, app_filter=app_filter)
+        if matches is None:
+            return {"ok": False, "status": "unavailable", "type": "ensure_checked", "error": "incomplete_ax_snapshot"}
         if not matches:
             return {"ok": False, "status": "absent", "type": "ensure_checked", "error": f"target_absent:{target or element_id}"}
         if len(matches) > 1:
@@ -764,6 +770,8 @@ class DesktopExecutor:
         if "disabled" in node.states:
             return {"ok": False, "status": "blocked", "type": "ensure_checked", "error": f"target_disabled:{node.name}"}
 
+        if node.role.lower() not in TOGGLE_ROLES and "checked" not in node.states:
+            return {"ok": False, "status": "unsupported", "type": "ensure_checked", "error": "not_toggleable"}
         is_checked = "checked" in node.states
         if is_checked == desired:
             return self._finish_action(t0, {
@@ -784,7 +792,10 @@ class DesktopExecutor:
         poll_s = max(0.002, float(cmd.get("verify_poll_ms", 15.0)) / 1000.0)
         for attempt in range(verify_retries):
             fresh = self._find_ax_matches(target=target, element_id=element_id, app_filter=app_filter)
-            if len(fresh) == 1 and (("checked" in fresh[0].states) == desired):
+            if (fresh and len(fresh) == 1 and fresh[0].native_key == node.native_key
+                    and fresh[0].role == node.role and "disabled" not in fresh[0].states
+                    and (fresh[0].role.lower() in TOGGLE_ROLES or "checked" in fresh[0].states)
+                    and ("checked" in fresh[0].states) == desired):
                 return self._finish_action(t0, {
                     "ok": True,
                     "status": "verified",
@@ -937,6 +948,18 @@ class DesktopExecutor:
             return self.client.hypr.active_window()
         return None
 
+    async def _review_action(self, cmd: dict[str, Any]) -> dict[str, Any] | None:
+        kind = str(cmd["type"]).strip().lower()
+        irreversible = is_irreversible_action(cmd)
+        if irreversible and self.pacing.mode == "review" and self.pacing.reviewer is None:
+            return {"ok": False, "status": "blocked", "type": kind,
+                    "cancelled": "irreversible_confirmation_required", "error": "irreversible_confirmation_required"}
+        if irreversible or kind in ("click", "double_click", "right_click", "middle_click", "drag", "confirm"):
+            if not await self.pacing.gate(cmd, force=irreversible):
+                return {"ok": False, "status": "blocked", "type": kind, "cancelled": "click_pacing_rejected",
+                        "error": "irreversible_action_rejected" if irreversible else "click_pacing_rejected"}
+        return None
+
     async def _route(self, kind: str, cmd: dict[str, Any]) -> dict[str, Any]:
         seat = getattr(self.runtime, "seat", None)
         window = None
@@ -996,40 +1019,16 @@ class DesktopExecutor:
             if not g_ok:
                 return {"ok": False, "status": "unsupported", "type": kind, "error": g_err}
 
-        irreversible = is_irreversible_action(cmd)
-        if irreversible:
-            if self.pacing.mode == "review" and self.pacing.reviewer is None:
-                return {
-                    "ok": False,
-                    "status": "blocked",
-                    "type": kind,
-                    "cancelled": "irreversible_confirmation_required",
-                    "error": "irreversible_confirmation_required",
-                }
-            if self.pacing.reviewer is not None:
-                prev_mode = self.pacing.mode
-                self.pacing.mode = "review"
-                try:
-                    allowed = await self.pacing.gate(cmd)
-                finally:
-                    self.pacing.mode = prev_mode
-                if not allowed:
-                    return {
-                        "ok": False,
-                        "status": "blocked",
-                        "type": kind,
-                        "cancelled": "click_pacing_rejected",
-                        "error": "irreversible_action_rejected",
-                    }
-        elif kind in ("click", "double_click", "right_click", "drag", "confirm") and not await self.pacing.gate(cmd):
-            return {"ok": False, "cancelled": "click_pacing_rejected"}
-
         if (kind in _ROUTED_ACTIONS
                 or (kind in ("activate", "click") and cmd.get("visual_target"))
                 or (kind in ("set_value", "activate", "ensure_checked") and (
                     cmd.get("selector") or (self.browser_url and not cmd.get("app") and
                                              (cmd.get("name") or cmd.get("target")))))):
             return self._finish_action(t0, await self._route(kind, cmd))
+
+        rejection = await self._review_action(cmd)
+        if rejection is not None:
+            return rejection
 
         if kind == "move":
             await self._guard_check("pointer")
@@ -1088,7 +1087,10 @@ class DesktopExecutor:
             if ms > 0:
                 await asyncio.sleep(ms / 1000.0)
         elif kind == "clipboard_read":
-            return self._finish_action(t0, {"ok": True, "type": "clipboard_read", "text": self.client.clipboard_get() or ""})
+            text = self.client.clipboard_get()
+            if text is None:
+                return {"ok": False, "status": "unavailable", "type": kind, "error": "clipboard_unavailable"}
+            return self._finish_action(t0, {"ok": True, "status": "verified", "type": kind, "text": text})
         elif kind == "focus_window":
             out = self.client.hypr.focus_window(
                 address=cmd.get("address"),
@@ -1208,7 +1210,7 @@ class DesktopExecutor:
 
             status = str(
                 res.get("status")
-                or ("verified" if res.get("ok") else ("blocked" if res.get("skipped") or res.get("cancelled") else "failed"))
+                or ("executed_unverified" if res.get("ok") else ("blocked" if res.get("skipped") or res.get("cancelled") else "failed"))
             )
             if not res.get("ok") and irreversible and status in ("timed_out", "failed"):
                 status = "unverified"

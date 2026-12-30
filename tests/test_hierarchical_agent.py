@@ -377,3 +377,74 @@ async def test_agent_mixed_receipts_do_not_compile_and_cdp_is_scoped(tmp_path):
     with pytest.raises(OSError):
         await ag.run("Unwritable trace", trace_path=str(tmp_path))
     ag.start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("procedure", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_dispatch_verification_policy_is_consistent(tmp_path, procedure, strict):
+    store = ProcedureStore(tmp_path / "procs.json")
+    if procedure:
+        store.save(Procedure("submit", "demo", "1", [ProcedureStep("activate", "Submit")]))
+    agent = SeatboxAgent(config=AgentConfig(require_verified=strict), procedure_store=store)
+    agent.start, agent.close = AsyncMock(), AsyncMock()
+    agent.executor.execute = AsyncMock(return_value={"ok": True, "status": "completed_unverified"})
+    agent._run_visual_loop = AsyncMock(side_effect=AssertionError("must not repeat a dispatch"))
+    result = await agent.run("submit", intents=[{"type": "activate", "target": "Submit"}])
+    assert result["route"] == ("procedure" if procedure else "semantic_router")
+    assert result["ok"] == result["finished"] == (not strict)
+    assert not result["verified"]
+    assert result["status"] == ("unverified" if strict else "executed_unverified")
+    agent.executor.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("procedure", [False, True])
+@pytest.mark.parametrize("failure,budget,prefix", [
+    ("protected", 1, False), ("ambiguous", 1, False), ("failed", 1, False),
+    ("blocked", 1, False), ("unverified", 1, False), ("timed_out", 1, False),
+    ("absent", 0, False), ("absent", 1, True),
+])
+async def test_unsafe_replan_never_starts_visual_loop(tmp_path, procedure, failure, budget, prefix):
+    store = ProcedureStore(tmp_path / "procs.json")
+    steps = [ProcedureStep("activate", "Save")]
+    if prefix:
+        steps.insert(0, ProcedureStep("activate", "Confirm", extra={"irreversible": True}))
+    if procedure:
+        store.save(Procedure("save", "demo", "1", steps))
+    intents = [{"type": step.action_type, "target": step.target, **step.extra} for step in steps]
+    agent = SeatboxAgent(config=AgentConfig(max_replans=budget), procedure_store=store)
+    agent.start, agent.close = AsyncMock(), AsyncMock()
+    agent._run_visual_loop = AsyncMock(side_effect=AssertionError("unsafe replan"))
+    replies = [{"ok": True, "status": "verified"}] if prefix else []
+    agent.executor.execute = AsyncMock(side_effect=[*replies, {"ok": False, "status": failure}])
+    result = await agent.run("save", intents=intents)
+    assert not result["ok"] and result["status"] == failure and result["replan_count"] == 0
+    assert agent.executor.execute.await_count == len(steps)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("procedure", [False, True])
+async def test_irreversible_action_reviewed_once_before_adapter_dispatch(tmp_path, procedure):
+    from seatbox.input_guard import ClickPacing
+
+    store = ProcedureStore(tmp_path / "procs.json")
+    if procedure:
+        store.save(Procedure("submit", "demo", "1", [ProcedureStep("activate", "Submit", extra={"irreversible": True})]))
+    reviewer = AsyncMock(return_value=False)
+    adapter = _StatefulSemanticAdapter()
+    agent = SeatboxAgent(procedure_store=store, router=ActionRouter([adapter]), pacing=ClickPacing(reviewer=reviewer))
+    agent.start, agent.close = AsyncMock(), AsyncMock()
+    agent._run_visual_loop = AsyncMock(side_effect=AssertionError("rejected"))
+    result = await agent.run("submit", intents=[{"type": "activate", "target": "Submit", "irreversible": True}])
+    assert result["status"] == "blocked" and not result["ok"]
+    reviewer.assert_awaited_once()
+    assert not adapter.calls
+
+
+@pytest.mark.asyncio
+async def test_guarded_statusless_action_is_not_verified():
+    executor = SeatboxAgent().executor
+    executor.execute = AsyncMock(return_value={"ok": True})
+    result = await executor.execute_guarded({"type": "press", "key": "Tab"})
+    assert result["status"] == "executed_unverified" and result["ok"] and not result["verified"]

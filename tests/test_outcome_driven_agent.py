@@ -94,6 +94,10 @@ async def test_ensure_checked_is_idempotent_across_repeated_calls():
     ax = _make_ax_with_harness(h)
     ex = DesktopExecutor(h, fence=FrameSubmissionFence(), guard=InputGuard(enabled=False), ax=ax, settings=ExecutorSettings(press_ms=0))
 
+    for desired in (False, True):
+        rejected = await ex.execute({"type": "ensure_checked", "target": "Apply", "checked": desired})
+        assert not rejected["ok"] and rejected["status"] == "unsupported" and not h.clicks
+
     # First call: unchecked -> clicks once and verifies checked=True
     r1 = await ex.execute({"type": "ensure_checked", "target": "Enable dark mode", "checked": True})
     assert r1["ok"] is True
@@ -253,3 +257,15 @@ async def test_agent_replans_once_after_recoverable_failure_and_never_retries_ir
     assert res2["ok"] is False
     assert calls_irr == 1
     assert res2["replan_count"] == 0
+
+
+async def test_absence_needs_an_explicit_target_and_complete_snapshot():
+    ax = AXTreeDiffer()
+    ex = DesktopExecutor(InteractiveDialogHarness(), fence=FrameSubmissionFence(), guard=InputGuard(enabled=False), ax=ax)
+    cmd = {"type": "wait_until", "predicate": "ax_node_absent", "timeout_ms": 1}
+    assert (await ex.execute(cmd))["status"] == "failed"
+    for snap in ({"mode": "unavailable"}, {"mode": "full", "truncated": True}):
+        ax.set_snapshot_provider(lambda **_kwargs: snap)
+        assert not (await ex.execute({**cmd, "target": "Dialog"}))["ok"]
+    ax.set_snapshot_provider(lambda **_kwargs: {"mode": "full", "count": 0})
+    assert (await ex.execute({**cmd, "target": "Dialog"}))["status"] == "verified"

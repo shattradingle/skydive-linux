@@ -136,7 +136,19 @@ def _load_atspi() -> tuple[Any | None, str]:
         return None, str(exc)
 
 
-def _iter_atspi_apps(desktop: Any, app_filter: str | None) -> Iterator[tuple[str, Any]]:
+def _app_pid(app_acc: Any) -> int:
+    fn = getattr(app_acc, "get_process_id", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return -1
+    return -1
+
+
+def _iter_atspi_apps(desktop: Any, app_filter: str | None) -> Iterator[tuple[str, Any, str]]:
+    """Build identical paths in snapshots and direct lookups, even for duplicate app names."""
+    instances: dict[tuple[str, int], int] = {}
     n_apps = desktop.get_child_count()
     for i in range(n_apps):
         app = desktop.get_child_at_index(i)
@@ -145,7 +157,10 @@ def _iter_atspi_apps(desktop: Any, app_filter: str | None) -> Iterator[tuple[str
         aname = (app.get_name() or "").strip()
         if app_filter and app_filter.lower() not in aname.lower():
             continue
-        yield aname, app
+        pid = _app_pid(app)
+        ordinal = instances.get((aname, pid), 0)
+        instances[aname, pid] = ordinal + 1
+        yield aname, app, f"app[{aname}]@{pid}.{ordinal}"
 
 
 def _extract_atspi_bounds(atspi_mod: Any, acc: Any, label: str = "") -> tuple[int, int, int, int] | None:
@@ -181,13 +196,13 @@ def _set_atspi_editable_text(atspi_mod: Any, edit_iface: Any, value: str) -> boo
     return bool(res)
 
 
-def _do_atspi_default_action(atspi_mod: Any, action_iface: Any) -> bool:
+def _do_atspi_default_action(atspi_mod: Any, action_iface: Any) -> bool | None:
     """Invoke explicit Atspi.Action.do_action preferring primary interactive actions over index 0."""
     act_cls = getattr(atspi_mod, "Action", None)
     n_fn = getattr(act_cls, "get_n_actions", None) if act_cls is not None else None
     n_actions = int(n_fn(action_iface) if callable(n_fn) else action_iface.get_n_actions())
     if n_actions <= 0:
-        return False
+        return None
     chosen_idx = 0
     if n_actions > 1:
         name_fn = None
@@ -615,8 +630,8 @@ class AXTreeDiffer:
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _log.debug("AT-SPI editable walk failed at depth %d: %s", depth, exc)
 
-        for aname, app in _iter_atspi_apps(desktop, app_filter):
-            walk(app, f"app[{aname}]", 0)
+        for _, app, path in _iter_atspi_apps(desktop, app_filter):
+            walk(app, path, 0)
 
         if exact_candidates:
             candidates = exact_candidates
@@ -703,8 +718,8 @@ class AXTreeDiffer:
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _log.debug("AT-SPI editable write walk failed at depth %d: %s", depth, exc)
 
-        for aname, app in _iter_atspi_apps(desktop, app_filter):
-            walk(app, f"app[{aname}]", 0)
+        for _, app, path in _iter_atspi_apps(desktop, app_filter):
+            walk(app, path, 0)
 
         if exact_matches:
             matches = exact_matches
@@ -735,14 +750,15 @@ class AXTreeDiffer:
                 return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_editable_text_interface")
             applied = _set_atspi_editable_text(atspi_mod, eti, value)
             if not applied:
-                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="set_text_contents_returned_false")
+                return SemanticActionResult(status="failed", role=role, name=name, match_count=1, error="set_text_contents_returned_false")
             self.revision += 1
             return SemanticActionResult(
                 status="ok", ok=True, route="atspi_editable_text", role=role, name=name, match_count=1,
             )
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            _log.debug("AT-SPI set_text_contents failed for %s: %s", name, exc)
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def do_default_action(
         self,
@@ -805,8 +821,8 @@ class AXTreeDiffer:
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _log.debug("AT-SPI action walk failed at depth %d: %s", depth, exc)
 
-        for aname, app in _iter_atspi_apps(desktop, app_filter):
-            walk(app, f"app[{aname}]", 0)
+        for _, app, path in _iter_atspi_apps(desktop, app_filter):
+            walk(app, path, 0)
 
         if exact_matches:
             matches = exact_matches
@@ -828,15 +844,19 @@ class AXTreeDiffer:
             ai = acc.get_action_iface()
             if ai is None:
                 return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_action_interface")
-            if not _do_atspi_default_action(atspi_mod, ai):
-                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="do_action_returned_false")
+            applied = _do_atspi_default_action(atspi_mod, ai)
+            if applied is None:
+                return SemanticActionResult(status="unsupported", role=role, name=name, match_count=1, error="no_actions")
+            if not applied:
+                return SemanticActionResult(status="failed", role=role, name=name, match_count=1, error="do_action_returned_false")
             self.revision += 1
             return SemanticActionResult(
                 status="ok", ok=True, route="atspi_action", role=role, name=name, match_count=1,
             )
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            _log.debug("AT-SPI do_action failed for %s: %s", name, exc)
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def _find_matching_nodes(
         self,
@@ -888,8 +908,8 @@ class AXTreeDiffer:
             except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
                 _log.debug("AT-SPI semantic walk failed at depth %d: %s", depth, exc)
 
-        for aname, app in _iter_atspi_apps(desktop, app_filter):
-            walk(app, f"app[{aname}]", 0)
+        for _, app, path in _iter_atspi_apps(desktop, app_filter):
+            walk(app, path, 0)
 
         if exact_matches:
             matches = exact_matches
@@ -972,8 +992,11 @@ class AXTreeDiffer:
             )
         try:
             ai = acc.get_action_iface()
-            if ai is None or not _do_atspi_default_action(atspi_mod, ai):
-                return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="toggle_action_unsupported")
+            applied = _do_atspi_default_action(atspi_mod, ai) if ai is not None else None
+            if applied is None:
+                return SemanticActionResult(status="unsupported", role=role, name=name, match_count=1, error="toggle_action_unsupported")
+            if not applied:
+                return SemanticActionResult(status="failed", role=role, name=name, match_count=1, error="toggle_action_returned_false")
             matched = self._poll_until(lambda: ("checked" in _read_states(acc, fresh=True)) == checked)
             now_checked = checked if matched else ("checked" in _read_states(acc, fresh=True))
             self.revision += 1
@@ -988,7 +1011,9 @@ class AXTreeDiffer:
                 evidence={"checked_state": now_checked, "already_satisfied": False},
             )
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def select_option(
         self,
@@ -1028,7 +1053,9 @@ class AXTreeDiffer:
         try:
             n_children = int(acc.get_child_count())
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
         chosen_idx: int | None = None
         chosen_label = ""
@@ -1090,7 +1117,10 @@ class AXTreeDiffer:
                 )
             if chosen_child is not None:
                 ai = chosen_child.get_action_iface()
-                if ai is not None and _do_atspi_default_action(atspi_mod, ai):
+                applied = _do_atspi_default_action(atspi_mod, ai) if ai is not None else None
+                if applied is False:
+                    return SemanticActionResult(status="failed", role=role, name=name, match_count=1, error="selection_action_returned_false")
+                if applied:
                     self.revision += 1
                     is_sel = "selected" in _read_states(chosen_child)
                     return SemanticActionResult(
@@ -1100,7 +1130,9 @@ class AXTreeDiffer:
                     )
             return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error="no_selection_interface")
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def set_numeric_value(
         self,
@@ -1145,7 +1177,9 @@ class AXTreeDiffer:
                 evidence={"numeric_value_match": True, "value": now_v, "min": min_v, "max": max_v},
             )
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def grab_focus(
         self,
@@ -1179,7 +1213,9 @@ class AXTreeDiffer:
                 evidence={"focused": focused},
             )
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            return SemanticActionResult(status="unsupported", ok=False, role=role, name=name, match_count=1, error=str(exc))
+            return SemanticActionResult(
+                status="failed", role=role, name=name, match_count=1, error=f"atspi_error:{type(exc).__name__}",
+            )
 
     def privacy_nodes(self) -> list[dict[str, Any]]:
         """Scan all applications without disturbing element IDs or the caller's diff."""
@@ -1208,18 +1244,24 @@ class AXTreeDiffer:
     ) -> dict[str, Any]:
         """Extract active-window scoped AT-SPI2 tree with focus-neighborhood priority & wrapper compression."""
         if self._snapshot_provider is not None:
-            return self._snapshot_provider(app_filter=app_filter, disable_diff=disable_diff)
+            snapshot = self._snapshot_provider(app_filter=app_filter, disable_diff=disable_diff)
+            if snapshot.get("mode") == "unavailable":
+                self.ingest_nodes([])
+            return snapshot
 
         t0 = time.perf_counter()
         atspi_mod, desktop, derr = self._get_atspi_desktop()
         if atspi_mod is None or desktop is None:
+            self.ingest_nodes([])
             return {
                 "mode": "unavailable", "error": derr, "text": "",
                 "total_seen": 0, "emitted": 0, "truncated": False,
                 "scoped_app": "", "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
 
-        all_apps = list(_iter_atspi_apps(desktop, app_filter))
+        apps = list(_iter_atspi_apps(desktop, app_filter))
+        all_apps = [(name, app) for name, app, _ in apps]
+        app_paths = {id(app): path for _, app, path in apps}
         if not all_apps:
             self.ingest_nodes([])
             return {
@@ -1227,15 +1269,6 @@ class AXTreeDiffer:
                 "total_seen": 0, "emitted": 0, "truncated": False,
                 "scoped_app": "", "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
-
-        def _app_pid(app_acc: Any) -> int:
-            fn = getattr(app_acc, "get_process_id", None)
-            if callable(fn):
-                try:
-                    return int(fn())
-                except (AttributeError, RuntimeError, TypeError, ValueError):
-                    return -1
-            return -1
 
         def _has_active_frame(app_acc: Any) -> bool:
             try:
@@ -1417,10 +1450,11 @@ class AXTreeDiffer:
                             name if (is_interesting and name) else parent_name,
                         )
                 except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    truncated_walk = True
                     _log.debug("AT-SPI node walk failed at %s: %s", path, exc)
 
             for aname, app in apps_to_walk:
-                walk(app, f"app[{aname}]", 0, 0, -1, "application", aname)
+                walk(app, app_paths[id(app)], 0, 0, -1, "application", aname)
             return collected, seen, truncated_walk
 
         collected, total_seen, was_truncated = _collect_from_apps(target_apps)

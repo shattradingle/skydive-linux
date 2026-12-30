@@ -81,7 +81,9 @@ class ActionRouter:
         adapters: Sequence[ActionAdapter] | None = None,
         *,
         mode: str | None = None,
+        allow_unavailable_cdp_fallback: bool = False,
     ) -> None:
+        self._allow_unavailable_cdp_fallback = allow_unavailable_cdp_fallback
         self._explicit_mode = _normalize_mode(mode) if mode is not None else None
         self._adapters: dict[str, ActionAdapter] = {}
         if adapters:
@@ -157,6 +159,7 @@ class ActionRouter:
         last_status = "unsupported"
         last_error = f"no_adapter_handled:{intent.get('type')}"
 
+        review = getattr(executor, "_review_action", None)
         for adapter in adapters:
             if not adapter.supports(intent, eff_ctx):
                 attempts.append({
@@ -166,6 +169,15 @@ class ActionRouter:
                     "elapsed_ms": 0.0,
                 })
                 continue
+
+            if review is not None:
+                rejection = await review(intent)
+                if rejection is not None:
+                    return make_v3_receipt(
+                        ok=False, status="blocked", route="none", attempts=attempts, seat_id=eff_ctx.seat_id,
+                        error=rejection["error"], extra={"cancelled": rejection["cancelled"]},
+                    )
+                review = None
 
             at0 = monotonic_ms()
             try:
@@ -254,6 +266,13 @@ class ActionRouter:
                 last_status = status
                 if err:
                     last_error = err
+                # A missing browser control must never redirect a named action
+                # into another app. Electron can use its scoped AX provider
+                # when there was no CDP connection to inspect in the first place.
+                if (adapter.name == "browser_cdp" and not intent.get("visual_target")
+                        and status in ("absent", "unavailable")
+                        and not (status == "unavailable" and self._allow_unavailable_cdp_fallback)):
+                    break
                 continue
 
             # Unknown non-fallthrough status halts safely rather than clicking blindly

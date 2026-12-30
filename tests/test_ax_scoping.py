@@ -299,3 +299,43 @@ print(json.dumps(snap))
     finally:
         mgr.stop("ax-scope-chrome")
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_duplicate_application_names_preserve_both_protected_fields():
+    ax = AXTreeDiffer()
+    apps = [_SynNode("application", "Editor", pid=pid, children=[
+        _SynNode("password text", "Password", bounds=(x, 15, 35, 12)),
+    ]) for pid, x in [(115, 20), (116, 120)]]
+    desktop = _SynNode("desktop", children=apps)
+    ax.set_desktop_provider(lambda: (_mock_atspi_mod(), desktop))
+    ax.snapshot_atspi()
+    assert len({node.elem_id for node in ax.all_nodes() if node.protected}) == 2
+    assert {n["bounds"] for n in ax.privacy_nodes()} == {(20, 15, 35, 12), (120, 15, 35, 12)}
+    ax.set_desktop_provider(lambda: (None, None))
+    assert ax.snapshot_atspi()["mode"] == "unavailable"
+    assert not ax.all_nodes()
+
+
+@pytest.mark.parametrize("result", [False, RuntimeError("private-field-value")])
+def test_uncertain_atspi_dispatch_does_not_offer_another_route(result):
+    calls = []
+
+    def dispatch(*_args):
+        calls.append(True)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    field = _SynNode("entry", "Customer", states=("sensitive", "editable", "focused"))
+    field.get_editable_text_iface = lambda: SimpleNamespace(set_text_contents=dispatch)
+    button = _SynNode("push button", "Save")
+    button.get_action_iface = lambda: SimpleNamespace(get_n_actions=lambda: 1, do_action=dispatch)
+    desktop = _SynNode("desktop", children=[_SynNode("application", "Demo", children=[field, button])])
+    ax = AXTreeDiffer()
+    ax.set_desktop_provider(lambda: (_mock_atspi_mod(), desktop))
+    write = ax.set_editable_text(value="sample", target_name="Customer")
+    click = ax.do_default_action(target_name="Save")
+    for response in (write, click):
+        assert not response.ok and response.status == "failed"
+        assert "private-field-value" not in response.error
+    assert len(calls) == 2

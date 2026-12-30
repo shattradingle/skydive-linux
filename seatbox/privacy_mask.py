@@ -143,9 +143,13 @@ def outbound_jpeg(runtime: Any, frame: Any, *, crop: tuple[int, int, int, int] |
     ax = getattr(runtime, "ax", None)
     if ax is None or not frame.jpeg_bytes or (policy and not policy.mask_protected_regions):
         return frame.jpeg_bytes, 0
-    known = [{"bounds": n.bounds if n.bounds_valid else None} for n in ax.all_nodes() if is_sensitive_node(n)]
-    if hasattr(ax, "privacy_nodes"):
-        known.extend(ax.privacy_nodes())
+    try:
+        known = [{"bounds": n.bounds if n.bounds_valid else None} for n in ax.all_nodes() if is_sensitive_node(n)]
+        if hasattr(ax, "privacy_nodes"):
+            known.extend(ax.privacy_nodes())
+    except Exception:
+        # A failed scan must not expose pixels or lose a completed action's receipt.
+        known = [{"bounds": None}]
     if not known:
         return frame.jpeg_bytes, 0
     client = runtime.client

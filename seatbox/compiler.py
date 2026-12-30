@@ -30,7 +30,10 @@ _PIXEL_ONLY_ACTIONS: frozenset[str] = frozenset({
 })
 
 _COORD_KEYS: frozenset[str] = frozenset({"x", "y", "from", "to", "from_x", "from_y", "to_x", "to_y"})
-_SAFE_EXTRA_KEYS: frozenset[str] = frozenset({"selector", "role", "app", "exact", "keys", "key", "timeout_ms", "pattern"})
+_SAFE_EXTRA_KEYS: frozenset[str] = frozenset({
+    "selector", "role", "app", "exact", "keys", "key", "timeout_ms", "pattern", "state",
+    "frame", "iframe", "page_index", "irreversible", "submit", "form_submit", "dispatch_events", "wait_until",
+})
 _SECRET_LEAK_RE = re.compile(r"(?:sk-[A-Za-z0-9]{10,}|Bearer\s+[A-Za-z0-9._-]{10,}|data:image/)")
 
 
@@ -144,6 +147,15 @@ class TraceCompiler:
             # Must have a semantic target/selector unless wait_until/hotkey/press/navigate
             if atype in ("set_value", "activate", "ensure_checked", "select_option", "set_numeric", "grab_focus") and not (target or selector):
                 raise CompileError(f"step_{idx}:missing_semantic_target:{atype}")
+
+            # Never drop a targeting constraint or predicate operand on replay.
+            # URLs and literal postconditions may contain private values.
+            if cmd_keys_l & {"url_contains", "element_id", "visual_target"}:
+                raise CompileError(f"step_{idx}:unreplayable_target")
+            if (cmd.get("expect_predicate") or cmd.get("predicate")) and cmd_keys_l & {
+                "value", "option", "text", "path", "url", "pid", "predicates",
+            }:
+                raise CompileError(f"step_{idx}:unreplayable_predicate")
 
             # 4. Extract strictly allowlisted non-literal extra metadata
             extra: dict[str, Any] = {}

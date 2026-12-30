@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 from pathlib import Path
@@ -381,46 +382,28 @@ class BrowserCdpAdapter:
 
     @staticmethod
     def _build_candidates(root: Any, *, role: str, target: str, exact: bool, kind: str) -> list[Any]:
-        candidates: list[Any] = []
         if role:
-            candidates.append(root.get_by_role(role, name=target, exact=exact))
-            if exact:
-                candidates.append(root.get_by_role(role, name=target, exact=False))
-        elif kind == "set_input_files":
-            candidates.extend([
-                root.get_by_label(target, exact=True),
-                root.get_by_label(target, exact=False),
-                root.locator(f'input[type="file"][name="{target}"]'),
-            ])
-        elif kind in ("set_value", "read_value"):
-            candidates.extend([
-                root.get_by_label(target, exact=True),
-                root.get_by_role("textbox", name=target, exact=True),
-                root.get_by_placeholder(target, exact=True),
-                root.get_by_label(target, exact=False),
-            ])
-        elif kind == "ensure_checked":
-            candidates.extend([
-                root.get_by_role("checkbox", name=target, exact=True),
-                root.get_by_role("switch", name=target, exact=True),
-                root.get_by_label(target, exact=True),
-                root.get_by_role("checkbox", name=target, exact=False),
-            ])
-        elif kind == "select_option":
-            candidates.extend([
-                root.get_by_role("combobox", name=target, exact=True),
-                root.get_by_label(target, exact=True),
-                root.get_by_role("combobox", name=target, exact=False),
-            ])
-        else:  # activate
-            candidates.extend([
-                root.get_by_role("button", name=target, exact=True),
-                root.get_by_role("link", name=target, exact=True),
-                root.get_by_role("menuitem", name=target, exact=True),
-                root.get_by_role("tab", name=target, exact=True),
-                root.get_by_role("button", name=target, exact=False),
-            ])
-        return candidates
+            return [root.get_by_role(role, name=target, exact=exact)]
+        if kind == "set_input_files":
+            return [
+                root.get_by_label(target, exact=exact),
+                root.locator(f'input[type="file"][name={json.dumps(target, ensure_ascii=False)}]'),
+            ]
+        if kind in ("set_value", "read_value"):
+            return [
+                root.get_by_label(target, exact=exact),
+                root.get_by_role("textbox", name=target, exact=exact),
+                root.get_by_placeholder(target, exact=exact),
+            ]
+        if kind == "ensure_checked":
+            return [
+                root.get_by_role("checkbox", name=target, exact=exact),
+                root.get_by_role("switch", name=target, exact=exact),
+                root.get_by_label(target, exact=exact),
+            ]
+        if kind == "select_option":
+            return [root.get_by_role("combobox", name=target, exact=exact), root.get_by_label(target, exact=exact)]
+        return [root.get_by_role(r, name=target, exact=exact) for r in ("button", "link", "menuitem", "tab")]
 
     @staticmethod
     def _same_origin_child_frames(page: Any) -> list[Any]:
@@ -453,12 +436,16 @@ class BrowserCdpAdapter:
                 return None, "ambiguous", f"selector_ambiguous:{selector}:count={cnt}", cnt
             return loc, "ok", "", 1
 
-        for cand in self._build_candidates(root, role=role, target=target, exact=exact, kind=kind):
-            cnt = await cand.count()
-            if cnt == 1:
-                return cand, "ok", "", 1
-            if cnt > 1:
-                return None, "ambiguous", f"target_ambiguous:{target}:count={cnt}", cnt
+        # Union locators before counting. A single element may match both its
+        # label and role, while distinct controls can share an accessible name.
+        loc, *others = self._build_candidates(root, role=role, target=target, exact=exact, kind=kind)
+        for candidate in others:
+            loc = loc.or_(candidate)
+        cnt = await loc.count()
+        if cnt == 1:
+            return loc, "ok", "", 1
+        if cnt > 1:
+            return None, "ambiguous", f"target_ambiguous:{target}:count={cnt}", cnt
         return None, "absent", f"target_not_found:{target}", 0
 
     async def _resolve_unique_locator(
@@ -487,12 +474,12 @@ class BrowserCdpAdapter:
         loc, st, err, cnt = await self._resolve_in_root(
             page, selector=selector, role=role, target=target, exact=exact, kind=kind,
         )
-        if loc is not None or st == "ambiguous":
+        if st == "ambiguous":
             return loc, st, err, cnt
 
-        # 2. Fall back to scanning same-origin child iframes (preserving strict uniqueness!)
-        frame_hits: list[Any] = []
-        total_cnt = 0
+        # Include top-level matches when deciding uniqueness across frames.
+        frame_hits: list[Any] = [loc] if loc is not None else []
+        total_cnt = cnt
         for fr in self._same_origin_child_frames(page):
             fl, fst, ferr, fcnt = await self._resolve_in_root(
                 fr, selector=selector, role=role, target=target, exact=exact, kind=kind,
@@ -825,7 +812,7 @@ class BrowserCdpAdapter:
         if pred == "selector_visible":
             sel = str(intent.get("selector") or "").strip()
             target = str(intent.get("target") or "").strip()
-            loc = page.locator(sel) if sel else page.get_by_role(str(intent.get("role") or "button"), name=target)
+            loc = page.locator(sel) if sel else page.get_by_role(str(intent.get("role") or "button"), name=target, exact=bool(intent.get("exact", True)))
             try:
                 await loc.first.wait_for(state="visible", timeout=timeout_ms)
             except Exception as exc:

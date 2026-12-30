@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .compiler import CompileError, TraceCompiler
-from .contracts import CONTRACT_VERSION, is_irreversible_action
+from .contracts import CONTRACT_VERSION, can_replan_after, is_irreversible_command
 from .procedures import Procedure, ProcedureRunner, ProcedureStore
 from .router import ActionContext, ActionRouter
 from .telemetry import TaskTrace
@@ -38,22 +38,6 @@ class HierarchicalConfig:
     stall_limit: int = 3
     max_replans: int = 1
     auto_compile: bool = False
-
-
-def is_irreversible_command(cmd: dict[str, Any], result: dict[str, Any] | None = None) -> bool:
-    """True when an action must never be automatically retried/replanned on failure."""
-    ctype = str(cmd.get("type") or "").strip().lower()
-    if is_irreversible_action(cmd):
-        return True
-    if ctype in ("press", "key") and str(cmd.get("key") or "").strip().lower() in ("enter", "return"):
-        return True
-    if isinstance(result, dict):
-        if bool(result.get("irreversible")):
-            return True
-        err = str(result.get("error") or result.get("reason") or result.get("skipped") or "")
-        if "policy_denied" in err or "irreversible" in err:
-            return True
-    return False
 
 
 class HierarchicalPlanner:
@@ -113,12 +97,14 @@ class HierarchicalPlanner:
         total_image_bytes = 0
         routes_used: list[str] = []
         all_verified = bool(intents)
+        irreversible = False
 
         for idx, intent in enumerate(intents):
             if self.router is not None:
                 res = await self.router.execute(intent, ctx)
             else:
                 res = await executor.execute(intent)
+            irreversible |= is_irreversible_command(intent, res)
             results.append(res)
             trace.record_action(intent, res, turn=0)
             total_planner_calls += int(res.get("planner_calls", 0) or 0)
@@ -131,7 +117,8 @@ class HierarchicalPlanner:
                     "status": str(res.get("status") or "failed"),
                     "failed_index": idx,
                     "failed_intent": intent,
-                    "failed_irreversible": is_irreversible_command(intent, res),
+                    "failed_irreversible": irreversible,
+                    "verified_prefix": all_verified,
                     "error": str(res.get("error") or res.get("status") or "intent_failed"),
                     "results": results,
                     "planner_calls": total_planner_calls,
@@ -205,6 +192,41 @@ class HierarchicalPlanner:
         drift_note = ""
         replan_count = 0
 
+        def finish_dispatch(
+            result: dict[str, Any], *, route: str, reason: str,
+            procedure: str | None = None, compiled: str | None = None,
+        ) -> dict[str, Any]:
+            status = str(result.get("status") or "failed")
+            ok = bool(result.get("ok"))
+            verified = ok and status == "verified"
+            if ok and not verified and agent.config.require_verified:
+                ok = False
+                status = reason = "unverified"
+            trace.record_event("task_end", {"ok": ok, "status": status, "route": route, "attempts": 0})
+            return {
+                "contract_version": CONTRACT_VERSION,
+                "ok": ok,
+                "finished": ok,
+                "verified": verified,
+                "status": status,
+                "route": route,
+                "procedure": procedure,
+                "compiled_procedure": compiled,
+                "planner_calls": int(result.get("planner_calls", 0)),
+                "reason": reason,
+                "blocker": "" if ok else reason,
+                "attempts": 0,
+                "micro_turns": 0,
+                "replan_count": 0,
+                "drift_recovered": False,
+                "last_checked_state": {},
+                "last_results": result.get("results", []),
+                "timing": agent.timing.summary(),
+                "metrics": trace.summary(),
+                "vfs_files": agent.vfs.list(),
+                "elapsed_ms": round(monotonic_ms() - t0, 2),
+            }
+
         # ------------------------------------------------------------------
         # Tier 1: Matching non-invalidated Procedure in ProcedureStore (0 VLM)
         # ------------------------------------------------------------------
@@ -239,100 +261,12 @@ class HierarchicalPlanner:
                 "status": proc_res.get("status"),
                 "fallback_to_planner": proc_res.get("fallback_to_planner"),
             })
-            if proc_res.get("ok"):
-                status = proc_res["status"]
-                trace.record_event("task_end", {"ok": True, "status": status, "route": "procedure", "attempts": 0})
-                return {
-                    "contract_version": CONTRACT_VERSION,
-                    "ok": True,
-                    "finished": True,
-                    "verified": status == "verified",
-                    "status": status,
-                    "route": "procedure",
-                    "procedure": matched_proc.name,
-                    "compiled_procedure": None,
-                    "planner_calls": 0,
-                    "reason": f"procedure:{matched_proc.name}",
-                    "blocker": "",
-                    "attempts": 0,
-                    "micro_turns": 0,
-                    "replan_count": 0,
-                    "drift_recovered": False,
-                    "last_checked_state": {},
-                    "last_results": proc_res.get("results", []),
-                    "timing": agent.timing.summary(),
-                    "metrics": trace.summary(),
-                    "vfs_files": agent.vfs.list(),
-                    "elapsed_ms": round(monotonic_ms() - t0, 2),
-                }
-
-            # Check if the failed procedure step was irreversible -> NEVER auto-replan!
-            failed_step_idx = proc_res.get("failed_step")
-            failed_step_irrev = False
-            if isinstance(failed_step_idx, int) and 0 <= failed_step_idx < len(matched_proc.steps):
-                fstep = matched_proc.steps[failed_step_idx]
-                fcmd = {"type": fstep.action_type, **fstep.extra}
-                fstep_res = None
-                presults = proc_res.get("results")
-                if isinstance(presults, list) and failed_step_idx < len(presults):
-                    fstep_res = presults[failed_step_idx]
-                failed_step_irrev = is_irreversible_command(fcmd, fstep_res or proc_res)
-            if failed_step_irrev or not proc_res.get("fallback_to_planner"):
-                status = str(proc_res.get("status") or "failed")
-                reason = str(proc_res.get("drift_reason") or proc_res.get("error") or status)
-                trace.record_event("task_end", {"ok": False, "status": status, "route": "procedure", "attempts": 0})
-                return {
-                    "contract_version": CONTRACT_VERSION,
-                    "ok": False,
-                    "finished": False,
-                    "verified": False,
-                    "status": status,
-                    "route": "procedure",
-                    "procedure": matched_proc.name,
-                    "compiled_procedure": None,
-                    "planner_calls": 0,
-                    "reason": reason,
-                    "blocker": reason,
-                    "attempts": 0,
-                    "micro_turns": 0,
-                    "replan_count": 0,
-                    "drift_recovered": False,
-                    "last_checked_state": {},
-                    "last_results": proc_res.get("results", []),
-                    "timing": agent.timing.summary(),
-                    "metrics": trace.summary(),
-                    "vfs_files": agent.vfs.list(),
-                    "elapsed_ms": round(monotonic_ms() - t0, 2),
-                }
-
-            # Recoverable drift (e.g., renamed button or version mismatch) -> count 1 replan and fall through
-            if self.config.max_replans <= 0:
-                status = str(proc_res.get("status") or "drift_invalidated")
-                reason = str(proc_res.get("drift_reason") or proc_res.get("error") or "drift_replan_budget_exhausted")
-                trace.record_event("task_end", {"ok": False, "status": status, "route": "procedure", "attempts": 0})
-                return {
-                    "contract_version": CONTRACT_VERSION,
-                    "ok": False,
-                    "finished": False,
-                    "verified": False,
-                    "status": status,
-                    "route": "procedure",
-                    "procedure": matched_proc.name,
-                    "compiled_procedure": None,
-                    "planner_calls": 0,
-                    "reason": reason,
-                    "blocker": reason,
-                    "attempts": 0,
-                    "micro_turns": 0,
-                    "replan_count": 0,
-                    "drift_recovered": False,
-                    "last_checked_state": {},
-                    "last_results": proc_res.get("results", []),
-                    "timing": agent.timing.summary(),
-                    "metrics": trace.summary(),
-                    "vfs_files": agent.vfs.list(),
-                    "elapsed_ms": round(monotonic_ms() - t0, 2),
-                }
+            if proc_res.get("ok") or not proc_res.get("fallback_to_planner") or self.config.max_replans <= 0:
+                reason = (
+                    f"procedure:{matched_proc.name}" if proc_res.get("ok")
+                    else str(proc_res.get("drift_reason") or proc_res.get("error") or proc_res["status"])
+                )
+                return finish_dispatch(proc_res, route="procedure", reason=reason, procedure=matched_proc.name)
             replan_count = 1
             drift_note = (
                 f"Previous procedure '{matched_proc.name}' invalidated due to drift "
@@ -363,60 +297,14 @@ class HierarchicalPlanner:
                         prerequisites=prerequisites,
                         canary_literals=tuple(str(v) for v in eff_params.values() if isinstance(v, str) and len(v) >= 3),
                     )
-                trace.record_event("task_end", {"ok": True, "status": ires["status"], "route": "semantic_router", "attempts": 0})
-                return {
-                    "contract_version": CONTRACT_VERSION,
-                    "ok": True,
-                    "finished": True,
-                    "verified": ires["status"] == "verified",
-                    "status": ires["status"],
-                    "route": "semantic_router",
-                    "procedure": None,
-                    "compiled_procedure": compiled_name,
-                    "planner_calls": int(ires["planner_calls"]),
-                    "reason": "semantic_intents_verified" if ires["status"] == "verified" else "intents_dispatched",
-                    "blocker": "",
-                    "attempts": 0,
-                    "micro_turns": 0,
-                    "replan_count": 0,
-                    "drift_recovered": False,
-                    "last_checked_state": {},
-                    "last_results": ires["results"],
-                    "timing": agent.timing.summary(),
-                    "metrics": trace.summary(),
-                    "vfs_files": agent.vfs.list(),
-                    "elapsed_ms": round(monotonic_ms() - t0, 2),
-                }
-            if ires.get("failed_irreversible"):
-                reason = str(ires.get("error") or ires["status"])
-                trace.record_event("task_end", {"ok": False, "status": ires["status"], "route": "semantic_router", "attempts": 0})
-                return {
-                    "contract_version": CONTRACT_VERSION,
-                    "ok": False,
-                    "finished": False,
-                    "verified": False,
-                    "status": ires["status"],
-                    "route": "semantic_router",
-                    "procedure": None,
-                    "compiled_procedure": None,
-                    "planner_calls": int(ires["planner_calls"]),
-                    "reason": reason,
-                    "blocker": reason,
-                    "attempts": 0,
-                    "micro_turns": 0,
-                    "replan_count": 0,
-                    "drift_recovered": False,
-                    "last_checked_state": {},
-                    "last_results": ires["results"],
-                    "timing": agent.timing.summary(),
-                    "metrics": trace.summary(),
-                    "vfs_files": agent.vfs.list(),
-                    "elapsed_ms": round(monotonic_ms() - t0, 2),
-                }
-            # Recoverable semantic miss -> hand off to bounded visual-motor micro-loop
-            if self.config.max_replans > 0:
-                replan_count = 1
-                drift_note = f"Semantic step {ires['failed_index']} failed ({ires['status']}: {ires['error']}). Recover via UI."
+                reason = "semantic_intents_verified" if ires["status"] == "verified" else "intents_dispatched"
+                return finish_dispatch(ires, route="semantic_router", reason=reason, compiled=compiled_name)
+            if self.config.max_replans <= 0 or not ires["verified_prefix"] or not can_replan_after(
+                ires["status"], irreversible=ires["failed_irreversible"],
+            ):
+                return finish_dispatch(ires, route="semantic_router", reason=str(ires.get("error") or ires["status"]))
+            replan_count = 1
+            drift_note = f"Semantic step {ires['failed_index']} failed ({ires['status']}: {ires['error']}). Recover via UI."
 
         # ------------------------------------------------------------------
         # Tier 3: Bounded Visual-Motor Micro-Loop
