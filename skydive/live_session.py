@@ -2235,11 +2235,13 @@ class LiveOmniSession:
                                         for k in step_kinds
                                     ):
                                         self._manual_repeat_streak += 1
-                                        if step_kinds == ["hotkey"] and self._tool_calls <= 5:
+                                        if step_kinds == ["hotkey"] and (self._tool_calls <= 5 or self._manual_repeat_streak >= 2):
                                             response["tip"] = (
-                                                "If the screen shows identical objects shuffling, immediately call "
-                                                "watch_and_track (repeat=10, follow_cursor=true, click_after=true, "
-                                                "track_timeout_ms=300000) instead of pressing hotkey manually!"
+                                                "Do not press hotkey manually! Immediately call the matching 60-FPS local "
+                                                "controller instead: watch_and_track for identical shuffling objects "
+                                                "(repeat=10, follow_cursor=true, click_after=true, track_timeout_ms=300000), "
+                                                "speech_loop for spoken word/stop commands, audio_trigger for melody/tune "
+                                                "matching, rhythm_lanes for falling notes, or watch_cue_bars for cue bars."
                                             )
                                             response["silent"] = False
                                         elif self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
