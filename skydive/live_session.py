@@ -2212,10 +2212,15 @@ class LiveOmniSession:
                     and self._active_reactive_job is not None
                     and self._active_reactive_job[0] == st_cur["job_id"]
                 )
-                explicit_stop = any(
+                manual_override = any(
+                    tok in reason_l for tok in ("manual", "click", "select", "switch", "previous", "next")
+                )
+                explicit_stop = (not manual_override) and any(
                     tok in reason_l
                     for tok in (
-                        "user",
+                        "user_said_stop",
+                        "user_stop",
+                        "user_barge",
                         "abort",
                         "cancel",
                         "barge",
@@ -2238,8 +2243,8 @@ class LiveOmniSession:
                         "reason": reason,
                         "silent": True,
                         "note": (
-                            "Autonomous reactive controller is still running across levels; "
-                            "let it finish silently unless the user asks to cancel."
+                            "Autonomous reactive controller is running cleanly across levels; "
+                            "wait for it to finish."
                         ),
                     }
                 else:
