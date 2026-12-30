@@ -60,8 +60,13 @@ def _find_libtesseract() -> str | None:
 
 def _normalize_tokens(text: str, *, strip_role_suffix: bool = False) -> list[str]:
     toks = [t for t in re.findall(r"[a-z0-9&]+", text.lower()) if t]
-    if strip_role_suffix and len(toks) > 1 and toks[-1] in _UI_ROLE_SUFFIXES:
-        toks = toks[:-1]
+    if strip_role_suffix and len(toks) > 1:
+        if toks[-1] in _UI_ROLE_SUFFIXES:
+            toks = toks[:-1]
+        elif toks[0] in ("start", "play", "begin", "continue", "retry", "next") and toks[-1] in (
+            "game", "round", "quiz", "level", "task", "challenge",
+        ):
+            toks = toks[:-1]
     return toks
 
 

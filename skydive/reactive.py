@@ -1504,21 +1504,37 @@ class ReactiveControl:
             await asyncio.sleep(0.04)
 
         placed = 0
-        # Because removing a badge re-centers the bottom tray AND the DOM flight animation /
-        # screencopy can lag ~150-250 ms, poll until the tray badge count strictly drops to
-        # n_b - bi before picking the leftmost remaining badge!
+        # Because removing a badge re-centers the bottom tray AND the DOM flight/slide animation
+        # takes ~200-350 ms, wait until BOTH (a) badge count drops to <= n_b - bi AND
+        # (b) rem_badges[0][0] stops sliding (|dx| <= 4 px across consecutive reads) so we click
+        # dead-center instead of hitting the old gap mid-transition!
         for bi in range(n_b):
             if self.interrupted():
                 break
             expected_rem = n_b - bi
             rem_badges: list[tuple[int, int]] = []
-            poll_end = min(self.deadline, time.monotonic() + (0.20 if bi == 0 else 0.55))
+            prev_bx: int | None = None
+            stable_n = 0
+            poll_end = min(self.deadline, time.monotonic() + (0.25 if bi == 0 else 0.70))
             while not self.interrupted():
                 rgb_p, _, _ = await self.capture_rgb()
                 _, _, rem_badges, _ = _detect_grid(rgb_p)
-                if len(rem_badges) <= expected_rem or time.monotonic() >= poll_end:
+                if len(rem_badges) <= expected_rem and rem_badges:
+                    cur_bx = int(rem_badges[0][0])
+                    if bi == 0:
+                        break
+                    if prev_bx is not None and abs(cur_bx - prev_bx) <= 4:
+                        stable_n += 1
+                        if stable_n >= 1:
+                            break
+                    else:
+                        stable_n = 0
+                    prev_bx = cur_bx
+                elif not rem_badges and time.monotonic() >= poll_end:
                     break
-                await asyncio.sleep(0.035)
+                if time.monotonic() >= poll_end:
+                    break
+                await asyncio.sleep(0.04)
             if not rem_badges:
                 break
             bx, by = rem_badges[0]
@@ -1532,7 +1548,7 @@ class ReactiveControl:
             await client.button("left", True)
             await asyncio.sleep(0.030)
             await client.button("left", False)
-            await asyncio.sleep(0.18)
+            await asyncio.sleep(0.20)
             placed += 1
 
         # Verify tray is empty before submitting; place any remaining unplaced badge into an open slot
