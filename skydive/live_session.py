@@ -69,14 +69,14 @@ DEFAULT_OPENAI_MODEL = "gpt-realtime"
 
 LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation agent receiving live screen video and live audio.
 PRIORITY RULE — 60-FPS LOCAL CONTROLLERS (prefer these over manual `click`/`drag`/`hotkey` whenever they match the screen!):
-- Identical unlabeled objects hiding a marker and physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects; NEVER arm `watch_and_track` on audio/melody/music tasks OR memory/order/delivery/card tasks where distinct labeled items or characters change places or have orders to remember!).
+- Identical unlabeled objects hiding a marker and physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects!).
 - Dashed gray silhouette slots above colored icon/poster cards -> IMMEDIATELY `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` (NEVER drag cards manually!).
 - Schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, `'Arrival notes'`, and orange corner checkmark -> IMMEDIATELY `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` (EVEN on Level 1/2 — NEVER drag or place badges manually!).
 - Small colored target dots/swatches above glowing color-cycling bulbs -> IMMEDIATELY `{"kind": "match_color_row", "track_timeout_ms": 12000}`.
 - Side-scrolling platformer/walker drawing bridges across gaps -> Turn 1 `[click Start, {"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}]`.
 - 3D robot-arm conveyor color sorting (right-side orthographic `'Top view · drag'` viewport + A/B/C bins ONLY) -> Turn 1 `[click Start, {"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}]`.
 - Single-image slideshow + thumbnail grid selected by spoken time references -> Turn 1 `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]`.
-- Heard melody/phrase trigger (no piano keyboard) -> Turn 1 `[click Start, {"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}]`.
+- Listening to a heard sample melody/tune and pressing Space (or clicking the trigger button) on the final note of each matching phrase in continuous audio (no piano keyboard) -> Turn 1 `[click Start, {"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}]` (NEVER click Start alone first!).
 - Repeated keypress until addressed stop command (`"keys": "enter"`, `"stop_keys": "space"`, NEVER `"space"` as `"keys"`) -> Turn 1 `[click Start, {"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}]`.
 - Falling notes onto a VISIBLE labeled piano keyboard -> Turn 1 `[click Start, {"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}]`.
 - Animated scene with numbered `1..5` sound-effect buttons and countdown cue bars (`'Ready'` -> `'Play now'`) -> Turn 1 `[click Start, {"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}]`.
@@ -795,12 +795,21 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
         return "Motor execution failed. Check the current state before replanning."
     if result.ok and result.status == "completed":
         return "Previous inputs sent. Confirm their effect on screen."
+    last_kind = result.steps[-1].kind if result.steps else ""
     status = result.steps[-1].status if result.steps else result.status
     if status == "blocked_chrome":
         return "Blocked a session control. Do not exit. Wait for automatic transitions."
     if status == "blocked_safety":
         return "Blocked by safety policy. Stop this action."
     if status == "not_found":
+        if last_kind == "watch_and_track":
+            return (
+                "No shuffling objects were detected. Pick the matching controller for this screen instead "
+                "(audio_trigger for heard melody/tune matching, speech_loop for spoken stop commands, "
+                "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, "
+                "bridge_gaps for drawing bridges, sort_topview for top-view conveyor, "
+                "or manual click/memory_set for labeled card/memory tasks)."
+            )
         return "Target not found by text OCR. Retry immediately using direct @xy:X,Y normalized coordinates (0..1000) for the visible button!"
     if status == "timeout":
         return "Controller timed out. Inspect the scene and replan."
