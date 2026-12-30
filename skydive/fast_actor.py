@@ -1574,7 +1574,7 @@ class FastActor:
 
                         cyc_t0 = monotonic_ms()
                         cyc_budget_ms = first_timeout_ms if cyc == 1 else max(idle_ms, first_timeout_ms)
-                        burst_wait_ms = min(first_timeout_ms, 20000.0) if cyc == 1 else idle_ms
+                        burst_wait_ms = min(first_timeout_ms, 8000.0) if cyc == 1 else idle_ms
                         ring: _deque[Any] = _deque(maxlen=480)
                         move_flags: _deque[int] = _deque(maxlen=22)
                         prev_g: Any = None
