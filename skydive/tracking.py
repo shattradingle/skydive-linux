@@ -1395,7 +1395,17 @@ class MultiObjectMotionTracker:
             for j, (dx, dy, sc) in enumerate(dets):
                 dp = math.hypot(dx - px, dy - py)
                 if dp <= gate:
-                    c = dp + (1.0 - sc) * 3.0
+                    # Anisotropic arc distance: during horizontal crossings of elliptical/2.5D swaps,
+                    # vertical separation (~18-24 px half-res) cleanly distinguishes front vs back arcs
+                    # even when horizontal speed fluctuates or a frame drops.
+                    if abs(tr["vx"]) > 2.5 and abs(tr["vy"]) < 6.0:
+                        c = math.hypot(dx - px, 2.8 * (dy - py)) + (1.0 - sc) * 3.0
+                        if abs(dy - tr["cy"]) > 11.0:
+                            c += 95.0
+                        if (dx - tr["cx"]) * tr["vx"] < -18.0:
+                            c += 110.0
+                    else:
+                        c = dp + (1.0 - sc) * 3.0
                     # Guard against backward opposite-direction snaps while emerging from occlusion
                     if tr["occ"] >= 1.0 and abs(tr["vx"]) > 6.0 and (dx - tr["cx"]) * tr["vx"] < -40.0:
                         c += 90.0

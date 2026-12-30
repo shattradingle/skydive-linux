@@ -660,24 +660,34 @@ class ReactiveControl:
                         gap_run += 1
                         if gap_run >= 5:
                             break
-                # Include thin bright snow/highlight cap immediately above the solid body
-                cap_top = top_y
-                for sy in range(top_y - 1, max(scan_y0, top_y - 22), -1):
-                    row = rgb[sy, mx0:mx1]
-                    if ((row[:, 0] > 205) & (row[:, 1] > 210) & (row[:, 2] > 225)).mean() > 0.50:
-                        cap_top = sy
-                    else:
-                        break
-                plats.append((sx0, sx1, cap_top))
+                # Include thin bright snow/highlight cap immediately above the solid body.
+                # Measure at BOTH left and right gap-lip bands separately so mid-bank props
+                # (igloos, characters, signs) never pull the landing height below the rim.
+                def _cap_top_for_span(xa: int, xb: int) -> int:
+                    ct = top_y
+                    if xb <= xa:
+                        return ct
+                    for sy in range(top_y - 1, max(scan_y0, top_y - 22), -1):
+                        row = rgb[sy, xa:xb]
+                        if ((row[:, 0] > 205) & (row[:, 1] > 210) & (row[:, 2] > 225)).mean() > 0.50:
+                            ct = sy
+                        else:
+                            break
+                    return ct
+
+                edge_w = max(8, min(36, (mx1 - mx0) // 3))
+                left_lip_y = _cap_top_for_span(mx0, min(mx1, mx0 + edge_w))
+                right_lip_y = _cap_top_for_span(max(mx0, mx1 - edge_w), mx1)
+                plats.append((sx0, sx1, left_lip_y, right_lip_y))
 
             min_gap_w = max(16, int(round(w * 0.02)))
             max_gap_w = int(round(w * 0.48))
             gaps: list[tuple[float, float, float, float]] = []
-            for (_lx0, lx1, ly), (rx0, _rx1, ry) in zip(plats, plats[1:]):
+            for (_lx0, lx1, _ll, ly), (rx0, _rx1, ry, _rr) in zip(plats, plats[1:]):
                 gw = rx0 - lx1
                 if gw < min_gap_w or gw > max_gap_w:
                     continue
-                # Check if a bright stroke already spans the gap AND meets both bank lips within 20px
+                # Check if a bright stroke already spans the gap AND meets both bank lips within 28px
                 gx0_px = lx1 + 2
                 gx1_px = rx0 - 2
                 span_w = gx1_px - gx0_px
@@ -685,7 +695,7 @@ class ReactiveControl:
                     xs_line = np.arange(gx0_px, gx1_px, dtype=np.int32)
                     frac = (xs_line - float(lx1)) / max(1.0, float(rx0 - lx1))
                     ys_line = np.rint(ly + (ry - ly) * frac).astype(np.int32)
-                    half_band = max(18, int(round(h * 0.03)))
+                    half_band = max(20, int(round(h * 0.035)))
                     cov = np.zeros(span_w, dtype=bool)
                     end_ok = np.zeros(span_w, dtype=bool)
                     for col_i, (xc, yc) in enumerate(zip(xs_line, ys_line)):
@@ -697,10 +707,11 @@ class ReactiveControl:
                             if sm.any():
                                 cov[col_i] = True
                                 y_near = y0c + float(np.median(np.where(sm)[0]))
-                                end_ok[col_i] = abs(y_near - float(yc)) <= 20.0
+                                end_ok[col_i] = abs(y_near - float(yc)) <= 28.0
                     k_end = max(6, span_w // 5)
-                    if (
-                        float(cov.mean()) >= 0.58
+                    cov_mean = float(cov.mean())
+                    if cov_mean >= 0.72 or (
+                        cov_mean >= 0.58
                         and float(end_ok[:k_end].mean()) >= 0.45
                         and float(end_ok[-k_end:].mean()) >= 0.45
                     ):
@@ -1730,6 +1741,11 @@ class ReactiveControl:
             rcrop = rgb[py1 : min(int(h * 0.92), py1 + int(h * 0.19)), int(w * 0.70) : int(w * 0.99)]
             rules: dict[str, str] = {}
             if rcrop.size:
+                import cv2
+
+                panel_txt = ocr_inst.extract_text(_crop_jpeg(rcrop)).lower()
+                if "hidden" in panel_txt or "from memory" in panel_txt:
+                    return lvl, {}
                 rr = rcrop[:, :, 0].astype(np.int16)
                 gg = rcrop[:, :, 1].astype(np.int16)
                 bb = rcrop[:, :, 2].astype(np.int16)
@@ -1740,10 +1756,23 @@ class ReactiveControl:
                     "yellow": (rr > 155) & (gg > 135) & (bb < 130) & ((rr - bb) > 55) & ((gg - bb) > 45),
                 }
                 for cname, m in masks.items():
-                    ys, xs = np.where(m)
-                    if xs.size < 45:
+                    # Require a compact circular color dot (rejects thin lines of yellow warning text).
+                    num, _lbl, stats, cents = cv2.connectedComponentsWithStats(m.astype(np.uint8))
+                    best_dot: tuple[int, int, int] | None = None
+                    for idx_c in range(1, num):
+                        area_c = int(stats[idx_c, cv2.CC_STAT_AREA])
+                        cw_c = int(stats[idx_c, cv2.CC_STAT_WIDTH])
+                        ch_c = int(stats[idx_c, cv2.CC_STAT_HEIGHT])
+                        if area_c < 90 or cw_c < 8 or ch_c < 8:
+                            continue
+                        aspect = max(cw_c / float(ch_c), ch_c / float(cw_c))
+                        if aspect > 2.2:
+                            continue
+                        if best_dot is None or area_c > best_dot[0]:
+                            best_dot = (area_c, int(round(cents[idx_c, 0])), int(round(cents[idx_c, 1])))
+                    if best_dot is None:
                         continue
-                    cy, cx = int(np.median(ys)), int(np.median(xs))
+                    _area_d, cx, cy = best_dot
                     x0 = min(rcrop.shape[1] - 8, cx + 10)
                     x1 = min(rcrop.shape[1], cx + 110)
                     y0 = max(0, cy - 13)
@@ -1961,8 +1990,10 @@ class ReactiveControl:
                         # Ensure gripper starts high & reset cleanly at every new level transition
                         last_drag_xy = [None, None]
                         await _hold_key_s(w_key, 0.35)
-                    if rules:
-                        cached_rules.update(rules)
+                    # Only fill missing color rules so a fading/hidden-rules frame never corrupts cached truth
+                    for rc_k, rc_v in rules.items():
+                        if rc_k not in cached_rules:
+                            cached_rules[rc_k] = rc_v
 
                 if (now - last_status_s) >= 0.40:
                     last_status_s = now
@@ -2010,6 +2041,10 @@ class ReactiveControl:
                     await self.actor._press_chord("space", hold_ms=25.0)
                     status_open = True
                     await asyncio.sleep(0.06)
+                # Clear any stale override that arrived after the previous drop before starting a new grasp
+                _consume_speech()
+                if override_bin and not await_override:
+                    override_bin = None
 
                 # Approach with belt-velocity lead along belt direction and let IK settle over target
                 lead_px = min(28.0, est_vx_px_s * 0.55 + 10.0)
@@ -2070,10 +2105,25 @@ class ReactiveControl:
                     status_open = True
                     continue
 
-                # Wait if a spoken hold/reroute instruction is pending (also re-check after moving over bin before releasing!)
+                # Remember whether a spoken override arrived while carrying; wait if a spoken
+                # hold/reroute instruction is pending OR live speech started during carry!
                 async def _wait_hold_if_needed() -> None:
                     nonlocal await_override
                     _consume_speech()
+                    act_fn = getattr(self.source, "speech_activity", None) if self.source is not None else None
+                    if not await_override and callable(act_fn):
+                        is_act, onset_s = act_fn()
+                        if (is_act or (onset_s > 0.0 and (time.monotonic() - onset_s) < 2.6)) and override_bin is None:
+                            # Wait briefly for an in-flight voice clip/transcript (e.g. "Hold on..." -> "Bin B")
+                            w_end = min(self.deadline, max(time.monotonic() + 0.6, onset_s + 3.8))
+                            while override_bin is None and time.monotonic() < w_end and not self.interrupted():
+                                _consume_speech()
+                                if await_override:
+                                    break
+                                is_a2, onset2 = act_fn()
+                                if not is_a2 and onset2 <= onset_s and (time.monotonic() - onset_s) >= 2.6:
+                                    break
+                                await asyncio.sleep(0.05)
                     if await_override:
                         w_end = min(self.deadline, override_wait_started + 7.5)
                         while await_override and time.monotonic() < w_end and not self.interrupted():
@@ -2744,16 +2794,17 @@ class ReactiveControl:
                 if warm_cnt > 0 and ready_queue:
                     ready_queue[-1]["peak_w"] = max(ready_queue[-1]["peak_w"], max_warm_w)
 
-                # Launch async classification early (~0.18s into warm bar) so the result lands BEFORE cyan onset!
+                # Launch async classification early (~0.06-0.14s into warm bar) so the result lands
+                # BEFORE cyan onset even on fast L4/L5 lead times (0.80-0.95s) and avoids -np 1 queueing!
                 for entry in list(ready_queue):
                     shrinking_fast = warm_cnt > 0 and entry["peak_w"] >= 60 and max_warm_w < entry["peak_w"] * 0.85
                     elapsed_w = now - entry["started"]
-                    if not entry["launched"] and (elapsed_w >= 0.32 or shrinking_fast or (elapsed_w >= 0.18 and entry.get("rgb_start") is not None)):
-                        if elapsed_w < 0.32 and not shrinking_fast:
+                    if not entry["launched"] and (elapsed_w >= 0.14 or shrinking_fast or (elapsed_w >= 0.06 and entry.get("rgb_start") is not None)):
+                        if elapsed_w < 0.14 and not shrinking_fast:
                             # Check if clear scene motion is already visible between start and now
                             ha = entry["rgb_start"].shape[0]
                             diff_mean = float(np.mean(np.abs(rgb[int(ha*0.24):int(ha*0.72), ::4].astype(np.int16) - entry["rgb_start"][int(ha*0.24):int(ha*0.72), ::4].astype(np.int16))))
-                            if diff_mean < 1.5:
+                            if diff_mean < 0.8:
                                 continue
                         entry["launched"] = True
                         excl = [
@@ -2976,11 +3027,11 @@ class ReactiveControl:
             y0, y1 = int(h * 0.19), int(h * 0.88)
             x0, x1 = int(w * 0.04), int(w * 0.96)
             patch = rgb[y0:y1, x0:x1].astype(np.float32)
-            match = np.max(np.abs(patch - ref_col[None, None, :]), axis=2) < 34.0
+            match = np.max(np.abs(patch - ref_col[None, None, :]), axis=2) < 42.0
             # Find row band with the largest horizontal run of matching card color
             row_cnt = match.sum(axis=1)
-            ys = np.nonzero(row_cnt >= 60)[0]
-            if ys.size < 18:
+            ys = np.nonzero(row_cnt >= 40)[0]
+            if ys.size < 16:
                 return None
             # Pick largest contiguous y-band (one card)
             best_y0 = best_y1 = int(ys[0])
@@ -2995,15 +3046,15 @@ class ReactiveControl:
                     cur_y0 = cur_y1 = yv_i
             if (cur_y1 - cur_y0) > (best_y1 - best_y0):
                 best_y0, best_y1 = cur_y0, cur_y1
-            if (best_y1 - best_y0) < 18:
+            if (best_y1 - best_y0) < 16:
                 return None
             col_cnt = match[best_y0 : best_y1 + 1].sum(axis=0)
             xs = np.nonzero(col_cnt >= max(8, (best_y1 - best_y0) // 3))[0]
-            if xs.size < 50:
+            if xs.size < 45:
                 return None
             cx_px = x0 + 0.5 * float(xs[0] + xs[-1])
             card_h = float(best_y1 - best_y0)
-            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + min(14.0, max(6.0, 0.10 * card_h))
+            cy_px = y0 + 0.5 * float(best_y0 + best_y1) + min(22.0, max(10.0, 0.14 * card_h))
             return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
 
         def _measure_card_color(rgb: Any, nx: float, ny: float) -> Any:
@@ -3073,7 +3124,7 @@ class ReactiveControl:
             ys = np.nonzero(match[:, bx0 : bx1 + 1].sum(axis=1) >= 10)[0]
             if ys.size:
                 card_h = float(ys[-1] - ys[0])
-                cy_px = y0 + 0.5 * (float(ys[0]) + float(ys[-1])) + min(14.0, max(6.0, 0.10 * card_h))
+                cy_px = y0 + 0.5 * (float(ys[0]) + float(ys[-1])) + min(22.0, max(10.0, 0.14 * card_h))
             else:
                 cy_px = float(py)
             return (cx_px * 1000.0 / max(1, w - 1), min(980.0, cy_px * 1000.0 / max(1, h - 1)))
@@ -3203,13 +3254,25 @@ class ReactiveControl:
                     cur_pt = (tracked[0], 0.35 * tracked[1] + 0.65 * cur_pt[1])
                     last_pt_t = now
                     lost = 0
-                    # Small velocity lead cancels ~25ms Wayland/canvas compositor lag on moving cards
-                    lead_x = cur_pt[0] + (vx_norm * 0.025 if abs(vx_norm) > 40.0 else 0.0)
+                    # Velocity lead cancels ~48ms capture+Wayland+canvas compositor lag on moving cards
+                    lead_x = cur_pt[0] + (vx_norm * 0.048 if abs(vx_norm) > 35.0 else 0.0)
                     aim_pt = (max(15.0, min(985.0, lead_x)), cur_pt[1])
                     await self.move(self.actor._norm_to_screen(aim_pt, self.region))
                 else:
                     lost += 1
-                    if lost <= 4 and abs(vx_norm) > 1.0:
+                    # Try instant full-playfield color re-lock BEFORE coasting/releasing the mask!
+                    lk = active_label.casefold()
+                    col_relock = _find_card_by_color(frame_rgb, card_rgb_ref, lk) if card_rgb_ref is not None else None
+                    if col_relock is not None:
+                        new_vx = (col_relock[0] - cur_pt[0]) / dt
+                        if abs(new_vx) <= 500.0:
+                            vx_norm = 0.55 * new_vx + 0.45 * vx_norm
+                        cur_pt = (col_relock[0], 0.35 * col_relock[1] + 0.65 * cur_pt[1])
+                        last_pt_t = now
+                        lost = 0
+                        lead_x = cur_pt[0] + (vx_norm * 0.048 if abs(vx_norm) > 35.0 else 0.0)
+                        await self.move(self.actor._norm_to_screen((max(15.0, min(985.0, lead_x)), cur_pt[1]), self.region))
+                    elif lost <= 7 and abs(vx_norm) > 1.0:
                         cur_pt = (pred_x, pred_y)
                         last_pt_t = now
                         await self.move(self.actor._norm_to_screen(cur_pt, self.region))

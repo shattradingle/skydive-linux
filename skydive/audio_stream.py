@@ -415,6 +415,15 @@ class SeatAudioTranscriber:
         with self._buf_lock:
             return [e for e in self._speech if e.seq > seq]
 
+    def speech_activity(self) -> tuple[bool, float]:
+        """Return (is_active_or_decoding, last_onset_mono_s) without mutating queues."""
+        with self._ingest_lock:
+            in_speech = bool(self._speech_chunks)
+            onset_s = float(self._onset_mono_s)
+        with self._ready:
+            has_pending = bool(self._pending)
+        return (in_speech or has_pending), onset_s
+
     def _enqueue(self, onset: float, samples: Any, *, partial: bool) -> None:
         with self._ready:
             # Drop all stale queued partials so the decoder never falls behind live speech.
