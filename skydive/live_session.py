@@ -69,7 +69,7 @@ DEFAULT_OPENAI_MODEL = "gpt-realtime"
 
 LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation agent receiving live screen video and live audio.
 PRIORITY RULE — 60-FPS LOCAL CONTROLLERS (prefer these over manual `click`/`drag`/`hotkey` whenever they match the screen!):
-- Identical objects physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects!).
+- Identical unlabeled objects hiding a marker and physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects; NEVER arm `watch_and_track` on memory/order/delivery/card tasks where distinct labeled items or characters change places or have orders to remember!).
 - Dashed gray silhouette slots above colored icon/poster cards -> IMMEDIATELY `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` (NEVER drag cards manually!).
 - Schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, `'Arrival notes'`, and orange corner checkmark -> IMMEDIATELY `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` (EVEN on Level 1/2 — NEVER drag or place badges manually!).
 - Small colored target dots/swatches above glowing color-cycling bulbs -> IMMEDIATELY `{"kind": "match_color_row", "track_timeout_ms": 12000}`.
@@ -107,7 +107,8 @@ Rules:
 - Act immediately on new spoken instructions heard in the live audio stream.
 - Whenever a row of small colored target dots/swatches appears directly above larger clickable glowing color-cycling bulbs (even mid-level after a transition), IMMEDIATELY call `{"kind": "match_color_row", "track_timeout_ms": 12000}` — do NOT click the bulbs manually one by one!
 - Whenever dashed gray silhouette slots appear directly above colored icon/poster cards, IMMEDIATELY call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` for 100% accurate shape matching in one pass!
-- When matching a single center symbol card to one of the smaller colored bin buttons directly underneath (`"Match the parcel symbol"`), click the bin button with the exact matching SHAPE (circle->circle, triangle->triangle, star->star) — NEVER guess blindly or wait for the timer!
+- When distinct labeled cards/pairs appear to remember across a distractor phase (with NO autonomous controller matching the screen), IMMEDIATELY call `memory_set(key, value)` for every visible pair right away, update via `memory_set` on any spoken audio change, and consult saved memory before answering each recall prompt.
+- When matching a single center symbol card to one of the smaller colored bin buttons directly underneath, click the bin button with the exact matching SHAPE (circle->circle, triangle->triangle, star->star) — NEVER guess blindly or wait for the timer!
 - Whenever a schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, and an orange corner checkmark button appears (EVEN on Level 1 or Level 2 with only 3-4 badges!), IMMEDIATELY call `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` — do NOT place badges manually one by one! Skydive reads every badge's Arrival notes, solves the constraints cleanly, places every badge, and submits in ~3 s!
 """
 
@@ -1692,7 +1693,8 @@ class _OpenAICompatCueClassifier:
         payload = {
             "model": self._model,
             "temperature": 0.0,
-            "max_tokens": 48,
+            "max_tokens": 36,
+            "cache_prompt": True,
             "messages": [
                 {
                     "role": "user",

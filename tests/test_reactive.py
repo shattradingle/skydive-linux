@@ -364,6 +364,39 @@ async def test_watch_cue_bars_two_phase_warm_to_cyan_onset():
     assert seat.keys == [(4, True), (4, False)]
 
 
+async def test_watch_cue_bars_ignores_sepia_countdown_leader():
+    def _jpeg(im: Image.Image) -> SimpleNamespace:
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return SimpleNamespace(jpeg_bytes=buf.getvalue(), frame_hash="")
+
+    sepia = Image.new("RGB", (640, 400), (111, 90, 64))
+    ImageDraw.Draw(sepia).ellipse((230, 85, 410, 265), outline=(232, 214, 175), width=6)
+
+    dark_bg = Image.new("RGB", (640, 400), (42, 30, 17))
+    real_warm = dark_bg.copy()
+    ImageDraw.Draw(real_warm).rectangle((220, 100, 320, 106), fill=(245, 205, 100))
+    real_cyan = dark_bg.copy()
+    ImageDraw.Draw(real_cyan).rectangle((220, 100, 380, 106), fill=(110, 240, 215))
+
+    frames = [_jpeg(sepia)] * 4 + [_jpeg(dark_bg)] * 2 + [_jpeg(real_warm)] * 6 + [_jpeg(real_cyan)] * 3
+    seat = Seat(*frames)
+    seat.width, seat.height = 640, 400
+    calls = 0
+
+    async def fake_clf(jpeg: bytes, prompt: str):
+        nonlocal calls
+        calls += 1
+        return {"key": "2"}
+
+    actor = FastActor(seat, classifier_fn=fake_clf)
+    step = ActorStep("watch_cue_bars", keys="1,2,3", watch_box=(200, 246, 800, 268), repeat=2, track_timeout_ms=900)
+    res = await actor.run_chunk([step])
+    assert res.ok
+    assert calls == 1
+    assert seat.keys == [(3, True), (3, False)]
+
+
 async def test_bridge_gaps_draws_flat_bridge_across_unbridged_gap():
     im = Image.new("RGB", (640, 400), (22, 24, 52))
     dr = ImageDraw.Draw(im)

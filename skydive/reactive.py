@@ -2760,7 +2760,7 @@ class ReactiveControl:
                 b_c = band[:, :, 2].astype(np.int16)
                 warm = (r_c > 185) & (g_c > 145) & (b_c < 165) & ((r_c - b_c) > 45)
                 cyan = (g_c > 180) & (b_c > 160) & (r_c < 175) & ((g_c - r_c) > 30)
-                # Reject full-screen warm/amber transition overlays (e.g. countdown leader cards)
+                # Reject full-screen warm/amber or sepia transition overlays (e.g. countdown leader cards)
                 if np.any(warm):
                     ya_bg = max(0, y0 - 40)
                     yb_bg = max(ya_bg + 1, y0 - 8)
@@ -2770,7 +2770,14 @@ class ReactiveControl:
                         bg_c = bg_strip[:, :, 1].astype(np.int16)
                         bb_c = bg_strip[:, :, 2].astype(np.int16)
                         bg_warm = (br_c > 155) & (bg_c > 125) & (bb_c < 150) & ((br_c - bb_c) > 35)
-                        if float(np.mean(bg_warm)) > 0.35:
+                        pill_luma = float(np.median(0.299 * br_c + 0.587 * bg_c + 0.114 * bb_c))
+                        pill_sepia = float(np.mean((br_c > 75) & (bg_c > 60) & ((br_c - bb_c) > 22)))
+                        mid_sepia = float(np.mean((br_c > 85) & (bg_c > 70) & (bb_c < 120) & ((br_c - bb_c) > 25)))
+                        if (
+                            float(np.mean(bg_warm)) > 0.35
+                            or (pill_sepia > 0.45 and pill_luma > 68.0)
+                            or (mid_sepia > 0.30 and float(np.mean(br_c)) > 82.0)
+                        ):
                             warm = np.zeros_like(warm, dtype=bool)
                 warm_runs = _find_h_runs(warm, x0, min_w=10)
                 cyan_runs = _find_h_runs(cyan, x0, min_w=16)
@@ -2794,13 +2801,37 @@ class ReactiveControl:
                 if warm_cnt > 0 and ready_queue:
                     ready_queue[-1]["peak_w"] = max(ready_queue[-1]["peak_w"], max_warm_w)
 
-                # Launch async classification early (~0.06-0.14s into warm bar) so the result lands
+                # Launch async classification early (~0.04-0.08s into warm bar) so the result lands
                 # BEFORE cyan onset even on fast L4/L5 lead times (0.80-0.95s) and avoids -np 1 queueing!
+                # Also immediately satisfy overlapping queued cues if a recent multi-YES result has
+                # an unconsumed key (avoids queueing a second ~800ms serialized VLM call).
                 for entry in list(ready_queue):
                     shrinking_fast = warm_cnt > 0 and entry["peak_w"] >= 60 and max_warm_w < entry["peak_w"] * 0.85
                     elapsed_w = now - entry["started"]
-                    if not entry["launched"] and (elapsed_w >= 0.14 or shrinking_fast or (elapsed_w >= 0.06 and entry.get("rgb_start") is not None)):
-                        if elapsed_w < 0.14 and not shrinking_fast:
+                    if not entry["launched"] and (elapsed_w >= 0.08 or shrinking_fast or (elapsed_w >= 0.04 and entry.get("rgb_start") is not None)):
+                        recent_yes = getattr(self, "_recent_multi_yes", None)
+                        if isinstance(recent_yes, tuple) and len(recent_yes) == 2:
+                            ry_ts, ry_keys = recent_yes
+                            if (now - ry_ts) <= 0.85:
+                                alt_k = next(
+                                    (
+                                        k
+                                        for k in ry_keys
+                                        if k in valid_set
+                                        and k != getattr(self, "_last_cue_key", "")
+                                        and (now - last_fired_at.get(k, 0.0)) >= 0.65
+                                    ),
+                                    None,
+                                )
+                                if alt_k:
+                                    entry["launched"] = True
+                                    entry["key"] = alt_k
+                                    entry["all_yes"] = list(ry_keys)
+                                    entry["done"].set()
+                                    entry["rgb_start"] = None
+                                    self._recent_multi_yes = None
+                                    continue
+                        if elapsed_w < 0.08 and not shrinking_fast:
                             # Check if clear scene motion is already visible between start and now
                             ha = entry["rgb_start"].shape[0]
                             diff_mean = float(np.mean(np.abs(rgb[int(ha*0.24):int(ha*0.72), ::4].astype(np.int16) - entry["rgb_start"][int(ha*0.24):int(ha*0.72), ::4].astype(np.int16))))
@@ -2899,6 +2930,10 @@ class ReactiveControl:
                             self._last_cue_key = chosen
                             self._last_cue_key_s = now
                             last_fired_at[chosen] = now
+                            if len(all_yes) > 1:
+                                rem_yes = [k for k in all_yes if k != chosen and k in valid_set]
+                                if rem_yes:
+                                    self._recent_multi_yes = (now, rem_yes)
                             hits += 1
                             if hits >= max_hits:
                                 break
