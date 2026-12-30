@@ -260,7 +260,7 @@ async def cmd_proc(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="seatbox", description="Wayland/wlroots computer-use engine and MCP server")
+    p = argparse.ArgumentParser(prog="seatbox", description="Give an agent its own Linux desktop or control an existing Wayland session.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("bench", help="Benchmark native Wayland capture, TurboJPEG, HyprIPC, and streaming parser")
@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("ax", help="Dump compact AT-SPI2 accessibility tree")
     a.add_argument("--app", default=None)
 
-    r = sub.add_parser("run", help="Run real-time streaming CUA loop for a goal")
+    r = sub.add_parser("run", help="Ask a vision model to carry out a desktop task")
     r.add_argument("goal")
     r.add_argument("--model", default="", help="Model ID (defaults to SEATBOX_MODEL or gpt-4o-mini)")
     r.add_argument("--api-base", default="")

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "seatbox"
 dynamic = ["version"]
 readme = "README.md"
-description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
+description = "Give AI agents a separate Linux desktop with Wayland, Python and MCP"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = ["httpx", "fastapi", "pydantic>=2", "uvicorn", "websockets", "pillow"]
