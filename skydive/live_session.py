@@ -1818,6 +1818,19 @@ class LiveOmniSession:
         self._ws_send_lock = asyncio.Lock()
         self._closed: bool = False
 
+    def _splash_start_visible(self, jpeg: bytes) -> bool:
+        """Return True when a lower-half 'Start' splash button is still on screen."""
+        try:
+            from .fast_ocr import get_fast_ocr as _get_ocr
+
+            ocr_inst = getattr(self.actor, "_fast_ocr", None) or _get_ocr()
+            if ocr_inst is None or not getattr(ocr_inst, "available", False):
+                return False
+            hit = ocr_inst.locate_targets(jpeg, ["Start"])[0]
+            return bool(hit is not None and hit.status == "found" and hit.point is not None and hit.point[1] >= 550)
+        except Exception:
+            return False
+
     def abort(self) -> None:
         """Request immediate session termination and motor cleanup."""
         self._abort_event.set()
@@ -2036,6 +2049,25 @@ class LiveOmniSession:
                                         "note": (
                                             "Controller is already running in background; let it complete "
                                             "or call stop_current_action to cancel."
+                                        ),
+                                    }
+                                elif (
+                                    has_autonomous
+                                    and step_kinds
+                                    and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS
+                                    and self._tool_calls <= 3
+                                    and self._latest_masked_jpeg
+                                    and self._splash_start_visible(self._latest_masked_jpeg)
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": False,
+                                        "error": "start_button_visible",
+                                        "latency_ms": latency_ms,
+                                        "note": (
+                                            "A 'Start' button is still visible on the splash screen. "
+                                            "Bundle [{\"kind\": \"click\", \"target\": \"Start\"}, "
+                                            f"{{\"kind\": \"{step_kinds[0]}\", ...}}] in ONE act call!"
                                         ),
                                     }
                                 else:
