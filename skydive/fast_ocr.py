@@ -292,8 +292,19 @@ class FastOCR:
         token_sets = [_normalize_tokens(t, strip_role_suffix=True) for t in targets]
 
         words1 = self._scan_gray_bytes(first_img.tobytes(), iw, ih)
+
+        def _match_q(words: list[OCRWord], toks: list[str], w_px: int = iw, h_px: int = ih) -> PointingResult | None:
+            hit = _match_phrase(words, toks, w_px, h_px, require_isolated_single=require_isolated_single)
+            if (
+                hit is None
+                and len(toks) >= 2
+                and toks[0] in ("start", "play", "begin", "continue", "retry")
+            ):
+                hit = _match_phrase(words, [toks[0]], w_px, h_px, require_isolated_single=True)
+            return hit
+
         for i in text_indices:
-            out[i] = _match_phrase(words1, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+            out[i] = _match_q(words1, token_sets[i])
 
         # White lettering over coloured gradients often merges with the button.
         # Isolate highlights before the expensive 2x pass. Thresholding can erase
@@ -304,7 +315,7 @@ class FastOCR:
             for i in text_indices:
                 if out[i] is not None:
                     continue
-                hit = _match_phrase(words, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+                hit = _match_q(words, token_sets[i])
                 if hit is None or hit.point is None:
                     continue
                 px, py = hit.point[0] * iw / 1000, hit.point[1] * ih / 1000
@@ -336,7 +347,7 @@ class FastOCR:
                     for i in text_indices:
                         if out[i] is not None:
                             continue
-                        hit = _match_phrase(words_pill, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+                        hit = _match_q(words_pill, token_sets[i])
                         if hit is None or hit.point is None:
                             continue
                         px, py = hit.point[0] * iw / 1000, hit.point[1] * ih / 1000
@@ -360,7 +371,7 @@ class FastOCR:
             words_up = self._scan_gray_bytes(up_img.tobytes(), up_w, up_h)
             for i in text_indices:
                 if out[i] is None:
-                    out[i] = _match_phrase(words_up, token_sets[i], up_w, up_h, require_isolated_single=require_isolated_single)
+                    out[i] = _match_q(words_up, token_sets[i], up_w, up_h)
 
         # Only run opposite-polarity pass if a text-labeled target was missed (e.g. bright button on dark UI)
         if any(out[i] is None for i in text_indices):
@@ -378,13 +389,13 @@ class FastOCR:
                 words2 = self._scan_gray_bytes(second_img.tobytes(), iw, ih)
                 for i in text_indices:
                     if out[i] is None:
-                        out[i] = _match_phrase(words2, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+                        out[i] = _match_q(words2, token_sets[i])
                 # Retry unthresholded bright-button mask when hard binarization dropped a mid-tone gradient pill
                 if is_dark and any(out[i] is None for i in text_indices):
                     words2_soft = self._scan_gray_bytes(second_raw.tobytes(), iw, ih)
                     for i in text_indices:
                         if out[i] is None:
-                            out[i] = _match_phrase(words2_soft, token_sets[i], iw, ih, require_isolated_single=require_isolated_single)
+                            out[i] = _match_q(words2_soft, token_sets[i])
 
         return out
 

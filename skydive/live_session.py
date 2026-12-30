@@ -1507,6 +1507,33 @@ def _downsample_for_motion(rgb: Any | None, jpeg_bytes: bytes) -> Any | None:
     return None
 
 
+def _looks_like_schedule_grid(jpeg: bytes) -> bool:
+    """Fast (<1ms) pure-pixel check for a colored-header schedule grid with a corner orange submit button."""
+    if not jpeg or np is None or Image is None:
+        return False
+    try:
+        rgb = np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB"))
+        h, w = rgb.shape[:2]
+        if h < 200 or w < 300:
+            return False
+        s_sub = rgb[int(h * 0.78) : int(h * 0.93), int(w * 0.76) : int(w * 0.92)]
+        sr = s_sub[:, :, 0].astype(np.int16)
+        sg = s_sub[:, :, 1].astype(np.int16)
+        sb = s_sub[:, :, 2].astype(np.int16)
+        if int(np.count_nonzero((sr > 215) & (sg > 130) & (sb < 90))) < 500:
+            return False
+        hdr = rgb[int(h * 0.25) : int(h * 0.37), int(w * 0.22) : int(w * 0.76)]
+        hr = hdr[:, :, 0].astype(np.int16)
+        hg = hdr[:, :, 1].astype(np.int16)
+        hb = hdr[:, :, 2].astype(np.int16)
+        c1 = int(np.count_nonzero((hr > 215) & (hg > 140) & (hb < 95))) > 2200
+        c2 = int(np.count_nonzero((hb > 205) & ((hb - hr) > 60))) > 2200
+        c3 = int(np.count_nonzero((hr > 205) & (hb > 130) & (hg < 155))) > 2200
+        return (int(c1) + int(c2) + int(c3)) >= 2
+    except Exception:
+        return False
+
+
 def _compute_motion_delta(prev_small: Any | None, cur_small: Any | None) -> float:
     if prev_small is None or cur_small is None or np is None:
         return 1.0
@@ -1763,6 +1790,8 @@ class LiveOmniSession:
         self._last_idle_nudge_s: float = 0.0
         self._idle_nudges_sent: int = 0
         self._manual_repeat_streak: int = 0
+        self._last_solve_grid_s: float = 0.0
+        self._last_grid_hint_s: float = 0.0
         self._active_ws: Any = None
         self._cue_classifier: _GeminiLiveCueClassifier | _OpenAICompatCueClassifier | None = None
         import os as _os
@@ -2069,6 +2098,8 @@ class LiveOmniSession:
                                     }
                                     if has_reactive:
                                         self._manual_repeat_streak = 0
+                                        if "solve_schedule_grid" in step_kinds:
+                                            self._last_solve_grid_s = monotonic_s()
                                         response["status"] = "running_in_background"
                                         response["note"] = (
                                             "Reactive controller is actively running in background; "
@@ -2084,7 +2115,13 @@ class LiveOmniSession:
                                         for k in step_kinds
                                     ):
                                         self._manual_repeat_streak += 1
-                                        if self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
+                                        if step_kinds == ["hotkey"] and self._tool_calls <= 5:
+                                            response["tip"] = (
+                                                "If the screen shows identical objects shuffling, immediately call "
+                                                "watch_and_track (repeat=10, follow_cursor=true, click_after=true, "
+                                                "track_timeout_ms=300000) instead of pressing hotkey manually!"
+                                            )
+                                        elif self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
                                             response["tip"] = (
                                                 "Repeated manual step detected: if a 60-FPS local controller matches "
                                                 "this screen (watch_and_track, match_silhouettes, solve_schedule_grid, "
@@ -2607,6 +2644,49 @@ class LiveOmniSession:
                     and not motor_running
                     and not self._done
                     and self._tool_calls >= 1
+                    and jpeg
+                    and np is not None
+                    and Image is not None
+                    and (now - self._last_solve_grid_s) >= 12.0
+                    and (now - self._last_grid_hint_s) >= 8.0
+                    and not getattr(self.adapter, "response_in_flight", False)
+                    and _looks_like_schedule_grid(jpeg)
+                ):
+                    self._last_grid_hint_s = now
+                    try:
+                        grid_nudge = {
+                            "clientContent": {
+                                "turns": [{
+                                    "role": "user",
+                                    "parts": [{
+                                        "text": (
+                                            "Visual check: a colored-header schedule grid with bottom circular badges "
+                                            "and a corner orange checkmark is visible. Call "
+                                            "{\"kind\": \"solve_schedule_grid\", \"track_timeout_ms\": 15000} "
+                                            "immediately instead of dragging badges manually!"
+                                        ),
+                                    }],
+                                }],
+                                "turnComplete": True,
+                            }
+                        }
+                        if hasattr(self.adapter, "response_in_flight"):
+                            self.adapter.response_in_flight = True
+                        if hasattr(self.adapter, "_response_started_s"):
+                            self.adapter._response_started_s = now
+                        await self._send_json(ws, grid_nudge)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        close_exc_holder.append(exc)
+                        conn_stop.set()
+                        return
+
+                if (
+                    self.config.protocol == "gemini_live"
+                    and not motor_running
+                    and not self._done
+                    and self._tool_calls >= 1
                     and self._idle_nudges_sent < 24
                     and not getattr(self.adapter, "response_in_flight", False)
                     and (now - self._last_tool_call_s) >= 8.0
@@ -2790,6 +2870,8 @@ class LiveOmniSession:
         self._last_idle_nudge_s = 0.0
         self._idle_nudges_sent = 0
         self._manual_repeat_streak = 0
+        self._last_solve_grid_s = 0.0
+        self._last_grid_hint_s = 0.0
 
         prev_goal = getattr(self.actor, "_active_goal", "")
         self.actor._active_goal = goal
