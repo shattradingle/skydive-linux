@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,13 +50,15 @@ class HubSeatEntry:
     created_mono_s: float = field(default_factory=time.monotonic)
     last_active_mono_s: float = field(default_factory=time.monotonic)
 
+    active_requests: int = 0
+
     def to_dict(self) -> dict[str, Any]:
         now = time.monotonic()
         return {
             **self.handle.to_dict(),
             "owner_id": self.owner_id,
             "age_s": round(max(0.0, now - self.created_mono_s), 2),
-            "idle_s": round(max(0.0, now - self.last_active_mono_s), 2),
+            "idle_s": 0 if self.active_requests else round(max(0.0, now - self.last_active_mono_s), 2),
         }
 
 
@@ -102,6 +104,8 @@ class SwarmSeatHub:
         now = time.monotonic()
         reaped: list[dict[str, Any]] = []
         for sid, entry in list(self._entries.items()):
+            if entry.active_requests:
+                continue
             reason = ""
             if not entry.handle.is_healthy():
                 reason = "crashed"
@@ -196,9 +200,12 @@ class SwarmSeatHub:
 
     async def release_seat(self, seat_id: str) -> dict[str, Any]:
         async with self._lock:
-            entry = self._entries.pop(seat_id, None)
+            entry = self._entries.get(seat_id)
             if entry is None:
                 return {"ok": False, "status": "absent", "error": f"seat_not_found:{seat_id}"}
+            if entry.active_requests:
+                return {"ok": False, "status": "busy", "error": "seat_in_use"}
+            del self._entries[seat_id]
             res = await self._stop_locked(entry)
             return {
                 "ok": bool(res.get("ok", True)),
@@ -207,6 +214,21 @@ class SwarmSeatHub:
                 "active_seats": len(self._entries),
                 "max_seats": self.max_seats,
             }
+
+    @contextlib.asynccontextmanager
+    async def lease(self, seat_id: str) -> AsyncIterator[SeatHandle]:
+        """Pin one seat instance during work, including time queued for its executor."""
+        async with self._lock:
+            entry = self._entries.get(seat_id)
+            if entry is None or not entry.handle.is_healthy():
+                raise KeyError(f"seat_not_found:{seat_id}")
+            entry.active_requests += 1
+        try:
+            yield entry.handle
+        finally:
+            # No awaits here, so cancellation can't strand a lease.
+            entry.active_requests -= 1
+            entry.last_active_mono_s = time.monotonic()
 
     async def touch(self, seat_id: str) -> bool:
         async with self._lock:

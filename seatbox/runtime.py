@@ -126,6 +126,8 @@ class SeatboxRuntime:
         check_ax_revision: bool = False,
         require_title: bool = False,
     ) -> tuple[bool, str]:
+        if getattr(self.client, "needs_recovery", False):
+            return False, "native_recovery_requires_fresh_observation"
         win = self.client.hypr.active_window() if self.client.hypr.available else None
         return self.observations.validate(
             observation_id,

@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -111,6 +112,18 @@ int main(void) {
     return 0;
 }
 """
+
+
+def test_native_startup_aborts_on_a_silent_compositor(native_asan: Path):
+    # A connected socket with no events isolates the compositor timeout from client timeouts.
+    server, client = socket.socketpair()
+    with server, client:
+        proc = subprocess.run(
+            [native_asan], input=b"PING\nQUIT\n", capture_output=True, timeout=6,
+            env={**os.environ, "WAYLAND_SOCKET": str(client.fileno())}, pass_fds=(client.fileno(),),
+        )
+    assert proc.returncode == 1 and b"stalled" in proc.stderr and not proc.stdout
+    assert b"Sanitizer" not in proc.stderr
 
 
 def test_native_c_asan_ubsan_odd_width_cap_diff_and_json_escape(tmp_path: Path, native_asan: Path):

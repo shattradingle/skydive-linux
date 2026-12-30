@@ -135,18 +135,31 @@ async def test_http_reaper_closes_runtime_before_same_id_reuse():
     config = SeatConfig(seat_id="reuse", width=800, height=600, enable_atspi=False)
     try:
         old = (await hub.acquire_seat("one", config=config))["handle"]
-        rt, _ = await state.resolve_runtime("reuse")
-        proc = rt.client.proc
-        assert proc and proc.returncode is None
+        async with state.use_runtime("reuse") as (rt, _):
+            proc = rt.client.proc
+            assert proc and proc.returncode is None
+            hub._entries["reuse"].last_active_mono_s -= hub.idle_ttl_s + 1
+            assert not await hub.reap_once()
+            assert (await hub.release_seat("reuse"))["status"] == "busy"
+            generation = rt.fence.generation
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), timeout=3)
+            assert rt.client.needs_recovery
+            await asyncio.gather(rt.client.prepare_capture(), rt.client.prepare_capture())
+            assert rt.fence.generation == generation + 1
+            frame = await rt.client.capture(rt.fence.next_frame_id(), rt.fence.generation)
+            assert frame.jpeg_bytes
+            proc = rt.client.proc
+        assert not await hub.reap_once()
         old._sway_proc.terminate()
         await asyncio.to_thread(old._sway_proc.wait, timeout=3)
         assert (await hub.reap_once())[0]["reason"] == "crashed"
         assert proc.returncode is not None and not old.any_alive()
         assert not state._seat_runtimes
         new = (await hub.acquire_seat("two", config=config))["handle"]
-        replacement, _ = await state.resolve_runtime("reuse")
-        await state.close_seat_runtime(old)
-        assert replacement.seat is new and state._seat_runtimes["reuse"] is replacement
+        async with state.use_runtime("reuse") as (replacement, _):
+            await state.close_seat_runtime(old)
+            assert replacement.seat is new and state._seat_runtimes["reuse"] is replacement
     finally:
         await hub.close_all()
         await state._rt.close()

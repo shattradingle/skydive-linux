@@ -435,6 +435,7 @@ class SeatboxMCPServer:
         seat_key: str = "host",
     ):
         target_rt = rt if rt is not None else self._rt
+        await target_rt.client.prepare_capture()
         fid = target_rt.fence.next_frame_id()
         if crop is not None:
             rx, ry, rw, rh = self._resolve_crop(crop, coord_space, rt=target_rt)
@@ -559,30 +560,36 @@ class SeatboxMCPServer:
             isinstance(act, dict) and str(act.get("type", "")).lower() in quiet_actions for act in actions
         )
         settle_ms = float(args.get("settle_ms", 0 if quiet_batch or interrupted or not payload.get("ok") else 50))
-        if seat_key == "host":
-            frame = await self._settle_capture(prev_hash, settle_ms)
-        else:
-            frame = await self._settle_capture(prev_hash, settle_ms, rt=rt, seat_key=seat_key)
-        win = rt.client.hypr.active_window() if rt.client.hypr.available else None
-        obs = rt.observations.record(frame, window=win, ax_revision=getattr(rt.ax, "revision", 0))
-        payload["frame"] = {
-            "seat_id": seat_key,
-            "observation_id": obs.observation_id,
-            "frame_id": frame.frame_id,
-            "generation": frame.generation,
-            "cap_ms": frame.cap_ms,
-            "enc_ms": frame.enc_ms,
-            "hash": frame.frame_hash,
-            "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
-        }
-        if args.get("include_ax", False):
-            payload["ax"] = rt.ax.snapshot_atspi(disable_diff=False)
-        return {
-            "content": [
-                {"type": "text", "text": json.dumps(payload)},
-                {"type": "image", "data": base64.b64encode(outbound_jpeg(rt, frame)[0]).decode("ascii"), "mimeType": "image/jpeg"},
-            ]
-        }
+        try:
+            if seat_key == "host":
+                frame = await self._settle_capture(prev_hash, settle_ms)
+            else:
+                frame = await self._settle_capture(prev_hash, settle_ms, rt=rt, seat_key=seat_key)
+            win = rt.client.hypr.active_window() if rt.client.hypr.available else None
+            obs = rt.observations.record(frame, window=win, ax_revision=getattr(rt.ax, "revision", 0))
+            payload["frame"] = {
+                "seat_id": seat_key,
+                "observation_id": obs.observation_id,
+                "frame_id": frame.frame_id,
+                "generation": frame.generation,
+                "cap_ms": frame.cap_ms,
+                "enc_ms": frame.enc_ms,
+                "hash": frame.frame_hash,
+                "changed": (bool(prev_hash) and frame.frame_hash != prev_hash),
+            }
+            if args.get("include_ax", False):
+                payload["ax"] = rt.ax.snapshot_atspi(disable_diff=False)
+            return {
+                "content": [
+                    {"type": "text", "text": json.dumps(payload)},
+                    {"type": "image", "data": base64.b64encode(outbound_jpeg(rt, frame)[0]).decode("ascii"), "mimeType": "image/jpeg"},
+                ]
+            }
+
+        except (OSError, RuntimeError, ValueError) as exc:
+            payload.pop("frame", None)
+            payload["snapshot_error"] = type(exc).__name__
+            return {"content": [{"type": "text", "text": json.dumps(payload)}]}
 
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         canonical = "seatbox_ax" if name == "seatbox_ax_state" else name

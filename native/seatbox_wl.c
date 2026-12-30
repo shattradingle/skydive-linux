@@ -313,12 +313,64 @@ static bool track_held_code(uint32_t *arr, int *count, int cap, uint32_t code, b
     return true;
 }
 
-/* A full Wayland socket needs a writable wait, not a successful reply. */
+/* The default Wayland roundtrip has no timeout. Use the same bounded dispatch
+ * loop for bootstrap, output changes, input release and screencopy. */
+static bool wait_wayland(struct wl_display *display, const bool *done, const bool *failed) {
+    const uint64_t deadline = now_ms() + 4000;
+    for (;;) {
+        if (wl_display_dispatch_pending(display) < 0 || (failed && *failed)) return false;
+        if (*done) return true;
+        uint64_t now = now_ms();
+        if (g_stop_requested || now >= deadline) return false;
+        if (wl_display_prepare_read(display) != 0) {
+            if (errno != EAGAIN) return false;
+            continue;
+        }
+        struct pollfd pfd = { .fd = wl_display_get_fd(display), .events = POLLIN };
+        if (wl_display_flush(display) < 0) {
+            if (errno != EAGAIN) {
+                wl_display_cancel_read(display);
+                return false;
+            }
+            pfd.events |= POLLOUT;
+        }
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc > 0 && (pfd.revents & POLLIN)) {
+            if (wl_display_read_events(display) < 0) return false;
+        } else {
+            bool retry = (rc < 0 && errno == EINTR) ||
+                         (rc > 0 && (pfd.revents & POLLOUT) && !(pfd.revents & (POLLHUP | POLLERR)));
+            wl_display_cancel_read(display);
+            if (!retry) return false;
+        }
+    }
+}
+
+static void sync_done(void *data, struct wl_callback *callback, uint32_t serial) {
+    (void)callback;
+    (void)serial;
+    *(bool *)data = true;
+}
+
+static bool sync_display(struct wl_display *display) {
+    static const struct wl_callback_listener listener = { .done = sync_done };
+    bool done = false;
+    struct wl_callback *callback = wl_display_sync(display);
+    if (!callback) return false;
+    bool ok = wl_callback_add_listener(callback, &listener, &done) == 0 &&
+              wait_wayland(display, &done, NULL);
+    wl_callback_destroy(callback);
+    return ok;
+}
+
 static bool flush_display(struct wl_display *display) {
+    const uint64_t deadline = now_ms() + 1000;
     while (wl_display_flush(display) < 0) {
         if (errno != EAGAIN) return false;
+        uint64_t now = now_ms();
+        if (now >= deadline) return false;
         struct pollfd pfd = { .fd = wl_display_get_fd(display), .events = POLLOUT };
-        if (poll(&pfd, 1, 1000) <= 0 || !(pfd.revents & POLLOUT)) return false;
+        if (poll(&pfd, 1, (int)(deadline - now)) <= 0 || !(pfd.revents & POLLOUT)) return false;
     }
     return true;
 }
@@ -352,7 +404,7 @@ static bool release_all_inputs(AppState *st, int *btns_out, int *keys_out, bool 
     if (flushed && st->display) {
         /* Output replacement can run inside a registry callback. Never dispatch
          * nested events there. Requests are ordered before pointer destruction. */
-        ok = sync ? wl_display_roundtrip(st->display) >= 0 : flush_display(st->display);
+        ok = sync && !g_stop_requested ? sync_display(st->display) : flush_display(st->display);
     }
     if (btns_out) *btns_out = nb;
     if (keys_out) *keys_out = nk;
@@ -477,6 +529,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
             if (st->active_output < 0) {
                 st->active_output = slot;
                 sync_active_output(st);
+                if (st->vptr) rebind_virtual_pointer(st);
             }
         }
     } else if (strcmp(iface, zxdg_output_manager_v1_interface.name) == 0 && !st->xdg_out_mgr) {
@@ -936,30 +989,7 @@ static bool capture_shm_frame(AppState *st, int overlay_cursor, uint64_t *cap_ep
     }
     zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
 
-    const uint64_t deadline = now_ms() + 4000;
-    while (!st->cap_done && !st->cap_failed) {
-        if (wl_display_dispatch_pending(st->display) < 0) st->cap_failed = true;
-        if (st->cap_done || st->cap_failed) break;
-        uint64_t now = now_ms();
-        if (g_stop_requested || now >= deadline) {
-            st->cap_failed = true;
-            break;
-        }
-        if (wl_display_prepare_read(st->display) != 0) continue;
-        struct pollfd pfd = { .fd = wl_display_get_fd(st->display), .events = POLLIN };
-        if (wl_display_flush(st->display) < 0) {
-            if (errno == EAGAIN) pfd.events |= POLLOUT;
-            else st->cap_failed = true;
-        }
-        int rc = st->cap_failed ? 0 : poll(&pfd, 1, (int)(deadline - now));
-        if (rc > 0 && (pfd.revents & POLLIN)) {
-            if (wl_display_read_events(st->display) < 0) st->cap_failed = true;
-        } else {
-            bool retry = (rc < 0 && errno == EINTR) || (rc > 0 && (pfd.revents & POLLOUT));
-            wl_display_cancel_read(st->display);
-            if (!retry) st->cap_failed = true;
-        }
-    }
+    if (!wait_wayland(st->display, &st->cap_done, &st->cap_failed)) st->cap_failed = true;
     zwlr_screencopy_frame_v1_destroy(frame);
     *t1_out = now_us();
 
@@ -1682,13 +1712,13 @@ int main(void) {
     }
     st.registry = wl_display_get_registry(st.display);
     wl_registry_add_listener(st.registry, &reg_listener, &st);
-    if (wl_display_roundtrip(st.display) < 0) goto display_failure;
-    if (wl_display_roundtrip(st.display) < 0) goto display_failure; /* receive wl_output modes & bind xdg_output */
-    if (wl_display_roundtrip(st.display) < 0) goto display_failure; /* receive xdg_output logical_size/position */
+    if (!sync_display(st.display)) goto display_failure;
+    if (!sync_display(st.display)) goto display_failure; /* receive wl_output modes & bind xdg_output */
+    if (!sync_display(st.display)) goto display_failure; /* receive xdg_output logical_size/position */
 
     rebind_virtual_pointer(&st);
     setup_virtual_keyboard(&st);
-    if (wl_display_roundtrip(st.display) < 0) goto display_failure;
+    if (!sync_display(st.display)) goto display_failure;
 
     st.tj = tjInitCompress();
     if (!st.tj) {
@@ -1736,7 +1766,7 @@ int main(void) {
             const char *want = line + 7;
             int found = -1;
             for (int attempt = 0; attempt < 3 && found < 0; attempt++) {
-                if (attempt > 0 && wl_display_roundtrip(st.display) < 0) goto display_failure;
+                if (attempt > 0 && !sync_display(st.display)) goto display_failure;
                 for (int i = 0; i < MAX_OUTPUTS; i++) {
                     if (st.outputs[i].in_use && strcmp(st.outputs[i].name, want) == 0) {
                         found = i;
@@ -1748,7 +1778,7 @@ int main(void) {
                 reply_error("output_not_found");
             } else {
                 if (!st.outputs[found].has_logical_size || st.outputs[found].w == 0) {
-                    if (wl_display_roundtrip(st.display) < 0) goto display_failure;
+                    if (!sync_display(st.display)) goto display_failure;
                 }
                 if (!st.outputs[found].in_use || strcmp(st.outputs[found].name, want) != 0) {
                     reply_error("output_not_found");
@@ -1757,7 +1787,7 @@ int main(void) {
                 st.active_output = found;
                 sync_active_output(&st);
                 rebind_virtual_pointer(&st);
-                if (wl_display_roundtrip(st.display) < 0) goto display_failure;
+                if (!sync_display(st.display)) goto display_failure;
                 if (!st.output || st.active_output != found || strcmp(st.out_name, want) != 0) {
                     reply_error("output_not_found");
                     continue;
@@ -1928,7 +1958,7 @@ int main(void) {
     return 0;
 
 display_failure:
-    fprintf(stderr, "seatbox_wl: Wayland display disconnected or unavailable\n");
+    fprintf(stderr, "seatbox_wl: Wayland display disconnected, stalled or unavailable\n");
     cleanup_state(&st);
     return 1;
 }

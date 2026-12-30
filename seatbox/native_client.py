@@ -116,6 +116,7 @@ class NativeWaylandClient:
         self._geom_initialized: bool = False
         self.on_geometry_change: Callable[[], None] | None = None
         self.on_restart: Callable[[], None] | None = None
+        self._session_open = False
         self.cmd_timeout_s: float = 5.0
         self.capture_timeout_s: float = 5.0
         self.has_screencopy: bool = False
@@ -245,10 +246,26 @@ class NativeWaylandClient:
         self.has_screencopy = bool(info.get("has_screencopy"))
         self.has_pointer = bool(info.get("has_pointer"))
         self.has_keyboard = bool(info.get("has_keyboard"))
+        self._session_open = True
         return info
+
+    @property
+    def needs_recovery(self) -> bool:
+        return self._session_open and (self.proc is None or self.proc.returncode is not None)
+
+    async def prepare_capture(self) -> None:
+        """Reconnect only on a new observation. Never retry an interrupted command."""
+        if not self.needs_recovery:
+            return
+        async with self._lifecycle:
+            if self.needs_recovery:
+                await self._start()
+                if self.on_restart is not None:
+                    self.on_restart()
 
     async def close(self) -> None:
         async with self._lifecycle:
+            self._session_open = False
             proc = self.proc
             try:
                 if proc and proc.returncode is None:
@@ -291,16 +308,29 @@ class NativeWaylandClient:
             raise ValueError("invalid_native_command")
         return data + b"\n"
 
+    @staticmethod
+    def _reply(raw: bytes) -> dict[str, Any]:
+        reply = json.loads(raw)
+        if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+            raise ValueError("malformed reply")
+        return reply
+
     async def _cmd(self, line: str) -> dict[str, Any]:
         async with self._lock:
             proc = self.proc
             if not proc or proc.returncode is not None:
                 raise RuntimeError("seatbox_wl process is not running")
             assert proc.stdin and proc.stdout
+            command = self._wire_line(line)
             try:
-                proc.stdin.write(self._wire_line(line))
+                proc.stdin.write(command)
                 await asyncio.wait_for(proc.stdin.drain(), timeout=self.cmd_timeout_s)
                 raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.cmd_timeout_s)
+                if raw:
+                    return self._reply(raw)
+            except (ValueError, RecursionError) as exc:
+                await self._abort_proc()
+                raise RuntimeError("seatbox_wl malformed command reply") from exc
             except asyncio.CancelledError:
                 await self._abort_proc()
                 raise
@@ -310,10 +340,8 @@ class NativeWaylandClient:
             except OSError as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"seatbox_wl pipe error: {exc}") from exc
-            if not raw:
-                await self._abort_proc()
-                raise RuntimeError("seatbox_wl closed stdout unexpectedly")
-            return json.loads(raw.decode("utf-8"))
+            await self._abort_proc()
+            raise RuntimeError("seatbox_wl closed stdout unexpectedly")
 
     async def ping(self) -> dict[str, Any]:
         info = await self._cmd("PING")
@@ -350,17 +378,20 @@ class NativeWaylandClient:
                 raise RuntimeError("seatbox_wl process is not running")
             assert proc.stdin and proc.stdout
             t_mono = monotonic_ms()
+            command = self._wire_line(cmd)
             try:
-                proc.stdin.write(self._wire_line(cmd))
+                proc.stdin.write(command)
                 await asyncio.wait_for(proc.stdin.drain(), timeout=self.capture_timeout_s)
                 raw_hdr = await asyncio.wait_for(proc.stdout.readline(), timeout=self.capture_timeout_s)
                 if not raw_hdr:
                     await self._abort_proc()
                     raise RuntimeError(f"seatbox_wl closed stdout during {label}")
-                hdr = json.loads(raw_hdr.decode("utf-8"))
+                hdr = self._reply(raw_hdr)
                 if not hdr.get("ok"):
                     raise RuntimeError(f"seatbox_wl {label} error: {hdr.get('error')}")
-                nbytes = int(hdr["bytes"])
+                nbytes = hdr["bytes"]
+                if type(nbytes) is not int or nbytes < 0 or (nbytes == 0) != (hdr.get("changed") is False):
+                    raise ValueError("invalid JPEG length")
                 if nbytes > 0:
                     jpg = await asyncio.wait_for(
                         proc.stdout.readexactly(nbytes),
@@ -368,6 +399,10 @@ class NativeWaylandClient:
                     )
                 else:
                     jpg = b""
+            except (KeyError, ValueError, RecursionError) as exc:
+                # Binary data may already follow an unusable header. Do not parse it as the next reply.
+                await self._abort_proc()
+                raise RuntimeError(f"seatbox_wl malformed {label} reply") from exc
             except asyncio.CancelledError:
                 await self._abort_proc()
                 raise

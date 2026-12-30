@@ -211,6 +211,24 @@ async def test_native_client_timeout_mid_jpeg_disconnect_and_clean_restart():
     assert client.proc is None
     assert fake_proc.killed or fake_proc.returncode is not None
 
+    # A malformed line loses the boundary between a header and a pending JPEG.
+    for malformed in (b"not-json\n", b"[]\n", b'{"ok":true}\n', b'{"ok":true,"bytes":-1}\n',
+                      b'{"ok":true,"bytes":false}\n', b'{"ok":true,"bytes":0}\n'):
+        malformed_proc = _FakeProc()
+        malformed_proc.stdout = AsyncMock()
+        malformed_proc.stdout.readline.return_value = malformed
+        client.proc = malformed_proc
+        with pytest.raises(RuntimeError, match="malformed"):
+            await client.capture(1, 1)
+        assert client.proc is None and malformed_proc.returncode is not None
+    bad_command = _FakeProc()
+    bad_command.stdout = AsyncMock()
+    bad_command.stdout.readline.return_value = b'{"ok":"false"}\n'
+    client.proc = bad_command
+    with pytest.raises(RuntimeError, match="malformed"):
+        await client.ping()
+    assert client.proc is None and bad_command.returncode is not None
+
     # Simulate mid-JPEG disconnect (valid header, truncated JPEG bytes)
     class _MidDisconnectStream:
         def __init__(self):

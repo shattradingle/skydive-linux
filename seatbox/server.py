@@ -7,6 +7,7 @@ import contextlib
 import hmac
 import json
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any, Literal
@@ -33,6 +34,7 @@ class _Request(BaseModel):
 class BatchRequest(_Request):
     actions: list[dict[str, Any]]
     coord_space: Literal["normalized", "screen"] = "normalized"
+    cursor_speed: Literal["fast", "balanced", "deliberate", "instant"] | None = None
     snapshot_after: bool = False
     observation_id: str | None = None
     seat_id: str | None = None
@@ -101,24 +103,25 @@ class DaemonState:
         )
         self.info: dict[str, Any] = {}
 
-    async def resolve_runtime(self, seat_id: str | None) -> tuple[SeatboxRuntime, str]:
+    @asynccontextmanager
+    async def use_runtime(self, seat_id: str | None) -> AsyncIterator[tuple[SeatboxRuntime, str]]:
         if seat_id is not None and (not isinstance(seat_id, str) or not seat_id or seat_id != seat_id.strip()):
             raise KeyError("invalid_seat_id")
         key = seat_id or "host"
         if key == "host":
-            return self._rt, "host"
-        # Always take the hub lock before the runtime lock, including during eviction.
-        await self.hub.touch(key)
+            yield self._rt, "host"
+            return
+        async with self.hub.lease(key) as handle:
+            yield await self._resolve_seat(key, handle), key
+
+    async def _resolve_seat(self, key: str, handle: SeatHandle) -> SeatboxRuntime:
         async with self._seat_rt_lock:
-            handle = self.hub.get_handle(key)
             rt = self._seat_runtimes.get(key)
             if rt is not None and rt.seat is not handle:
                 self._seat_runtimes.pop(key)
                 with contextlib.suppress(Exception):
                     await rt.close()
                 rt = None
-            if handle is None:
-                raise KeyError(f"seat_not_found:{key}")
             if rt is None:
                 rt = build_runtime(policy=self._policy, seat=handle)
                 rt.acquire_owner(f"http-{os.getpid()}-{key}")
@@ -129,7 +132,7 @@ class DaemonState:
                     await rt.close()
                     raise
                 self._seat_runtimes[key] = rt
-            return rt, key
+            return rt
 
     async def close_seat_runtime(self, seat: SeatHandle) -> None:
         async with self._seat_rt_lock:
@@ -198,11 +201,14 @@ def create_app(
         if image and not state._policy.allow_image_egress:
             raise HTTPException(status_code=403, detail="image_egress_disabled_by_policy")
 
-    async def _http_runtime(seat_id: str | None) -> tuple[SeatboxRuntime, str]:
-        try:
-            return await state.resolve_runtime(seat_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+    @asynccontextmanager
+    async def _http_runtime(seat_id: str | None) -> AsyncIterator[tuple[SeatboxRuntime, str]]:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                runtime = await stack.enter_async_context(state.use_runtime(seat_id))
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc).strip("'")) from exc
+            yield runtime
 
     app = FastAPI(title="seatbox", version=__version__, lifespan=lifespan)
 
@@ -226,41 +232,43 @@ def create_app(
     ) -> Response:
         _check_http_auth(request)
         _require_observe(image=True)
-        rt, seat_key = await _http_runtime(seat_id)
-        f = (
-            state.ring.latest(scale=scale, quality=quality, max_age_ms=max_age_ms, generation=rt.fence.generation)
-            if (enable_ring and seat_key == "host")
-            else None
-        )
-        cached = f is not None
-        if not cached:
-            f = await rt.client.capture(
-                frame_id=rt.fence.next_frame_id(),
-                generation=rt.fence.generation,
-                scale=scale,
-                quality=quality,
-                cursor_x=rt.executor.cursor_x,
-                cursor_y=rt.executor.cursor_y,
-                overlay_cursor=False,
+        async with _http_runtime(seat_id) as (rt, seat_key):
+            f = (
+                state.ring.latest(scale=scale, quality=quality, max_age_ms=max_age_ms, generation=rt.fence.generation)
+                if (enable_ring and seat_key == "host")
+                else None
             )
-            rt.timing.record("captureNative", f.cap_ms)
-            rt.timing.record("encodeTurboJPEG", f.enc_ms)
-        win = rt.client.hypr.active_window() if rt.client.hypr.available else None
-        obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
-        return Response(
-            content=f.jpeg_bytes if cached else outbound_jpeg(rt, f)[0],
-            media_type="image/jpeg",
-            headers={
-                "X-Seat-Id": seat_key,
-                "X-Observation-Id": obs.observation_id,
-                "X-Frame-Id": str(f.frame_id),
-                "X-Generation": str(f.generation),
-                "X-Frame-Gen": str(f.generation),
-                "X-Frame-Hash": f.frame_hash,
-                "X-Cap-Ms": f"{f.cap_ms:.2f}",
-                "X-Enc-Ms": f"{f.enc_ms:.2f}",
-            },
-        )
+            cached = f is not None
+            if not cached or rt.client.needs_recovery:
+                cached = False
+                await rt.client.prepare_capture()
+                f = await rt.client.capture(
+                    frame_id=rt.fence.next_frame_id(),
+                    generation=rt.fence.generation,
+                    scale=scale,
+                    quality=quality,
+                    cursor_x=rt.executor.cursor_x,
+                    cursor_y=rt.executor.cursor_y,
+                    overlay_cursor=False,
+                )
+                rt.timing.record("captureNative", f.cap_ms)
+                rt.timing.record("encodeTurboJPEG", f.enc_ms)
+            win = rt.client.hypr.active_window() if rt.client.hypr.available else None
+            obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
+            return Response(
+                content=f.jpeg_bytes if cached else outbound_jpeg(rt, f)[0],
+                media_type="image/jpeg",
+                headers={
+                    "X-Seat-Id": seat_key,
+                    "X-Observation-Id": obs.observation_id,
+                    "X-Frame-Id": str(f.frame_id),
+                    "X-Generation": str(f.generation),
+                    "X-Frame-Gen": str(f.generation),
+                    "X-Frame-Hash": f.frame_hash,
+                    "X-Cap-Ms": f"{f.cap_ms:.2f}",
+                    "X-Enc-Ms": f"{f.enc_ms:.2f}",
+                },
+            )
 
     @app.get("/ax")
     async def get_ax(
@@ -271,38 +279,38 @@ def create_app(
     ) -> dict[str, Any]:
         _check_http_auth(request)
         _require_observe()
-        rt, _seat_key = await _http_runtime(seat_id)
-        return rt.ax.snapshot_atspi(app_filter=app_name, disable_diff=disable_diff)
+        async with _http_runtime(seat_id) as (rt, _seat_key):
+            return rt.ax.snapshot_atspi(app_filter=app_name, disable_diff=disable_diff)
 
     @app.post("/resume")
     async def resume(req: ResumeRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        rt, _seat_key = await _http_runtime(req.seat_id)
-        async with rt.owner._async_lock:
-            return rt.resume_after_takeover(req.observation_id)
+        async with _http_runtime(req.seat_id) as (rt, _seat_key):
+            async with rt.owner._async_lock:
+                return rt.resume_after_takeover(req.observation_id)
 
     @app.get("/baton/status")
     async def baton_status(request: Request, seat_id: str | None = None) -> dict[str, Any]:
         _check_http_auth(request)
-        rt, _seat_key = await _http_runtime(seat_id)
-        assert rt.baton is not None
-        return {"ok": True, **rt.baton.status()}
+        async with _http_runtime(seat_id) as (rt, _seat_key):
+            assert rt.baton is not None
+            return {"ok": True, **rt.baton.status()}
 
     @app.post("/baton/pause")
     async def baton_pause(req: BatonPauseRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        rt, _seat_key = await _http_runtime(req.seat_id)
-        async with rt.owner._async_lock:
-            assert rt.baton is not None
-            return await rt.baton.request_human(req.reason, req.note)
+        async with _http_runtime(req.seat_id) as (rt, _seat_key):
+            async with rt.owner._async_lock:
+                assert rt.baton is not None
+                return await rt.baton.request_human(req.reason, req.note)
 
     @app.post("/baton/resume")
     async def baton_resume(req: ResumeRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        rt, _seat_key = await _http_runtime(req.seat_id)
-        async with rt.owner._async_lock:
-            assert rt.baton is not None
-            return rt.baton.resume_agent(req.observation_id)
+        async with _http_runtime(req.seat_id) as (rt, _seat_key):
+            async with rt.owner._async_lock:
+                assert rt.baton is not None
+                return rt.baton.resume_agent(req.observation_id)
 
     @app.post("/seats")
     async def hub_create_seat(req: SeatCreateRequest, request: Request) -> dict[str, Any]:
@@ -326,31 +334,21 @@ def create_app(
     @app.delete("/seats/{seat_id}")
     async def hub_delete_seat(seat_id: str, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
-        return await state.hub.release_seat(seat_id)
+        result = await state.hub.release_seat(seat_id)
+        if result.get("status") == "busy":
+            raise HTTPException(status_code=409, detail=result["error"])
+        return result
 
     @app.post("/batch")
     async def run_batch(req: BatchRequest, request: Request) -> dict[str, Any]:
         _check_http_auth(request)
         if req.snapshot_after:
             _require_observe(image=True)
-        rt, seat_key = await _http_runtime(req.seat_id)
-        async with rt.owner._async_lock:
-            assert rt.baton is not None
-            b_ok, b_err = rt.baton.check_agent_allowed()
-            if not b_ok:
-                return make_batch_result(
-                    ok=False,
-                    status="blocked",
-                    results=[],
-                    total_actions=len(req.actions),
-                    failed_step=0,
-                    completed_prefix=0,
-                    error=b_err,
-                    reason="human_baton_hold",
-                )
-            if req.observation_id:
-                obs_ok, obs_err = rt.validate_observation(req.observation_id)
-                if not obs_ok:
+        async with _http_runtime(req.seat_id) as (rt, seat_key):
+            async with rt.owner._async_lock:
+                assert rt.baton is not None
+                b_ok, b_err = rt.baton.check_agent_allowed()
+                if not b_ok:
                     return make_batch_result(
                         ok=False,
                         status="blocked",
@@ -358,30 +356,49 @@ def create_app(
                         total_actions=len(req.actions),
                         failed_step=0,
                         completed_prefix=0,
-                        error=obs_err,
+                        error=b_err,
+                        reason="human_baton_hold",
                     )
-            out = await rt.executor.execute_batch(req.actions, coord_space=req.coord_space)
-            if req.snapshot_after:
-                f = await rt.client.capture(
-                    frame_id=rt.fence.next_frame_id(),
-                    generation=rt.fence.generation,
-                    scale=0.6667,
-                    quality=75,
-                    cursor_x=rt.executor.cursor_x,
-                    cursor_y=rt.executor.cursor_y,
-                    overlay_cursor=False,
+                if req.observation_id:
+                    obs_ok, obs_err = rt.validate_observation(req.observation_id)
+                    if not obs_ok:
+                        return make_batch_result(
+                            ok=False,
+                            status="blocked",
+                            results=[],
+                            total_actions=len(req.actions),
+                            failed_step=0,
+                            completed_prefix=0,
+                            error=obs_err,
+                        )
+                out = await rt.executor.execute_batch(
+                    req.actions, coord_space=req.coord_space, cursor_speed=req.cursor_speed,
                 )
-                win = rt.client.hypr.active_window() if rt.client.hypr.available else None
-                obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
-                out["frame"] = {
-                    "seat_id": seat_key,
-                    "observation_id": obs.observation_id,
-                    "frame_id": f.frame_id,
-                    "generation": f.generation,
-                    "hash": f.frame_hash,
-                    "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
-                }
-            return out
+                if req.snapshot_after:
+                    try:
+                        await rt.client.prepare_capture()
+                        f = await rt.client.capture(
+                            frame_id=rt.fence.next_frame_id(),
+                            generation=rt.fence.generation,
+                            scale=0.6667,
+                            quality=75,
+                            cursor_x=rt.executor.cursor_x,
+                            cursor_y=rt.executor.cursor_y,
+                            overlay_cursor=False,
+                        )
+                        win = rt.client.hypr.active_window() if rt.client.hypr.available else None
+                        obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
+                        out["frame"] = {
+                            "seat_id": seat_key,
+                            "observation_id": obs.observation_id,
+                            "frame_id": f.frame_id,
+                            "generation": f.generation,
+                            "hash": f.frame_hash,
+                            "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
+                        }
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        out["snapshot_error"] = type(exc).__name__
+                return out
 
     @app.websocket("/ws")
     async def ws_control(ws: WebSocket) -> None:
@@ -399,6 +416,80 @@ def create_app(
         await ws.accept()
         session_vfs: dict[str, tuple[SeatboxRuntime, TaskVFS]] = {}
         mutated_runtimes: dict[str, SeatboxRuntime] = {}
+
+        async def handle_message(msg: dict[str, Any], rt: SeatboxRuntime, seat_key: str) -> dict[str, Any]:
+            op = msg.get("op", "action")
+            if op == "snapshot":
+                if not state._policy.allow_observe or not state._policy.allow_image_egress:
+                    return {"envelope": "seatbox_v1_event", "op": "error", "error": "image_egress_disabled_by_policy"}
+                scale, quality = msg.get("scale", 0.6667), msg.get("quality", 75)
+                if not (type(scale) in (int, float) and 0 < scale <= 1 and type(quality) is int and 1 <= quality <= 100):
+                    return {"envelope": "seatbox_v1_event", "op": "error", "error": "invalid_capture_settings"}
+                await rt.client.prepare_capture()
+                f = await rt.client.capture(
+                    frame_id=rt.fence.next_frame_id(),
+                    generation=rt.fence.generation,
+                    scale=scale,
+                    quality=quality,
+                    cursor_x=rt.executor.cursor_x,
+                    cursor_y=rt.executor.cursor_y,
+                    overlay_cursor=False,
+                )
+                win = rt.client.hypr.active_window() if rt.client.hypr.available else None
+                obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
+                return {
+                    "envelope": "seatbox_v1_event",
+                    "op": "frame",
+                    "seat_id": seat_key,
+                    "observation_id": obs.observation_id,
+                    "frame_id": f.frame_id,
+                    "gen": f.generation,
+                    "input_video_capture_ntp_ms": f.capture_epoch_ms,
+                    "hash": f.frame_hash,
+                    "cap_ms": f.cap_ms,
+                    "enc_ms": f.enc_ms,
+                    "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
+                }
+            elif op == "resume":
+                obs_id = str(msg.get("observation_id") or "")
+                async with rt.owner._async_lock:
+                    res = rt.resume_after_takeover(obs_id)
+                return {"envelope": "seatbox_v1_event", "op": "resume.result", "result": res}
+            elif op == "action":
+                obs_id = msg.get("observation_id")
+                cmd = msg.get("command") or {}
+                async with rt.owner._async_lock:
+                    assert rt.baton is not None
+                    b_ok, b_err = rt.baton.check_agent_allowed()
+                    if not b_ok:
+                        return {
+                            "envelope": "seatbox_v1_event",
+                            "op": "computer.command.results",
+                            "result": {"ok": False, "status": "blocked", "error": b_err, "reason": "human_baton_hold"},
+                        }
+                    if obs_id:
+                        obs_ok, obs_err = rt.validate_observation(str(obs_id))
+                        if not obs_ok:
+                            return {
+                                "envelope": "seatbox_v1_event",
+                                "op": "computer.command.results",
+                                "result": {"ok": False, "status": "blocked", "error": obs_err},
+                            }
+                    mutated_runtimes[seat_key] = rt
+                    if seat_key not in session_vfs or session_vfs[seat_key][0] is not rt:
+                        session_vfs[seat_key] = (rt, TaskVFS())
+                    try:
+                        res = await rt.executor.execute(cmd, vfs=session_vfs[seat_key][1])
+                    except (TypeError, ValueError, OverflowError, IndexError):
+                        res = {"ok": False, "status": "failed", "error": "invalid_action"}
+                    except UserInputConflict as exc:
+                        res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
+                return {"envelope": "seatbox_v1_event", "op": "computer.command.results", "result": res}
+            elif op == "timing":
+                return {"envelope": "seatbox_v1_event", "op": "telemetry.frame", "timing": rt.timing.summary()}
+            else:
+                return {"envelope": "seatbox_v1_event", "op": "error", "error": "unknown_operation"}
+
         try:
             while True:
                 raw = await ws.receive_text()
@@ -413,85 +504,14 @@ def create_app(
                 if not isinstance(msg, dict):
                     await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "invalid_payload_type"})
                     continue
-                op = msg.get("op", "action")
                 try:
-                    rt, seat_key = await state.resolve_runtime(msg.get("seat_id"))
+                    async with state.use_runtime(msg.get("seat_id")) as (rt, seat_key):
+                        reply = await handle_message(msg, rt, seat_key)
                 except KeyError as exc:
-                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": str(exc).strip("'")})
-                    continue
-                if op == "snapshot":
-                    if not state._policy.allow_observe or not state._policy.allow_image_egress:
-                        await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "image_egress_disabled_by_policy"})
-                        continue
-                    scale, quality = msg.get("scale", 0.6667), msg.get("quality", 75)
-                    if not (type(scale) in (int, float) and 0 < scale <= 1 and type(quality) is int and 1 <= quality <= 100):
-                        await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "invalid_capture_settings"})
-                        continue
-                    f = await rt.client.capture(
-                        frame_id=rt.fence.next_frame_id(),
-                        generation=rt.fence.generation,
-                        scale=scale,
-                        quality=quality,
-                        cursor_x=rt.executor.cursor_x,
-                        cursor_y=rt.executor.cursor_y,
-                        overlay_cursor=False,
-                    )
-                    win = rt.client.hypr.active_window() if rt.client.hypr.available else None
-                    obs = rt.observations.record(f, window=win, ax_revision=getattr(rt.ax, "revision", 0))
-                    await ws.send_json({
-                        "envelope": "seatbox_v1_event",
-                        "op": "frame",
-                        "seat_id": seat_key,
-                        "observation_id": obs.observation_id,
-                        "frame_id": f.frame_id,
-                        "gen": f.generation,
-                        "input_video_capture_ntp_ms": f.capture_epoch_ms,
-                        "hash": f.frame_hash,
-                        "cap_ms": f.cap_ms,
-                        "enc_ms": f.enc_ms,
-                        "jpeg_b64": base64.b64encode(outbound_jpeg(rt, f)[0]).decode("ascii"),
-                    })
-                elif op == "resume":
-                    obs_id = str(msg.get("observation_id") or "")
-                    async with rt.owner._async_lock:
-                        res = rt.resume_after_takeover(obs_id)
-                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "resume.result", "result": res})
-                elif op == "action":
-                    obs_id = msg.get("observation_id")
-                    cmd = msg.get("command") or {}
-                    async with rt.owner._async_lock:
-                        assert rt.baton is not None
-                        b_ok, b_err = rt.baton.check_agent_allowed()
-                        if not b_ok:
-                            await ws.send_json({
-                                "envelope": "seatbox_v1_event",
-                                "op": "computer.command.results",
-                                "result": {"ok": False, "status": "blocked", "error": b_err, "reason": "human_baton_hold"},
-                            })
-                            continue
-                        if obs_id:
-                            obs_ok, obs_err = rt.validate_observation(str(obs_id))
-                            if not obs_ok:
-                                await ws.send_json({
-                                    "envelope": "seatbox_v1_event",
-                                    "op": "computer.command.results",
-                                    "result": {"ok": False, "status": "blocked", "error": obs_err},
-                                })
-                                continue
-                        mutated_runtimes[seat_key] = rt
-                        if seat_key not in session_vfs or session_vfs[seat_key][0] is not rt:
-                            session_vfs[seat_key] = (rt, TaskVFS())
-                        try:
-                            res = await rt.executor.execute(cmd, vfs=session_vfs[seat_key][1])
-                        except (TypeError, ValueError, OverflowError, IndexError):
-                            res = {"ok": False, "status": "failed", "error": "invalid_action"}
-                        except UserInputConflict as exc:
-                            res = {"ok": False, "status": "interrupted", "interrupted": True, "error": str(exc)}
-                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "computer.command.results", "result": res})
-                elif op == "timing":
-                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "telemetry.frame", "timing": rt.timing.summary()})
-                else:
-                    await ws.send_json({"envelope": "seatbox_v1_event", "op": "error", "error": "unknown_operation"})
+                    reply = {"envelope": "seatbox_v1_event", "op": "error", "error": str(exc).strip("'")}
+                except (RuntimeError, OSError) as exc:
+                    reply = {"envelope": "seatbox_v1_event", "op": "error", "error": type(exc).__name__}
+                await ws.send_json(reply)
         except WebSocketDisconnect:
             pass
         finally:
