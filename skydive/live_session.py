@@ -985,11 +985,11 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
             )
             # Continuous animations (countdown bars) keep firing significant_delta, which previously
             # prevented idle_heartbeat_s from ever escalating to clientContent. Wake stalled sessions
-            # directly whenever no real tool call has arrived for >=6s (rate-limited >=4s).
+            # directly whenever no real tool call has arrived for >=3.2s (rate-limited >=2.8s).
             is_stalled_cc = (
                 self._last_tool_call_s > 0.0
-                and (ts - self._last_tool_call_s) >= 6.0
-                and (self._last_cc_nudge_s <= 0.0 or (ts - self._last_cc_nudge_s) >= 4.0)
+                and (ts - self._last_tool_call_s) >= 3.2
+                and (self._last_cc_nudge_s <= 0.0 or (ts - self._last_cc_nudge_s) >= 2.8)
             )
             if is_urgent_retry or is_idle_hb or is_stalled_cc:
                 self._last_cc_nudge_s = ts
@@ -2077,12 +2077,25 @@ class LiveOmniSession:
                                     and self._active_reactive_job is not None
                                     and self._active_reactive_job[0] == st_before["job_id"]
                                 )
+                                active_kinds: list[str] = []
+                                if active_is_autonomous and self._active_reactive_job is not None:
+                                    with contextlib.suppress(Exception):
+                                        parsed_ak = json.loads(self._active_reactive_job[1])
+                                        if isinstance(parsed_ak, list):
+                                            active_kinds = [str(x) for x in parsed_ak]
+                                watch_hijack = (
+                                    active_is_autonomous
+                                    and reactive_kinds == ("watch_and_track",)
+                                    and bool(active_kinds)
+                                    and "watch_and_track" not in active_kinds
+                                )
                                 if (
                                     replace
                                     and active_is_autonomous
                                     and (
                                         (reactive_sig and self._active_reactive_job == (st_before["job_id"], reactive_sig))
                                         or not has_autonomous
+                                        or watch_hijack
                                     )
                                 ):
                                     latency_ms = round(monotonic_ms() - t0, 3)
@@ -2801,10 +2814,10 @@ class LiveOmniSession:
                     and not motor_running
                     and not self._done
                     and self._tool_calls >= 1
-                    and self._idle_nudges_sent < 24
+                    and self._idle_nudges_sent < 48
                     and not getattr(self.adapter, "response_in_flight", False)
-                    and (now - self._last_tool_call_s) >= 8.0
-                    and (now - self._last_idle_nudge_s) >= 12.0
+                    and (now - self._last_tool_call_s) >= 5.0
+                    and (now - self._last_idle_nudge_s) >= 7.0
                 ):
                     self._last_idle_nudge_s = now
                     self._idle_nudges_sent += 1

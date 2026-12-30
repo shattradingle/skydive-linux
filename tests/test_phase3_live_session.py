@@ -2258,4 +2258,75 @@ def test_wave41_reorder_and_tip_unsilent_and_fullres_splash() -> None:
     asyncio.run(_run())
 
 
+def test_wave52_watch_hijack_shield_and_faster_stalled_cc():
+    """watch_and_track cannot preempt another running autonomous controller, and stalled turns escalate at 3.2s."""
+    # 1) Faster stalled-turn clientContent escalation (>=3.2s, cooldown >=2.8s)
+    adapter = GeminiLiveAdapter(visual_nudge_min_interval_s=0.8, idle_heartbeat_s=3.2, response_timeout_s=3.0)
+    jpeg = b"\xff\xd8\xff\xd9"
+    adapter._last_tool_call_s = 100.0
+    adapter._last_activity_s = 100.0
+    m_early = adapter.build_video_messages(jpeg, significant_delta=True, now_s=102.0)
+    assert len(m_early) == 2 and "realtimeInput" in m_early[1]
+    adapter.response_in_flight = False
+    m_stall = adapter.build_video_messages(jpeg, significant_delta=True, now_s=103.5)
+    assert len(m_stall) == 2 and m_stall[1]["clientContent"]["turnComplete"] is True
+    # Cooldown prevents duplicate clientContent inside 2.8s
+    adapter.response_in_flight = False
+    m_cool = adapter.build_video_messages(jpeg, significant_delta=True, now_s=105.0)
+    assert len(m_cool) == 2 and "realtimeInput" in m_cool[1]
+
+    # 2) watch_and_track blocked from hijacking running select_by_speech, while specific controller can replace watch_and_track
+    async def _run() -> None:
+        from skydive.live_session import _ToolCallEvent
+
+        submitted: list[list[str]] = []
+        running_state = {"running": True, "job_id": "job-1", "completed_count": 0, "interrupt_count": 0}
+
+        class _Motor:
+            def active_state(self) -> dict[str, Any]:
+                return dict(running_state)
+
+            async def submit(self, steps: list[Any], *, replace: bool, region: Any, reason: str) -> str:
+                submitted.append([s.kind for s in steps])
+                running_state["job_id"] = f"job-{len(submitted) + 1}"
+                return running_state["job_id"]
+
+            async def interrupt(self, reason: str) -> Any:
+                return SimpleNamespace(interrupted=False, job_id="", reason=reason, latency_ms=0.0, released=True)
+
+        class _Ws:
+            def __init__(self) -> None:
+                self.sent: list[dict[str, Any]] = []
+
+            async def send(self, raw: str) -> None:
+                self.sent.append(json.loads(raw))
+
+        seat = _InstrumentedSeat()
+        actor = FastActor(seat)
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        actor._fast_ocr = SimpleNamespace(available=False, locate_targets=lambda *a, **k: [None])
+        cfg = LiveOmniConfig(protocol="gemini_live", model="gemini-4-live", api_key="k")
+        session = LiveOmniSession(actor=actor, config=cfg, motor=_Motor())  # type: ignore[arg-type]
+        session._latest_masked_jpeg = seat._jpeg
+        session._active_reactive_job = ("job-1", json.dumps(["select_by_speech"]))
+        ws = _Ws()
+        stop_ev = asyncio.Event()
+
+        # Blocked: watch_and_track tries to hijack select_by_speech
+        ev_hijack = _ToolCallEvent(call_id="c1", name="act", args={"steps": [{"kind": "watch_and_track", "repeat": 10}]})
+        await session._execute_tool(ws, ev_hijack, stop_ev, stop_ev)
+        resp1 = ws.sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp1["status"] == "already_running"
+        assert submitted == []
+
+        # Allowed: speech_loop replaces a misrouted watch_and_track
+        session._active_reactive_job = ("job-1", json.dumps(["watch_and_track"]))
+        ev_fix = _ToolCallEvent(call_id="c2", name="act", args={"steps": [{"kind": "speech_loop", "key": "enter"}]})
+        await session._execute_tool(ws, ev_fix, stop_ev, stop_ev)
+        assert submitted == [["speech_loop"]]
+
+    asyncio.run(_run())
+
+
+
 
