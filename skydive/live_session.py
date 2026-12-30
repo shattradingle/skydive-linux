@@ -68,29 +68,28 @@ DEFAULT_OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 DEFAULT_OPENAI_MODEL = "gpt-realtime"
 
 LIVE_SYSTEM_PROMPT = """You are Skydive, a real-time Linux desktop automation agent receiving live screen video and live audio.
-Use the provided tools to control the desktop cleanly and efficiently:
+PRIORITY RULE — 60-FPS LOCAL CONTROLLERS (prefer these over manual `click`/`drag`/`hotkey` whenever they match the screen!):
+- Identical objects physically shuffling/swapping -> Turn 1 `[click Start, {"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}]` (NEVER click Start alone first; if Start returns `not_found`, re-send `[click @xy, watch_and_track]`; NEVER press number `hotkey`s on shuffling objects!).
+- Dashed gray silhouette slots above colored icon/poster cards -> IMMEDIATELY `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` (NEVER drag cards manually!).
+- Schedule grid with colored stage headers, time rows (`18:00`, `20:00`, ...), bottom circular badges, `'Arrival notes'`, and orange corner checkmark -> IMMEDIATELY `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` (EVEN on Level 1/2 — NEVER drag or place badges manually!).
+- Small colored target dots/swatches above glowing color-cycling bulbs -> IMMEDIATELY `{"kind": "match_color_row", "track_timeout_ms": 12000}`.
+- Side-scrolling platformer/walker drawing bridges across gaps -> Turn 1 `[click Start, {"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}]`.
+- 3D robot-arm conveyor color sorting (right-side orthographic `'Top view · drag'` viewport + A/B/C bins ONLY) -> Turn 1 `[click Start, {"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}]`.
+- Single-image slideshow + thumbnail grid selected by spoken time references -> Turn 1 `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]`.
+- Heard melody/phrase trigger (no piano keyboard) -> Turn 1 `[click Start, {"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}]`.
+- Repeated keypress until addressed stop command (`"keys": "enter"`, `"stop_keys": "space"`, NEVER `"space"` as `"keys"`) -> Turn 1 `[click Start, {"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}]`.
+- Falling notes onto a VISIBLE labeled piano keyboard -> Turn 1 `[click Start, {"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}]`.
+- Animated scene with numbered `1..5` sound-effect buttons and countdown cue bars (`'Ready'` -> `'Play now'`) -> Turn 1 `[click Start, {"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}]`.
+- Press-and-hold covering/redacting moving labeled fields with voice target switching -> Turn 1 `[click Start, {"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}]`.
+
+Tools:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
-  Key step kinds:
-  - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for standalone labeled buttons like `"Start"` or `"Step done"`, pass the exact text label first so FastOCR hits it to 0.1 px! If a word ALSO appears inside an instruction/chat/partner message/footer paragraph, pass `@xy:X,Y` directly on the button so OCR never clicks the wrong text! Use `@xy:X,Y` from the cyan 0..1000 grid for canvas/unlabeled elements or if OCR returns `not_found` — if a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
+  Manual step kinds (use when NO local controller above matches):
+  - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for standalone labeled buttons like `"Start"` or `"Step done"`, pass the exact text label first so FastOCR hits it to 0.1 px! If a word ALSO appears inside an instruction/chat/partner message/footer paragraph, pass `@xy:X,Y` directly on the button so OCR never clicks the wrong text! If a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
-  - Real-time local controllers (run at 60 FPS with sub-20 ms reaction — ALWAYS arm the matching controller in the SAME Turn-1 `act` call right after clicking Start, with `track_timeout_ms: 300000`!):
-    - Row of small colored target dots/swatches directly above a row of larger clickable glowing color-cycling bulbs/buttons -> ALWAYS call `{"kind": "match_color_row", "track_timeout_ms": 12000}` immediately instead of clicking bulbs one by one!
-    - Row of dashed gray silhouette slots directly above a row of colored icon/poster cards -> ALWAYS call `{"kind": "match_silhouettes", "track_timeout_ms": 12000}` immediately instead of dragging cards one by one!
-    - Schedule grid with colored stage header pills, left-hand time row labels (`18:00`, `20:00`, ...), circular bottom tray badges, right-side `'Arrival notes'` panel, and orange corner checkmark button -> ALWAYS call `{"kind": "solve_schedule_grid", "track_timeout_ms": 15000}` immediately!
-    - Identical objects physically shuffling/swapping -> `{"kind": "watch_and_track", "repeat": 10, "follow_cursor": true, "click_after": true, "track_timeout_ms": 300000}` (use total rounds across levels; NEVER for slideshows, grids, drawing, or audio).
-    - Side-scrolling platformer/walker where you drag from bank to bank or build bridges across open gaps -> `{"kind": "bridge_gaps", "repeat": 200, "track_timeout_ms": 300000}` (auto-detects solid banks and draws minimal-ink flat bridges + shield lines in real time; do NOT manually drag bridges!).
-    - 3D robot-arm conveyor color sorting ONLY (when the screen explicitly shows a right-side orthographic `'Top view · drag'` viewport, moving belt, and A/B/C bins — NEVER for memory/delivery/matching/customer tasks!) -> `{"kind": "sort_topview", "repeat": 200, "track_timeout_ms": 300000}` (auto-caches rules, tracks items, listens for spoken reroutes, lowers/grasps/lifts/drops into bins in real time!).
-    - Remembering sequential single-image previews and selecting from a thumbnail grid by spoken time references (including corrections) -> ALWAYS bundle `[click Start, {"kind": "select_by_speech", "repeat": 30, "track_timeout_ms": 300000}]` in Turn 1! NEVER click thumbnails manually! (ONLY for single-image slideshow + thumbnail grid tasks).
-    - Triggering on a heard melody/phrase or beat (no piano keyboard on screen) -> `{"kind": "audio_trigger", "keys": "space", "sample_notes": -1, "transpose": true, "reset_on_pause_ms": 1000, "repeat": 60, "track_timeout_ms": 300000}` (use `sample_notes: -1` to auto-detect melody length! Use this — NEVER `rhythm_lanes` — whenever there is no piano keyboard on screen).
-    - Repeated keypress while listening for an addressed direct stop command (NEVER use `watch_trigger` for spoken stop commands, and ALWAYS pass `"keys": "enter"` and `"stop_keys": "space"` — NEVER use `"space"` as `"keys"`!) -> `{"kind": "speech_loop", "keys": "enter", "interval_ms": 140, "addressee": "<your name>", "stop_keys": "space", "repeat": 10, "track_timeout_ms": 300000}`.
-    - Falling notes onto a VISIBLE labeled piano keyboard (+ partner highlight echo; NEVER use without a visible piano keyboard, and NEVER for melody-trigger or sound-effect countdown scenes!) -> `{"kind": "rhythm_lanes", "keys": "a,s,d,f,g,h,j,k,l,;", "black_keys": "1:w,2:e,4:t,5:y,6:u,8:o,9:p", "repeat": 500, "track_timeout_ms": 300000}` (ALWAYS pass ALL 10 white keys left-to-right, NOT just 5!).
-    - Animated scene with numbered `1..5` sound-effect/action buttons and countdown cue bars (`'Ready'` -> `'Play now'`; NEVER use `rhythm_lanes`!) -> `{"kind": "watch_cue_bars", "keys": "1,2,3,4,5", "repeat": 60, "track_timeout_ms": 300000}`.
-    - Press-and-hold covering/redacting moving labeled fields (e.g. hold-and-drag mask over live cards) with live voice target switching & release -> `{"kind": "hold_and_track", "voice_targets": ["<field1>", "<field2>", "<field3>"], "release_on": "show everything|let go", "track_timeout_ms": 300000}` (ALWAYS arm right after clicking Start in the SAME Turn-1 `act` call, and include ALL visible field labels on screen!).
-    - Velocity-lead tracking & timed firing on moving target -> `{"kind": "servo_target", "target": "@xy:X,Y", "lead_ms": 80, "trigger_keys": "space", "repeat": 20, "track_timeout_ms": 300000}`.
-    - Visual impacts/color cues -> `{"kind": "watch_trigger", "cues": [{"watch_box": [x1,y1,x2,y2], "keys": "space", "baseline_mode": "auto"}], "repeat": 20, "track_timeout_ms": 300000}`.
-    - Multi-stroke drawing -> `{"kind": "draw_paths", "paths": [[[x,y], ...]], "drag_duration_ms": 220}`.
+  - Other specialized step kinds: `servo_target`, `watch_trigger`, `draw_paths`.
 - `stop_current_action(reason)`: immediately stop the active background action and release all held buttons/keys.
 - `memory_set(key, value)` / `memory_delete(key)`: persist or remove key facts across view changes.
 - `memory_pin_crop(key, box, note)` / `memory_recall(keys)`: pin a 0..1000 `[x1, y1, x2, y2]` visual crop from the latest screen frame and recall pinned crops as a labeled contact sheet when needed.
@@ -335,7 +334,10 @@ def live_tool_declarations() -> list[dict[str, Any]]:
             "description": (
                 "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
                 "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
-                "any running action and releases held inputs in <50 ms."
+                "any running action and releases held inputs in <50 ms. Prefer matching 60-FPS local "
+                "controllers (watch_and_track, match_silhouettes, solve_schedule_grid, match_color_row, "
+                "bridge_gaps, sort_topview, select_by_speech, speech_loop, watch_cue_bars, rhythm_lanes, "
+                "audio_trigger, hold_and_track) over repeated manual click/drag/hotkey calls."
             ),
             "parameters": {
                 "type": "object",
@@ -1757,6 +1759,10 @@ class LiveOmniSession:
         self._call_to_job: dict[str, str] = {}
         self._cancelled_call_ids: set[str] = set()
         self._active_reactive_job: tuple[str, str] | None = None
+        self._last_tool_call_s: float = 0.0
+        self._last_idle_nudge_s: float = 0.0
+        self._idle_nudges_sent: int = 0
+        self._manual_repeat_streak: int = 0
         self._active_ws: Any = None
         self._cue_classifier: _GeminiLiveCueClassifier | _OpenAICompatCueClassifier | None = None
         import os as _os
@@ -1924,6 +1930,7 @@ class LiveOmniSession:
     ) -> None:
         t0 = monotonic_ms()
         self._tool_calls += 1
+        self._last_tool_call_s = monotonic_s()
         name = ev.name
         args = ev.args
         call_id = ev.call_id
@@ -2061,6 +2068,7 @@ class LiveOmniSession:
                                         "silent": True,
                                     }
                                     if has_reactive:
+                                        self._manual_repeat_streak = 0
                                         response["status"] = "running_in_background"
                                         response["note"] = (
                                             "Reactive controller is actively running in background; "
@@ -2071,6 +2079,21 @@ class LiveOmniSession:
                                             "Video/audio already stream continuously; emit concrete actions "
                                             "(click, draw_path, drag, fill_cells, etc.) instead of wait_settle."
                                         )
+                                    elif step_kinds and all(
+                                        k in ("click", "drag", "hotkey", "click_many", "drag_many")
+                                        for k in step_kinds
+                                    ):
+                                        self._manual_repeat_streak += 1
+                                        if self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
+                                            response["tip"] = (
+                                                "Repeated manual step detected: if a 60-FPS local controller matches "
+                                                "this screen (watch_and_track, match_silhouettes, solve_schedule_grid, "
+                                                "match_color_row, bridge_gaps, sort_topview, select_by_speech, "
+                                                "speech_loop, watch_cue_bars, rhythm_lanes, audio_trigger, "
+                                                "hold_and_track), call it instead of repeating manual drag/click/hotkey."
+                                            )
+                                    else:
+                                        self._manual_repeat_streak = 0
 
             elif name == "stop_current_action":
                 reason = str(args.get("reason") or "model_stop")
@@ -2579,6 +2602,46 @@ class LiveOmniSession:
                         conn_stop.set()
                         return
 
+                if (
+                    self.config.protocol == "gemini_live"
+                    and not motor_running
+                    and not self._done
+                    and self._tool_calls >= 1
+                    and self._idle_nudges_sent < 24
+                    and not getattr(self.adapter, "response_in_flight", False)
+                    and (now - self._last_tool_call_s) >= 8.0
+                    and (now - self._last_idle_nudge_s) >= 12.0
+                ):
+                    self._last_idle_nudge_s = now
+                    self._idle_nudges_sent += 1
+                    try:
+                        nudge = {
+                            "clientContent": {
+                                "turns": [{
+                                    "role": "user",
+                                    "parts": [{
+                                        "text": (
+                                            "No action taken for 8s. Inspect the current screen and continue immediately "
+                                            "(fix any miss, retry any incomplete step, or finish the remaining item — "
+                                            "never wait silently for a timer)."
+                                        ),
+                                    }],
+                                }],
+                                "turnComplete": True,
+                            }
+                        }
+                        if hasattr(self.adapter, "response_in_flight"):
+                            self.adapter.response_in_flight = True
+                        if hasattr(self.adapter, "_response_started_s"):
+                            self.adapter._response_started_s = now
+                        await self._send_json(ws, nudge)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        close_exc_holder.append(exc)
+                        conn_stop.set()
+                        return
+
                 rem_deadline = deadline_s - monotonic_s()
                 if rem_deadline <= 0.0:
                     conn_stop.set()
@@ -2723,6 +2786,10 @@ class LiveOmniSession:
         self._latest_motor_receipt = None
         self._call_to_job.clear()
         self._cancelled_call_ids.clear()
+        self._last_tool_call_s = 0.0
+        self._last_idle_nudge_s = 0.0
+        self._idle_nudges_sent = 0
+        self._manual_repeat_streak = 0
 
         prev_goal = getattr(self.actor, "_active_goal", "")
         self.actor._active_goal = goal
