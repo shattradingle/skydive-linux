@@ -2107,6 +2107,32 @@ class LiveOmniSession:
                                             f"{{\"kind\": \"{step_kinds[0]}\", ...}}] in ONE act call!"
                                         ),
                                     }
+                                elif (
+                                    not has_reactive
+                                    and not has_autonomous
+                                    and step_kinds
+                                    and "solve_schedule_grid" not in step_kinds
+                                    and any(k in ("drag", "drag_many", "click") for k in step_kinds)
+                                    and self._latest_masked_jpeg
+                                    and (
+                                        self._last_solve_grid_s == 0.0
+                                        or (monotonic_s() - self._last_solve_grid_s) >= 20.0
+                                    )
+                                    and _looks_like_schedule_grid(self._latest_masked_jpeg)
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": False,
+                                        "error": "schedule_grid_visible",
+                                        "latency_ms": latency_ms,
+                                        "silent": False,
+                                        "note": (
+                                            "A colored-header schedule grid with bottom circular badges "
+                                            "and a corner orange checkmark is visible. Immediately call "
+                                            "{\"kind\": \"solve_schedule_grid\", \"track_timeout_ms\": 15000} "
+                                            "instead of dragging or clicking manually!"
+                                        ),
+                                    }
                                 else:
                                     before_interrupts = int(st_before["interrupt_count"])
                                     reason = "live_barge_in" if (replace and st_before["running"]) else "live_act"
