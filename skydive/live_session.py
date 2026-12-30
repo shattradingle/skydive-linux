@@ -2247,10 +2247,14 @@ class LiveOmniSession:
                                         elif self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
                                             response["tip"] = (
                                                 "Repeated manual step detected: if a 60-FPS local controller matches "
-                                                "this screen (watch_and_track, match_silhouettes, solve_schedule_grid, "
-                                                "match_color_row, bridge_gaps, sort_topview, select_by_speech, "
-                                                "speech_loop, watch_cue_bars, rhythm_lanes, audio_trigger, "
-                                                "hold_and_track), call it instead of repeating manual drag/click/hotkey."
+                                                "this task, call it immediately instead of repeating manual drag/click/hotkey: "
+                                                "speech_loop (pressing Enter/button repeatedly while listening for your name + stop phrase), "
+                                                "watch_and_track (identical shuffling objects), audio_trigger (heard melody/tune matching), "
+                                                "rhythm_lanes (falling piano notes), watch_cue_bars (Ready->Play now countdown bars), "
+                                                "hold_and_track (hold/redact moving labeled fields), sort_topview (top-view conveyor sorting), "
+                                                "bridge_gaps (draw bridges across gaps), select_by_speech (pick thumbnails by spoken time), "
+                                                "solve_schedule_grid (colored-header schedule grid), match_silhouettes (dashed slots), "
+                                                "or match_color_row (target dots above cycling bulbs)."
                                             )
                                             response["silent"] = False
                                     else:
