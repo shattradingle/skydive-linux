@@ -1526,10 +1526,10 @@ def _looks_like_schedule_grid(jpeg: bytes) -> bool:
         hr = hdr[:, :, 0].astype(np.int16)
         hg = hdr[:, :, 1].astype(np.int16)
         hb = hdr[:, :, 2].astype(np.int16)
-        c1 = int(np.count_nonzero((hr > 215) & (hg > 140) & (hb < 95))) > 2200
-        c2 = int(np.count_nonzero((hb > 205) & ((hb - hr) > 60))) > 2200
-        c3 = int(np.count_nonzero((hr > 205) & (hb > 130) & (hg < 155))) > 2200
-        return (int(c1) + int(c2) + int(c3)) >= 2
+        hdr_amber = int(np.count_nonzero((hr > 215) & (hg > 140) & (hb < 95))) > 2200
+        hdr_blue = int(np.count_nonzero((hb > 205) & ((hb - hr) > 60))) > 2200
+        hdr_pink = int(np.count_nonzero((hr > 205) & (hb > 130) & (hg < 155))) > 2200
+        return (int(hdr_amber) + int(hdr_blue) + int(hdr_pink)) >= 2
     except Exception:
         return False
 
@@ -1818,15 +1818,34 @@ class LiveOmniSession:
         self._ws_send_lock = asyncio.Lock()
         self._closed: bool = False
 
-    def _splash_start_visible(self, jpeg: bytes) -> bool:
+    async def _splash_start_visible(self, jpeg: bytes) -> bool:
         """Return True when a lower-half 'Start' splash button is still on screen."""
         try:
+            # Downscaled live-stream JPEGs (e.g. 1024x640 q70) can drop white-on-blue
+            # splash buttons in FastOCR; capture a crisp full-res frame on this rare check.
+            probe_jpeg = jpeg
+            client = getattr(getattr(self, "actor", None), "client", None)
+            if client is not None:
+                eff_region = (
+                    self.actor._resolve_effective_region(self.region)
+                    if hasattr(self.actor, "_resolve_effective_region")
+                    else self.region
+                )
+                if eff_region is None and callable(getattr(client, "capture", None)):
+                    try:
+                        next_fid = self.actor._next_frame_id() if hasattr(self.actor, "_next_frame_id") else 1
+                        frame = await client.capture(next_fid, 1, scale=1.0, quality=92, overlay_cursor=False)
+                        raw = bytes(getattr(frame, "jpeg_bytes", b"") or b"")
+                        if raw:
+                            probe_jpeg = self.actor._apply_privacy_mask(raw, eff_region)
+                    except Exception:
+                        pass
             from .fast_ocr import get_fast_ocr as _get_ocr
 
             ocr_inst = getattr(self.actor, "_fast_ocr", None) or _get_ocr()
             if ocr_inst is None or not getattr(ocr_inst, "available", False):
                 return False
-            hit = ocr_inst.locate_targets(jpeg, ["Start"])[0]
+            hit = ocr_inst.locate_targets(probe_jpeg, ["Start"])[0]
             return bool(hit is not None and hit.status == "found" and hit.point is not None and hit.point[1] >= 550)
         except Exception:
             return False
@@ -2022,6 +2041,13 @@ class LiveOmniSession:
                                     if has_autonomous
                                     else ""
                                 )
+                                # Reorder [autonomous_controller, click] -> [click, autonomous_controller] so a
+                                # bundled Start click never sits behind a 300s continuous controller.
+                                if has_autonomous and self._tool_calls <= 3 and step_kinds and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS:
+                                    late_clicks = [s for s in parsed_steps if s.kind == "click"]
+                                    if late_clicks:
+                                        parsed_steps = late_clicks + [s for s in parsed_steps if s.kind != "click"]
+                                        step_kinds = [s.kind for s in parsed_steps]
                                 st_before = self.motor.active_state()
                                 active_is_autonomous = (
                                     bool(st_before["running"])
@@ -2057,7 +2083,7 @@ class LiveOmniSession:
                                     and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS
                                     and self._tool_calls <= 3
                                     and self._latest_masked_jpeg
-                                    and self._splash_start_visible(self._latest_masked_jpeg)
+                                    and await self._splash_start_visible(self._latest_masked_jpeg)
                                 ):
                                     latency_ms = round(monotonic_ms() - t0, 3)
                                     response = {
@@ -2153,6 +2179,7 @@ class LiveOmniSession:
                                                 "watch_and_track (repeat=10, follow_cursor=true, click_after=true, "
                                                 "track_timeout_ms=300000) instead of pressing hotkey manually!"
                                             )
+                                            response["silent"] = False
                                         elif self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
                                             response["tip"] = (
                                                 "Repeated manual step detected: if a 60-FPS local controller matches "
@@ -2161,6 +2188,7 @@ class LiveOmniSession:
                                                 "speech_loop, watch_cue_bars, rhythm_lanes, audio_trigger, "
                                                 "hold_and_track), call it instead of repeating manual drag/click/hotkey."
                                             )
+                                            response["silent"] = False
                                     else:
                                         self._manual_repeat_streak = 0
 

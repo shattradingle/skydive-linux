@@ -2180,3 +2180,82 @@ def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
     assert len(parsed) == 1 and parsed[0].kind == "hotkey" and parsed[0].keys == "space"
 
 
+def test_wave41_reorder_and_tip_unsilent_and_fullres_splash() -> None:
+    """Wave 41: reorder [autonomous, click] on Turn 1, send tips non-SILENT, probe full-res splash."""
+    from skydive.live_session import _ToolCallEvent
+
+    async def _run() -> None:
+        seat = _InstrumentedSeat()
+        capture_scales: list[float] = []
+
+        async def _spy_capture(fid: int, *args: Any, **kwargs: Any) -> Any:
+            capture_scales.append(float(kwargs.get("scale", 1.0)))
+            return SimpleNamespace(jpeg_bytes=seat._jpeg, frame_hash="h1")
+
+        seat.capture = _spy_capture  # type: ignore[method-assign]
+        submitted_kinds: list[list[str]] = []
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": False, "job_id": None, "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                submitted_kinds.append([s.kind for s in steps])
+                return f"job-{len(submitted_kinds)}"
+
+            async def close(self, reason: str = "") -> None:
+                return None
+
+        sent_payloads: list[dict[str, Any]] = []
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent_payloads.append(json.loads(raw))
+
+        actor = FastActor(seat)
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ws = _MockWS()
+        stop_ev = asyncio.Event()
+
+        # 1) Turn 1 [watch_and_track, click] must reorder to [click, watch_and_track]
+        ev1 = _ToolCallEvent(
+            call_id="c1",
+            name="act",
+            args={
+                "steps": [
+                    {"kind": "watch_and_track", "repeat": 10},
+                    {"kind": "click", "target": "Start"},
+                ]
+            },
+        )
+        await session._execute_tool(ws, ev1, stop_ev, stop_ev)
+        assert submitted_kinds == [["click", "watch_and_track"]]
+
+        # 2) Early hotkey tip must NOT be sent with scheduling="SILENT"
+        ev2 = _ToolCallEvent(
+            call_id="c2",
+            name="act",
+            args={"steps": [{"kind": "hotkey", "keys": "1"}]},
+        )
+        await session._execute_tool(ws, ev2, stop_ev, stop_ev)
+        fn_resp = sent_payloads[-1]["toolResponse"]["functionResponses"][0]
+        assert "tip" in fn_resp["response"]
+        assert fn_resp.get("scheduling") != "SILENT"
+
+        # 3) _splash_start_visible probes full-res frame (scale=1.0)
+        session.actor._fast_ocr = SimpleNamespace(
+            available=True,
+            locate_targets=lambda jpeg, labels: [SimpleNamespace(status="found", point=(500.0, 740.0))],
+        )
+        assert await session._splash_start_visible(seat._jpeg) is True
+        assert 1.0 in capture_scales
+
+    asyncio.run(_run())
+
+
+
