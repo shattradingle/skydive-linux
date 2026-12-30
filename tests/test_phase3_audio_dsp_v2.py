@@ -499,3 +499,75 @@ async def test_audio_trigger_on_beat_batched_events_do_not_cascade():
     res = await asyncio.wait_for(task, timeout=0.5)
     assert res.ok
     assert seat.keys == [(57, True), (57, False), (57, True), (57, False)]
+
+
+@pytest.mark.asyncio
+async def test_audio_trigger_bails_not_found_without_melody(monkeypatch):
+    import skydive.reactive as reactive_mod
+    from skydive.live_session import _motor_feedback
+
+    now = [100.0]
+    monkeypatch.setattr(reactive_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class SpeechOnlyDSP:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def since(self, seq: int = 0):
+            self.calls += 1
+            now[0] += 5.0
+            # Non-tonal speech burst (midi=None) must never lock a sample or keep waiting 300s
+            return [SimpleNamespace(seq=self.calls, timestamp=now[0], midi=None, level=0.4)]
+
+    seat = _DummySeat()
+    actor = FastActor(seat, audio_source=SimpleNamespace(dsp=SpeechOnlyDSP()))
+    step = ActorStep(
+        "audio_trigger",
+        keys="space",
+        sample_notes=-1,
+        transpose=True,
+        reset_on_pause_ms=1000,
+        repeat=10,
+        track_timeout_ms=300000,
+    )
+    res = await actor.run_chunk([step])
+    assert not res.ok
+    assert res.steps[0].status == "not_found"
+    assert '"no_sample": true' in res.steps[0].detail or "no_sample" in res.steps[0].detail
+    assert seat.keys == []
+    assert now[0] - 100.0 < 30.0
+
+    # Also verify a real sample phrase that locks before the limit does NOT falsely bail early
+    # when hits fire shortly after (even if clock reaches no_sample_limit_s on playback).
+    now2 = [200.0]
+    monkeypatch.setattr(reactive_mod, "time", SimpleNamespace(monotonic=lambda: now2[0]))
+
+    class RealMelodyDSP:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def since(self, seq: int = 0):
+            self.step += 1
+            if self.step == 1:
+                now2[0] = 205.0
+                return [
+                    SimpleNamespace(seq=1, timestamp=201.0, midi=60, level=0.8),
+                    SimpleNamespace(seq=2, timestamp=201.3, midi=62, level=0.8),
+                    SimpleNamespace(seq=3, timestamp=201.6, midi=64, level=0.8),
+                    # Silence gap locks auto_length=3 and starts playback
+                    SimpleNamespace(seq=4, timestamp=203.0, midi=60, level=0.8),
+                    SimpleNamespace(seq=5, timestamp=203.3, midi=62, level=0.8),
+                ]
+            if self.step == 2:
+                now2[0] = 220.0  # Past 18s no_sample_limit_s, but sample IS locked (<28s)
+                return [SimpleNamespace(seq=6, timestamp=219.9, midi=64, level=0.8)]
+            return []
+
+    seat2 = _DummySeat()
+    actor2 = FastActor(seat2, audio_source=SimpleNamespace(dsp=RealMelodyDSP()))
+    res2 = await actor2.run_chunk([ActorStep("audio_trigger", keys="space", sample_notes=-1, repeat=1, track_timeout_ms=300000)])
+    assert res2.ok
+    assert seat2.keys == [(57, True), (57, False)]
+
+    fb = _motor_feedback(res)
+    assert "select_by_speech" in fb

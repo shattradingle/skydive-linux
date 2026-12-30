@@ -3838,6 +3838,10 @@ class ReactiveControl:
         target_len = 0 if auto_length else length
         last_ts: float | None = None
         playback_seen = 0
+        locked_sample = False
+        no_sample_limit_s = max(
+            14.0, min(30.0, float(getattr(step, "idle_timeout_ms", 0) or 18000.0) / 1000.0)
+        )
         # Include notes from up to 2.5s before step start when learning a sample phrase so we don't miss its attack.
         cutoff = self.start - 2.5 if (length != 0) else self.start
         try:
@@ -3862,6 +3866,7 @@ class ReactiveControl:
                             if auto_length and len(reference) >= 3 and gap >= 0.90:
                                 # Silence gap after a clean tonal phrase locks in auto-detected phrase length.
                                 target_len = len(reference)
+                                locked_sample = True
                                 if relearning:
                                     resets += 1
                                     self.result.metrics["reference_resets"] = resets
@@ -3879,6 +3884,7 @@ class ReactiveControl:
                                     ref_levels.append(ev_lvl)
                                 last_ts = ev_ts
                                 if target_len > 0 and len(reference) == target_len:
+                                    locked_sample = True
                                     if relearning:
                                         resets += 1
                                         self.result.metrics["reference_resets"] = resets
@@ -3970,6 +3976,14 @@ class ReactiveControl:
                         break
                 if time.monotonic() >= self.deadline:
                     break
+                if length != 0 and not hits:
+                    elapsed_s = time.monotonic() - self.start
+                    if (not locked_sample and elapsed_s >= no_sample_limit_s) or (
+                        elapsed_s >= no_sample_limit_s + 10.0
+                    ):
+                        self.result.status = "not_found"
+                        self.result.metrics["no_sample"] = True
+                        break
                 await asyncio.sleep(0.004)
             if self.result.status == "ok" and not hits:
                 self.result.status = "timeout"
