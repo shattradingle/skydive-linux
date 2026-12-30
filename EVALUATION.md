@@ -64,8 +64,10 @@ python benchmarks/bench_report.py --baseline capture-before.json --current captu
 
 ## Desktop task replay
 
+Install `jq` and the `sqlite3` command-line tool for the terminal tasks. Run from the repository root with the same Python environment as the GTK4 and browser fixtures.
+
 ```bash
-python benchmarks/bench_rl_scorecard.py --capture-on-step --json-out replay.json
+python -m benchmarks.bench_rl_scorecard --capture-on-step --json-out replay.json
 ```
 
 The runner starts its own Sway seats. The full catalog has 24 tasks across terminal and SQLite, Chromium, GTK4, and office workflows. It runs reference actions, a replay limited to the terminal and GTK4 tasks, and a blind-click control. Application state determines completion. The reference actions were written for these tasks. The harness expects trusted actions. Its shell action runs commands with the current Unix account’s permissions.

@@ -8,6 +8,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -406,7 +407,7 @@ asyncio.run(run())
             )
             proc = await asyncio.to_thread(
                 subprocess.run,
-                [os.environ.get("PYTHON", "python3"), str(drv)],
+                [sys.executable, str(drv)],
                 env={**self._seat.env, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
                 capture_output=True,
                 text=True,

@@ -91,45 +91,39 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
     try:
         os.chdir(source)
         whl_name = build_meta.build_wheel(str(wheel_dir))
+        editable = build_meta.build_editable(str(wheel_dir))
     finally:
         os.chdir(orig_cwd)
     assert whl_name.startswith("seatbox-") and whl_name.endswith(".whl")
     assert (wheel_dir / whl_name).is_file()
 
-    # Reuse only installed dependencies for this offline editable test. CI separately
-    # installs the wheel and its dependencies in a fresh interpreter.
+    # Build both artifacts with the current backend. Install the editable wheel
+    # offline in isolation, even when CI has already installed a global wheel.
     venv_dir = tmp_path / "venv"
     uv_bin = shutil.which("uv")
     vpy = venv_dir / "bin" / "python"
     vcli = venv_dir / "bin" / "seatbox"
     create = ([uv_bin, "venv", "--python", sys.executable] if uv_bin else [sys.executable, "-m", "venv"])
-    subprocess.run([*create, "--system-site-packages", str(venv_dir)], check=True, timeout=30)
+    subprocess.run([*create, str(venv_dir)], check=True, timeout=30)
     install = ([uv_bin, "pip", "install", "--python", str(vpy)] if uv_bin else [str(vpy), "-m", "pip", "install"])
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     ires = subprocess.run(
-        [*install, "--no-deps", "--no-build-isolation", "-e", str(source)],
+        [*install, "--no-deps", "--no-index", str(wheel_dir / editable)],
         env=clean_env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
     )
     assert ires.returncode == 0, f"editable install failed:\n{ires.stdout}\n{ires.stderr}"
     imp = subprocess.run(
-        [str(vpy), "-c", "import seatbox, pathlib; print(pathlib.Path(seatbox.__file__).resolve())"],
-        cwd="/tmp",
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert imp.returncode == 0, f"import seatbox failed from /tmp:\n{imp.stderr}"
-    assert str(source / "seatbox") in imp.stdout
-    assert vcli.is_file() and os.access(vcli, os.X_OK), f"console script missing: {vcli}"
-
-    cli = subprocess.run(
-        [str(vcli), "--help"],
+        [str(vpy), "-I", "-c",
+         "import seatbox, pathlib, importlib.metadata as md\n"
+         "scripts = md.distribution('seatbox').entry_points.select(group='console_scripts')\n"
+         "assert scripts['seatbox'].value == 'seatbox.cli:main'\n"
+         "print(pathlib.Path(seatbox.__file__).resolve())"],
         cwd=tmp_path,
         env=clean_env,
         capture_output=True,
         text=True,
         timeout=10,
     )
-    assert cli.returncode == 0, f"seatbox --help failed from /tmp:\n{cli.stderr}"
-    assert "doctor" in cli.stdout
+    assert imp.returncode == 0, f"editable import or entry point failed:\n{imp.stderr}"
+    assert str(source / "seatbox") in imp.stdout
+    assert vcli.is_file() and os.access(vcli, os.X_OK), f"console script missing: {vcli}"

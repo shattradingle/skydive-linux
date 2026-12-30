@@ -40,6 +40,8 @@ python -m pip install -e '.[all,dev]'
 export SEATBOX_WL_BIN="$PWD/native/seatbox_wl"
 ```
 
+For a release install on Ubuntu 24.04 x86-64, download the wheel, `seatbox_wl-linux-x86_64` and `SHA256SUMS.txt` together. Verify them with `sha256sum -c SHA256SUMS.txt`, install the wheel in your virtual environment and run `install -m 755 seatbox_wl-linux-x86_64 "$VIRTUAL_ENV/bin/seatbox_wl"`. Leave `SEATBOX_WL_BIN` unset for PATH discovery or point it at the absolute path of the executable.
+
 Run `seatbox doctor --json` to inspect the current session. Without a compatible Wayland desktop it can report missing host control. The private seat below starts its own compositor. Run as a regular user.
 
 ## Capture a private desktop with Python

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -337,7 +338,7 @@ asyncio.run(main())
 '''
         zproc = harness.launch_zenity_entry(entry_text="initial_val", title="Direct")
         proc = subprocess.run(
-            ["python3", "-c", probe],
+            [sys.executable, "-c", probe],
             env=dict(harness.env, PYTHONPATH=str(Path(__file__).resolve().parents[1])),
             capture_output=True,
             text=True,
