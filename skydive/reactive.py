@@ -3839,6 +3839,8 @@ class ReactiveControl:
         last_ts: float | None = None
         playback_seen = 0
         locked_sample = False
+        consec_tonal = 0
+        max_consec_tonal = 0
         no_sample_limit_s = max(
             14.0, min(30.0, float(getattr(step, "idle_timeout_ms", 0) or 18000.0) / 1000.0)
         )
@@ -3852,6 +3854,12 @@ class ReactiveControl:
                         continue
                     if length != 0:
                         ev_midi = getattr(event, "midi", None)
+                        if ev_midi is None:
+                            consec_tonal = 0
+                        else:
+                            consec_tonal += 1
+                            if consec_tonal > max_consec_tonal:
+                                max_consec_tonal = consec_tonal
                         ev_lvl = float(getattr(event, "level", 0.0) or 0.0)
                         ev_ts = float(event.timestamp)
                         learning = (target_len == 0) or (len(reference) < target_len) or relearning
@@ -3978,8 +3986,11 @@ class ReactiveControl:
                     break
                 if length != 0 and not hits:
                     elapsed_s = time.monotonic() - self.start
-                    if (not locked_sample and elapsed_s >= no_sample_limit_s) or (
-                        elapsed_s >= no_sample_limit_s + 10.0
+                    # Keep listening longer when a real tonal stream is present (e.g. late entry mid-round),
+                    # while still bailing fast on non-tonal speech/misroutes.
+                    eff_limit_s = max(no_sample_limit_s, 45.0) if max_consec_tonal >= 3 else no_sample_limit_s
+                    if (not locked_sample and elapsed_s >= eff_limit_s) or (
+                        elapsed_s >= eff_limit_s + 10.0
                     ):
                         self.result.status = "not_found"
                         self.result.metrics["no_sample"] = True

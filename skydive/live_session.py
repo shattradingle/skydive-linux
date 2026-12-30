@@ -2244,7 +2244,7 @@ class LiveOmniSession:
                                                 "matching, rhythm_lanes for falling notes, or watch_cue_bars for cue bars."
                                             )
                                             response["silent"] = False
-                                        elif self._manual_repeat_streak >= 3 and self._manual_repeat_streak % 3 == 0:
+                                        elif self._manual_repeat_streak in (3, 6):
                                             response["tip"] = (
                                                 "Repeated manual step detected: if a 60-FPS local controller matches "
                                                 "this task, call it immediately instead of repeating manual drag/click/hotkey: "

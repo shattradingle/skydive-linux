@@ -571,3 +571,33 @@ async def test_audio_trigger_bails_not_found_without_melody(monkeypatch):
 
     fb = _motor_feedback(res)
     assert "select_by_speech" in fb
+
+    # Late mid-round music entry: >=3 consecutive tonal notes must NOT falsely bail at 14s
+    now3 = [300.0]
+    monkeypatch.setattr(reactive_mod, "time", SimpleNamespace(monotonic=lambda: now3[0]))
+
+    class LateEntryMelodyDSP:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def since(self, seq: int = 0):
+            self.step += 1
+            if self.step == 1:
+                now3[0] = 316.0  # Past 14s non-tonal limit while listening to tonal playback
+                return [
+                    SimpleNamespace(seq=1, timestamp=301.0, midi=60, level=0.8),
+                    SimpleNamespace(seq=2, timestamp=301.3, midi=62, level=0.8),
+                    SimpleNamespace(seq=3, timestamp=301.6, midi=64, level=0.8),
+                    SimpleNamespace(seq=4, timestamp=303.0, midi=60, level=0.8),
+                    SimpleNamespace(seq=5, timestamp=303.3, midi=62, level=0.8),
+                ]
+            if self.step == 2:
+                now3[0] = 335.0  # Past old 24s zero-hit cutoff, still <45s tonal limit
+                return [SimpleNamespace(seq=6, timestamp=334.9, midi=64, level=0.8)]
+            return []
+
+    seat3 = _DummySeat()
+    actor3 = FastActor(seat3, audio_source=SimpleNamespace(dsp=LateEntryMelodyDSP()))
+    res3 = await actor3.run_chunk([ActorStep("audio_trigger", keys="space", sample_notes=-1, repeat=1, track_timeout_ms=300000)])
+    assert res3.ok
+    assert seat3.keys == [(57, True), (57, False)]
