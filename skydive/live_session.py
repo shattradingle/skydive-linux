@@ -789,6 +789,52 @@ def _validated_live_steps(raw_steps: list[Any], region: tuple[int, int, int, int
     return steps
 
 
+_SHUFFLE_GOAL_TERMS = (
+    "shuffl",
+    "scrambl",
+    "rearrang",
+    "hides",
+    "conceal",
+    "reveal",
+    "uncover",
+    "shell game",
+)
+_CUE_BAR_GOAL_TERMS = (
+    "cue bar",
+    "play now",
+    "filmstrip",
+    "sound effect",
+    "sound-effect",
+)
+
+
+def _controller_goal_mismatch(step_kinds: list[str], goal_text: str) -> str:
+    """Reject blatantly mismatched autonomous visual controllers against the task's goal text."""
+    goal_l = str(goal_text or "").strip().lower()
+    if len(goal_l) < 40:
+        return ""
+    if "watch_and_track" in step_kinds and not any(t in goal_l for t in _SHUFFLE_GOAL_TERMS):
+        return (
+            "watch_and_track is ONLY for tasks where identical objects physically shuffle/hide a marker. "
+            "Pick the controller that matches BOTH the rules and screen: "
+            "audio_trigger (heard sample melody/tune matching), select_by_speech (slideshow + thumbnail grid by spoken time), "
+            "speech_loop (press Enter repeatedly until your name + stop phrase), "
+            "hold_and_track (press-and-hold covering/redacting moving fields), "
+            "watch_cue_bars (Ready->Play now countdown cue bars), rhythm_lanes (falling piano notes), "
+            "bridge_gaps (draw bridges across gaps), sort_topview (top-view conveyor sorting), "
+            "or click Start alone for spreadsheets, reports, quizzes, or memory puzzles."
+        )
+    if "watch_cue_bars" in step_kinds and not any(t in goal_l for t in _CUE_BAR_GOAL_TERMS):
+        return (
+            "watch_cue_bars is ONLY for countdown cue-bar sound-effect stages ('Play now'). "
+            "Pick the controller that matches BOTH the rules and screen: "
+            "audio_trigger (heard melody/tune matching), select_by_speech (slideshow by spoken time), "
+            "speech_loop (press Enter until name + stop phrase), hold_and_track (press-and-hold moving fields), "
+            "watch_and_track (identical shuffling objects), or click Start alone for manual tasks."
+        )
+    return ""
+
+
 def _motor_feedback(result: ActorRunResult | None) -> str:
     """Summarize only status, never captured text, typed values or exception details."""
     if result is None:
@@ -2112,6 +2158,17 @@ class LiveOmniSession:
                                             "Controller is already running in background; let it complete "
                                             "or call stop_current_action to cancel."
                                         ),
+                                    }
+                                elif mismatch_note := _controller_goal_mismatch(
+                                    step_kinds, str(getattr(self.actor, "_active_goal", "") or "")
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": False,
+                                        "error": "controller_mismatch",
+                                        "latency_ms": latency_ms,
+                                        "silent": False,
+                                        "note": mismatch_note,
                                     }
                                 elif (
                                     has_autonomous

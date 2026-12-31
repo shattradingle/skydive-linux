@@ -2407,6 +2407,79 @@ def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
     asyncio.run(_run())
 
 
+def test_wave61_goal_controller_mismatch_guard() -> None:
+    """Wave 61: reject watch_and_track / watch_cue_bars when goal text clearly describes another task."""
+    from skydive.live_session import _ToolCallEvent, _controller_goal_mismatch
+
+    melody_goal = (
+        "Listen to the sample melody without pressing. Press Space on the final note of each matching phrase "
+        "in continuous music. Skip even a one-note difference."
+    )
+    shuffle_goal = (
+        "Watch which object hides the marker. Track it through the shuffle until the pick cue appears, "
+        "then click the revealed match."
+    )
+    cue_goal = (
+        "Watch the filmstrip countdown cue bars at Ready and press the numbered sound effect button at Play now."
+    )
+    assert _controller_goal_mismatch(["click", "watch_and_track"], melody_goal)
+    assert _controller_goal_mismatch(["click", "watch_cue_bars"], melody_goal)
+    assert _controller_goal_mismatch(["click", "watch_and_track"], shuffle_goal) == ""
+    assert _controller_goal_mismatch(["click", "watch_cue_bars"], cue_goal) == ""
+    assert _controller_goal_mismatch(["click", "watch_and_track"], "") == ""  # blank goal allowed
+
+    async def _run() -> None:
+        submitted: list[list[str]] = []
+        sent: list[dict[str, Any]] = []
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": False, "job_id": None, "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                submitted.append([s.kind for s in steps])
+                return "job-1"
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+        seat = _InstrumentedSeat()
+        actor = FastActor(seat)
+        actor._active_goal = melody_goal
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ws = _MockWS()
+        stop_ev = asyncio.Event()
+
+        # Misroute rejected cleanly without submitting or clicking Start
+        ev_bad = _ToolCallEvent(
+            call_id="bad",
+            name="act",
+            args={"steps": [{"kind": "click", "target": "Start"}, {"kind": "watch_and_track", "repeat": 10}]},
+        )
+        await session._execute_tool(ws, ev_bad, stop_ev, stop_ev)
+        resp_bad = sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp_bad["ok"] is False and resp_bad["error"] == "controller_mismatch"
+        assert submitted == []
+
+        # Correct controller submits immediately
+        ev_ok = _ToolCallEvent(
+            call_id="ok",
+            name="act",
+            args={"steps": [{"kind": "click", "target": "Start"}, {"kind": "audio_trigger", "keys": "space"}]},
+        )
+        await session._execute_tool(ws, ev_ok, stop_ev, stop_ev)
+        assert submitted == [["click", "audio_trigger"]]
+
+    asyncio.run(_run())
+
+
+
 
 
 
