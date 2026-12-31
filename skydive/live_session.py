@@ -806,9 +806,9 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
             return (
                 "Controller found no matching cues or melody on screen. Pick the matching controller for this screen instead "
                 "(select_by_speech for slideshow + thumbnail grid by spoken time, audio_trigger for heard melody/tune matching, "
-                "speech_loop for spoken stop commands, watch_cue_bars for countdown cue bars, "
-                "rhythm_lanes for falling piano notes, bridge_gaps for drawing bridges, sort_topview for top-view conveyor, "
-                "or manual click/memory_set for labeled card/memory tasks)."
+                "speech_loop for spoken stop commands, hold_and_track for press-and-hold covering/redacting moving fields, "
+                "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, bridge_gaps for drawing bridges, "
+                "sort_topview for top-view conveyor, or manual click/memory_set for labeled card/memory tasks)."
             )
         return "Target not found by text OCR. Retry immediately using direct @xy:X,Y normalized coordinates (0..1000) for the visible button!"
     if status == "timeout":
