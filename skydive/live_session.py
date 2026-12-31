@@ -789,48 +789,80 @@ def _validated_live_steps(raw_steps: list[Any], region: tuple[int, int, int, int
     return steps
 
 
-_SHUFFLE_GOAL_TERMS = (
-    "shuffl",
-    "scrambl",
-    "rearrang",
-    "hides",
-    "conceal",
-    "reveal",
-    "uncover",
-    "shell game",
-)
-_CUE_BAR_GOAL_TERMS = (
-    "cue bar",
-    "play now",
-    "filmstrip",
-    "sound effect",
-    "sound-effect",
+_CONTROLLER_GOAL_TERMS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "watch_and_track": (
+        "watch_and_track is ONLY for tasks where identical objects physically shuffle/hide a marker.",
+        ("shuffl", "scrambl", "rearrang", "hides", "conceal", "reveal", "uncover", "shell game"),
+    ),
+    "watch_cue_bars": (
+        "watch_cue_bars is ONLY for countdown cue-bar sound-effect stages ('Play now').",
+        ("cue bar", "play now", "filmstrip", "sound effect", "sound-effect"),
+    ),
+    "audio_trigger": (
+        "audio_trigger is ONLY for listening to a sample melody/tune and triggering on a matching repeat.",
+        ("melody", "chorus", "tune", "pitch", "full match", "new sample", "one-note", "continuous music"),
+    ),
+    "select_by_speech": (
+        "select_by_speech is ONLY for watching a slideshow and picking a thumbnail by spoken timing.",
+        ("slideshow", "voice onset", "image just before", "previous picture", "thumbnail"),
+    ),
+    "speech_loop": (
+        "speech_loop is ONLY for repeated keypress loops that stop on a spoken addressee + stop order.",
+        ("stop order", "stop phrase", "told to stop", "don't stop", "don\u2019t stop", "spoken stop"),
+    ),
+    "hold_and_track": (
+        "hold_and_track is ONLY for press-and-hold covering/masking a moving target field.",
+        ("hold the mouse", "press and hold", "press-and-hold", "moving field", "moving white field", "mask", "redact", "release to remove"),
+    ),
+    "rhythm_lanes": (
+        "rhythm_lanes is ONLY for hitting notes that fall onto labeled keys/lanes on the beat.",
+        ("reaches the keys", "falling note", "falling notes", "piano", "black keys", "tempo", "bpm", "half beat", "rhythm"),
+    ),
+    "bridge_gaps": (
+        "bridge_gaps is ONLY for drawing bridges/arches across gaps to guide a character.",
+        ("bridge", "bank to bank", "draw across", "arch", "ink bar", "refill ink"),
+    ),
+    "sort_topview": (
+        "sort_topview is ONLY for sorting moving items on a top-view conveyor with a crosshair/gripper.",
+        ("conveyor", "top view", "top-view", "aim just ahead", "crosshair", "lower over the bin", "hold s to lower"),
+    ),
+}
+
+_CONTROLLER_PICKER_HINT = (
+    "Pick the controller that matches BOTH the rules and screen: "
+    "audio_trigger (heard sample melody/tune matching), select_by_speech (slideshow + thumbnail grid by spoken time), "
+    "speech_loop (press Enter repeatedly until your name + stop phrase), "
+    "hold_and_track (press-and-hold covering/redacting moving fields), "
+    "watch_cue_bars (Ready->Play now countdown cue bars), rhythm_lanes (falling piano notes), "
+    "bridge_gaps (draw bridges across gaps), sort_topview (top-view conveyor sorting), "
+    "watch_and_track (identical shuffling objects), "
+    "or click Start alone for spreadsheets, reports, quizzes, or memory puzzles."
 )
 
 
-def _controller_goal_mismatch(step_kinds: list[str], goal_text: str) -> str:
+def _controller_goal_mismatch(
+    step_kinds: list[str],
+    goal_text: str,
+    *,
+    used_speech_loop: bool = False,
+) -> str:
     """Reject blatantly mismatched autonomous visual controllers against the task's goal text."""
     goal_l = str(goal_text or "").strip().lower()
-    if len(goal_l) < 40:
+    if len(goal_l) < 120:
         return ""
-    if "watch_and_track" in step_kinds and not any(t in goal_l for t in _SHUFFLE_GOAL_TERMS):
+    for kind, (desc, terms) in _CONTROLLER_GOAL_TERMS.items():
+        if kind in step_kinds and kind not in goal_l and not any(t in goal_l for t in terms):
+            return f"{desc} {_CONTROLLER_PICKER_HINT}"
+    if (
+        "hotkey" in step_kinds
+        and "speech_loop" not in step_kinds
+        and not used_speech_loop
+        and any(t in goal_l for t in _CONTROLLER_GOAL_TERMS["speech_loop"][1])
+    ):
         return (
-            "watch_and_track is ONLY for tasks where identical objects physically shuffle/hide a marker. "
-            "Pick the controller that matches BOTH the rules and screen: "
-            "audio_trigger (heard sample melody/tune matching), select_by_speech (slideshow + thumbnail grid by spoken time), "
-            "speech_loop (press Enter repeatedly until your name + stop phrase), "
-            "hold_and_track (press-and-hold covering/redacting moving fields), "
-            "watch_cue_bars (Ready->Play now countdown cue bars), rhythm_lanes (falling piano notes), "
-            "bridge_gaps (draw bridges across gaps), sort_topview (top-view conveyor sorting), "
-            "or click Start alone for spreadsheets, reports, quizzes, or memory puzzles."
-        )
-    if "watch_cue_bars" in step_kinds and not any(t in goal_l for t in _CUE_BAR_GOAL_TERMS):
-        return (
-            "watch_cue_bars is ONLY for countdown cue-bar sound-effect stages ('Play now'). "
-            "Pick the controller that matches BOTH the rules and screen: "
-            "audio_trigger (heard melody/tune matching), select_by_speech (slideshow by spoken time), "
-            "speech_loop (press Enter until name + stop phrase), hold_and_track (press-and-hold moving fields), "
-            "watch_and_track (identical shuffling objects), or click Start alone for manual tasks."
+            "This task requires a continuous spoken-command loop — do NOT send manual hotkey presses first. "
+            "Call speech_loop (keys='enter', interval_ms=140, addressee='<your name>', stop_keys='space', "
+            "repeat=10, track_timeout_ms=300000) immediately (bundle click Start if Start is still visible)."
         )
     return ""
 
@@ -1847,6 +1879,7 @@ class LiveOmniSession:
         self._last_idle_nudge_s: float = 0.0
         self._idle_nudges_sent: int = 0
         self._manual_repeat_streak: int = 0
+        self._speech_loop_attempted: bool = False
         self._last_solve_grid_s: float = 0.0
         self._last_grid_hint_s: float = 0.0
         self._active_ws: Any = None
@@ -2160,7 +2193,9 @@ class LiveOmniSession:
                                         ),
                                     }
                                 elif mismatch_note := _controller_goal_mismatch(
-                                    step_kinds, str(getattr(self.actor, "_active_goal", "") or "")
+                                    step_kinds,
+                                    str(getattr(self.actor, "_active_goal", "") or ""),
+                                    used_speech_loop=self._speech_loop_attempted,
                                 ):
                                     latency_ms = round(monotonic_ms() - t0, 3)
                                     response = {
@@ -2275,6 +2310,8 @@ class LiveOmniSession:
                                     }
                                     if has_reactive:
                                         self._manual_repeat_streak = 0
+                                        if "speech_loop" in step_kinds:
+                                            self._speech_loop_attempted = True
                                         if "solve_schedule_grid" in step_kinds:
                                             self._last_solve_grid_s = monotonic_s()
                                         response["status"] = "running_in_background"
@@ -3061,6 +3098,7 @@ class LiveOmniSession:
         self._last_idle_nudge_s = 0.0
         self._idle_nudges_sent = 0
         self._manual_repeat_streak = 0
+        self._speech_loop_attempted = False
         self._last_solve_grid_s = 0.0
         self._last_grid_hint_s = 0.0
 

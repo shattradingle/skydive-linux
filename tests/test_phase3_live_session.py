@@ -2479,6 +2479,78 @@ def test_wave61_goal_controller_mismatch_guard() -> None:
     asyncio.run(_run())
 
 
+def test_wave62_full_controller_goal_mismatch_and_hotkey_guard() -> None:
+    """Wave 62: reject audio_trigger on rhythm tasks and manual hotkey before speech_loop on stop-order loops."""
+    from skydive.live_session import _ToolCallEvent, _controller_goal_mismatch
+
+    rhythm_goal = (
+        "Start after the countdown. When a note reaches the keys, press its letter or click the key. "
+        "Black keys work too. Watch for half beats and tempo shifts up to 150 BPM."
+    )
+    stop_loop_goal = (
+        "You are Nova. Press Enter repeatedly to keep printing. Listen while printing and press Space "
+        "immediately when told to stop. Ignore orders to Sam and don't stop quotes."
+    )
+    assert _controller_goal_mismatch(["click", "audio_trigger"], rhythm_goal)
+    assert _controller_goal_mismatch(["click", "rhythm_lanes"], rhythm_goal) == ""
+    assert _controller_goal_mismatch(["hotkey"], stop_loop_goal, used_speech_loop=False)
+    assert _controller_goal_mismatch(["hotkey"], stop_loop_goal, used_speech_loop=True) == ""
+    assert _controller_goal_mismatch(["click", "speech_loop"], stop_loop_goal) == ""
+    # Explicit controller name in prompt bypasses mismatch guard for generic/custom evals
+    assert _controller_goal_mismatch(["audio_trigger"], "Use audio_trigger on this long custom prompt to press space when ready.") == ""
+
+    async def _run() -> None:
+        submitted: list[list[str]] = []
+        sent: list[dict[str, Any]] = []
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": False, "job_id": None, "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                submitted.append([s.kind for s in steps])
+                return "job-1"
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+        seat = _InstrumentedSeat()
+        actor = FastActor(seat)
+        actor._active_goal = stop_loop_goal
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ws = _MockWS()
+        stop_ev = asyncio.Event()
+
+        ev_hk = _ToolCallEvent(call_id="hk", name="act", args={"steps": [{"kind": "hotkey", "keys": "enter"}]})
+        await session._execute_tool(ws, ev_hk, stop_ev, stop_ev)
+        resp_hk = sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp_hk["ok"] is False and resp_hk["error"] == "controller_mismatch"
+        assert submitted == []
+
+        ev_sl = _ToolCallEvent(
+            call_id="sl",
+            name="act",
+            args={"steps": [{"kind": "click", "target": "Start"}, {"kind": "speech_loop", "keys": "enter", "addressee": "Nova", "stop_keys": "space"}]},
+        )
+        await session._execute_tool(ws, ev_sl, stop_ev, stop_ev)
+        assert submitted == [["click", "speech_loop"]]
+        assert session._speech_loop_attempted is True
+
+        # After speech_loop has been attempted, manual hotkey fallback is permitted
+        ev_hk2 = _ToolCallEvent(call_id="hk2", name="act", args={"steps": [{"kind": "hotkey", "keys": "enter"}]})
+        await session._execute_tool(ws, ev_hk2, stop_ev, stop_ev)
+        assert submitted == [["click", "speech_loop"], ["hotkey"]]
+
+    asyncio.run(_run())
+
+
+
 
 
 
