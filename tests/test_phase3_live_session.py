@@ -2562,7 +2562,7 @@ def test_wave63_fill_cells_not_found_feedback_mentions_a1_refs() -> None:
         total_ms=10.0,
     )
     msg = _motor_feedback(res)
-    assert "A1" in msg and "Name Box" in msg and "visible button" not in msg
+    assert "column-row" in msg and "Name Box" in msg and "visible button" not in msg
 
 
 

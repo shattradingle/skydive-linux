@@ -132,7 +132,14 @@ def _ocr_fold(tok: str) -> str:
     return tok.replace("l", "i").replace("1", "i").replace("0", "o")
 
 
-def _token_matches(ocr_tok: str, target_tok: str, *, allow_fuzzy: bool = False) -> bool:
+def _cursor_occluded_tok(ocr_tok: str, target_tok: str) -> bool:
+    """Allow a 1-char leading/trailing drop (e.g. cursor hiding 'd' in 'done' -> 'one')."""
+    if len(target_tok) < 4 or len(ocr_tok) != len(target_tok) - 1:
+        return False
+    return target_tok[1:] == ocr_tok or target_tok[:-1] == ocr_tok
+
+
+def _token_matches(ocr_tok: str, target_tok: str, *, allow_fuzzy: bool = False, allow_occluded: bool = False) -> bool:
     if ocr_tok == target_tok:
         return True
     if len(target_tok) >= 4 and _ocr_fold(ocr_tok) == _ocr_fold(target_tok):
@@ -141,6 +148,8 @@ def _token_matches(ocr_tok: str, target_tok: str, *, allow_fuzzy: bool = False) 
         diffs = sum(1 for a, b in zip(ocr_tok, target_tok, strict=True) if a != b)
         if diffs == 1:
             return True
+    if allow_occluded and _cursor_occluded_tok(ocr_tok, target_tok):
+        return True
     return False
 
 
@@ -162,7 +171,12 @@ def _match_phrase(
             if n_tok > 1 and any(w.line_key != span[0].line_key for w in span[1:]):
                 continue
             if all(
-                _token_matches(w.word, t, allow_fuzzy=allow_fuzzy)
+                _token_matches(
+                    w.word,
+                    t,
+                    allow_fuzzy=allow_fuzzy,
+                    allow_occluded=(allow_fuzzy and n_tok >= 2),
+                )
                 for w, t in zip(span, target_tokens, strict=True)
             ):
                 x1 = min(w.x1 for w in span)

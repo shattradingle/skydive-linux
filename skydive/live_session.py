@@ -86,7 +86,7 @@ Tools:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Manual step kinds (use when NO local controller above matches):
   - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for ANY button, card, or choice option showing a unique visible text label — e.g. `"Start"`, `"Step done"`, or a single-word choice card inside a horizontal row — ALWAYS pass the exact text label instead of guessing `@xy:X,Y` so FastOCR hits dead-center to 0.5 px! NEVER guess `@xy:X,Y` across a wide row of labeled choice cards. Only pass `@xy:X,Y` if the element has no unique label or the word also appears inside an instruction/chat/partner message/footer paragraph. If a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
-  - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["B2", "val"], ["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
+  - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["F9", "val"], ["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
   - Other specialized step kinds: `servo_target`, `watch_trigger`, `draw_paths`.
@@ -891,7 +891,7 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
         if last_kind == "fill_cells":
             return (
                 "fill_cells could not locate that cell label by text OCR. Do NOT repeat the same text label! "
-                "Pass exact spreadsheet A1 cell references like [[\"B2\", \"123\"], [\"C2\", \"456\"]] "
+                "Pass exact spreadsheet column-row cell references like [[\"F9\", \"123\"], [\"G9\", \"456\"]] "
                 "(jumps directly via the Name Box with zero OCR error) or direct @xy:X,Y normalized coordinates (0..1000)."
             )
         return "Target not found by text OCR. Retry immediately using direct @xy:X,Y normalized coordinates (0..1000) for the visible button!"
