@@ -62,9 +62,9 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 | `skydive_procedure_save` | `procedure` | `procedure` (`object`), `store_path` |
 | `skydive_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `cdp_url`, `app`, `seat_id`, `store_path` |
 | `skydive_timing` | — | *(none)* |
-| `skydive_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `planner_model`, `planner_api_key`, `max_duration_s` (`240`), `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `live_url` (`""`), `seat_id` |
+| `skydive_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `planner_model`, `planner_api_key`, `max_duration_s` (`240`), `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `seat_id` |
 | `skydive_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
-| `skydive_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
+| `skydive_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
@@ -107,6 +107,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 - `skydive grounder {status,start,stop}` — Manage the local Vulkan `llama-server` GUI grounder (`:11480`).
 - `skydive chunk <steps_json>` — Run a `FastActor` micro-plan locally with optional `--window`, `--region`, and Glass HUD overlay.
 - `skydive abort` — Trigger an instant `$XDG_RUNTIME_DIR/skydive-abort` override (bindable to a Hyprland hotkey).
-- `skydive do "<instruction>" [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
-- `skydive bar [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
+- `skydive do "<instruction>" [--profile desktop|realtime] [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
+- `skydive bar [--profile desktop|realtime] [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
 - `skydive pip <wayland_display>` — Stream an isolated headless Sway seat in a floating PiP window.
+- `skydive desktop [--offline-demo] [--show-models] [--export-html PATH]` — Launch the unified Seatbox/Skydive Door 1 desktop overlay, offline demo, or model-tier setup.

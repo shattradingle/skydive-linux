@@ -532,7 +532,7 @@ class FastActor:
                 not unprimed_full
                 and not geom_reset
                 and f_changed
-                and (hash_changed or (not fhash and diff_bytes > 0))
+                and (hash_changed or (not prev_hash and diff_bytes > 0) or (not fhash and diff_bytes > 0))
             )
             if fhash:
                 self._last_hash = fhash

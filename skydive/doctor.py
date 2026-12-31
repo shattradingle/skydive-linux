@@ -306,18 +306,11 @@ async def run_doctor() -> dict[str, Any]:
     has_cap = bool(wl.get("ok") and wl.get("has_screencopy"))
     has_input = bool(wl.get("ok") and wl.get("has_pointer") and wl.get("has_keyboard"))
     report["host_display"]["ready"] = bool(has_cap and has_input)
-    if has_cap and has_input:
-        mode = "full_control"
-    elif has_cap:
-        mode = "read_only"
-    elif private_ready:
-        mode = "private_seat_ready"
-    else:
-        mode = "unavailable"
+    mode = "full_control" if (has_cap and has_input) else ("read_only" if has_cap else "unavailable")
     report["degraded"] = _collect_degraded(report)
     report["mode"] = mode
     report["private_ready"] = private_ready
-    report["ok"] = mode in ("full_control", "private_seat_ready")
+    report["ok"] = mode == "full_control"
     if not report["ok"] and "error" not in report:
         report["error"] = str(wl.get("error") or f"mode_{mode}")
     return report

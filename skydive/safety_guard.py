@@ -77,34 +77,46 @@ class ApprovalTokenStore:
 
     def __init__(self, ttl_seconds: float = 180.0) -> None:
         self.ttl_seconds = max(5.0, float(ttl_seconds))
-        self._tokens: dict[str, tuple[str, float]] = {}
+        self._tokens: dict[str, tuple[str, str, float]] = {}
 
     @staticmethod
+    def _base_fingerprint(action_type: str, target_label: str) -> str:
+        base = f"{action_type.strip().lower()}::{target_label.strip().lower()}"
+        return hashlib.sha256(base.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _context_fingerprint(context: dict[str, Any] | None = None) -> str:
+        if not context:
+            return ""
+        bound_keys = (
+            "session_id",
+            "seat_id",
+            "app",
+            "origin",
+            "tab_id",
+            "frame_id",
+            "doc_revision",
+            "observation_generation",
+            "goal_revision",
+            "payload_hash",
+            "expected_effect",
+        )
+        parts = [f"{k}={str(context[k]).strip().lower()}" for k in bound_keys if context.get(k) not in (None, "")]
+        if not parts:
+            return ""
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+    @classmethod
     def _fingerprint(
+        cls,
         action_type: str,
         target_label: str,
         *,
         context: dict[str, Any] | None = None,
     ) -> str:
-        base = f"{action_type.strip().lower()}::{target_label.strip().lower()}"
-        if context:
-            bound_keys = (
-                "session_id",
-                "seat_id",
-                "app",
-                "origin",
-                "tab_id",
-                "frame_id",
-                "doc_revision",
-                "observation_generation",
-                "goal_revision",
-                "payload_hash",
-                "expected_effect",
-            )
-            parts = [f"{k}={str(context[k]).strip().lower()}" for k in bound_keys if context.get(k) not in (None, "")]
-            if parts:
-                base = base + "::" + "|".join(parts)
-        return hashlib.sha256(base.encode("utf-8")).hexdigest()
+        base_fp = cls._base_fingerprint(action_type, target_label)
+        ctx_fp = cls._context_fingerprint(context)
+        return hashlib.sha256(f"{base_fp}::{ctx_fp}".encode()).hexdigest() if ctx_fp else base_fp
 
     def issue(
         self,
@@ -115,9 +127,11 @@ class ApprovalTokenStore:
     ) -> str:
         now = time.monotonic()
         self._prune(now)
+        base_fp = self._base_fingerprint(action_type, target_label)
+        ctx_fp = self._context_fingerprint(context)
         fp = self._fingerprint(action_type, target_label, context=context)
         tok = f"skv_apv_{secrets.token_hex(8)}_{fp[:12]}"
-        self._tokens[tok] = (fp, now + self.ttl_seconds)
+        self._tokens[tok] = (base_fp, ctx_fp, now + self.ttl_seconds)
         return tok
 
     def consume(
@@ -136,19 +150,21 @@ class ApprovalTokenStore:
         entry = self._tokens.get(tok)
         if entry is None:
             return False
-        expected_fp, exp = entry
+        expected_base_fp, expected_ctx_fp, exp = entry
         if now > exp:
             self._tokens.pop(tok, None)
             return False
-        if expected_fp != self._fingerprint(action_type, target_label, context=context):
-            # Expire mismatched single-use approval on material context drift
+        # Wrong target does not consume the token; material context drift on the same target expires it.
+        if expected_base_fp != self._base_fingerprint(action_type, target_label):
+            return False
+        if expected_ctx_fp != self._context_fingerprint(context):
             self._tokens.pop(tok, None)
             return False
         self._tokens.pop(tok, None)
         return True
 
     def _prune(self, now: float) -> None:
-        expired = [k for k, (_, exp) in self._tokens.items() if now > exp]
+        expired = [k for k, (_, _, exp) in self._tokens.items() if now > exp]
         for k in expired:
             self._tokens.pop(k, None)
 
