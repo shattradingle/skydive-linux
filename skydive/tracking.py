@@ -1387,9 +1387,9 @@ class MultiObjectMotionTracker:
             px = tr["cx"] + tr["vx"]
             py = tr["cy"] + tr["vy"]
             spd = math.hypot(tr["vx"], tr["vy"])
-            # Tighter gate for stationary tracks prevents jumping onto passing occluders even when detections aren't merged
-            if spd < 1.8 and tr["occ"] <= 10.0:
-                gate = 12.0 if merged else 13.0
+            # Tighter gate for stationary tracks during merged crossings prevents jumping onto passing occluders
+            if merged and spd < 2.0 and tr["occ"] <= 10.0:
+                gate = 12.0
             else:
                 gate = max(35.0, 2.5 * spd + 25.0)
             for j, (dx, dy, sc) in enumerate(dets):
@@ -1399,12 +1399,6 @@ class MultiObjectMotionTracker:
                     # vertical separation (~18-24 px half-res) cleanly distinguishes front vs back arcs
                     # even when horizontal speed fluctuates or a frame drops.
                     if abs(tr["vx"]) > 2.5 and abs(tr["vy"]) < 6.0:
-                        if tr["occ"] <= 8.0 and (
-                            abs(dy - tr["cy"]) > 8.5
-                            or abs(dy - py) > 8.5
-                            or (dx - tr["cx"]) * tr["vx"] < -15.0
-                        ):
-                            continue
                         c = math.hypot(dx - px, 2.8 * (dy - py)) + (1.0 - sc) * 3.0
                         if abs(dy - tr["cy"]) > 11.0:
                             c += 95.0
@@ -1436,8 +1430,7 @@ class MultiObjectMotionTracker:
             # Blend velocity more gently when re-acquiring after occlusion to avoid jump spikes
             alpha = 0.35 if tr["occ"] >= 1.0 else 0.68
             tr["vx"] = alpha * mvx + (1.0 - alpha) * tr["vx"]
-            new_vy = alpha * mvy + (1.0 - alpha) * tr["vy"]
-            tr["vy"] = max(-9.0, min(9.0, new_vy)) if tr["occ"] >= 1.0 else new_vy
+            tr["vy"] = alpha * mvy + (1.0 - alpha) * tr["vy"]
             tr["cx"] = dx
             tr["cy"] = dy
             tr["occ"] = 0.0
