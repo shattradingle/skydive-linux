@@ -407,6 +407,130 @@ Never operate page header controls (Records, Exit, Agent Guide, Sound on) unless
 """
 
 
+@dataclass(frozen=True)
+class TierDecision:
+    """Deterministic Task 4 routing decision respecting local-only £0 default and spend limits."""
+
+    tier: Literal["local", "budget", "frontier"]
+    allowed: bool
+    reason: str
+    estimated_cost_usd: float = 0.0
+    remaining_budget_usd: float = 0.0
+
+
+class TieredPlannerRouter:
+    """Routes turns across `local`, `budget`, and `frontier` by uncertainty, progress, and spend cap.
+
+    Defaults strictly to `local`-only (`max_spend_usd=0.0`, `allow_remote=False`) so zero paid
+    escalation or paid retry can occur unless explicitly authorized by the user.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_spend_usd: float = 0.0,
+        allow_remote: bool = False,
+        budget_turn_cost_usd: float = 0.002,
+        frontier_turn_cost_usd: float = 0.02,
+    ) -> None:
+        self.max_spend_usd = max(0.0, float(max_spend_usd))
+        self.allow_remote = bool(allow_remote)
+        self.budget_turn_cost_usd = max(0.0, float(budget_turn_cost_usd))
+        self.frontier_turn_cost_usd = max(0.0, float(frontier_turn_cost_usd))
+        self.spent_usd: float = 0.0
+
+    @property
+    def remaining_budget_usd(self) -> float:
+        return round(max(0.0, self.max_spend_usd - self.spent_usd), 6)
+
+    def record_spend(self, cost_usd: float) -> None:
+        self.spent_usd = round(self.spent_usd + max(0.0, float(cost_usd)), 6)
+
+    def select_tier(
+        self,
+        *,
+        deterministic_ready: bool = False,
+        structured_screen: bool = True,
+        no_progress_rounds: int = 0,
+        sparse_canvas: bool = False,
+        requested_tier: Literal["auto", "local", "budget", "frontier"] = "auto",
+    ) -> TierDecision:
+        if deterministic_ready or requested_tier == "local":
+            return TierDecision(
+                tier="local",
+                allowed=True,
+                reason="deterministic_or_local_requested",
+                estimated_cost_usd=0.0,
+                remaining_budget_usd=self.remaining_budget_usd,
+            )
+
+        wants_frontier = (
+            requested_tier == "frontier"
+            or sparse_canvas
+            or int(no_progress_rounds) >= 2
+        )
+        desired: Literal["local", "budget", "frontier"]
+        if wants_frontier:
+            desired = "frontier"
+            est_cost = self.frontier_turn_cost_usd
+            reason = (
+                "explicit_frontier"
+                if requested_tier == "frontier"
+                else ("sparse_canvas" if sparse_canvas else "two_no_progress_rounds")
+            )
+        elif requested_tier == "budget" or structured_screen:
+            desired = "budget"
+            est_cost = self.budget_turn_cost_usd
+            reason = "routine_structured_screen"
+        else:
+            desired = "local"
+            est_cost = 0.0
+            reason = "local_default"
+
+        if desired == "local":
+            return TierDecision(
+                tier="local",
+                allowed=True,
+                reason=reason,
+                estimated_cost_usd=0.0,
+                remaining_budget_usd=self.remaining_budget_usd,
+            )
+
+        if not self.allow_remote or self.max_spend_usd <= 0.0:
+            if requested_tier in ("budget", "frontier"):
+                return TierDecision(
+                    tier=desired,
+                    allowed=False,
+                    reason="remote_spend_disabled_local_only_default",
+                    estimated_cost_usd=est_cost,
+                    remaining_budget_usd=self.remaining_budget_usd,
+                )
+            return TierDecision(
+                tier="local",
+                allowed=True,
+                reason="local_only_default_fallback",
+                estimated_cost_usd=0.0,
+                remaining_budget_usd=self.remaining_budget_usd,
+            )
+
+        if est_cost > self.remaining_budget_usd + 1e-9:
+            return TierDecision(
+                tier=desired,
+                allowed=False,
+                reason="spend_limit_exceeded",
+                estimated_cost_usd=est_cost,
+                remaining_budget_usd=self.remaining_budget_usd,
+            )
+
+        return TierDecision(
+            tier=desired,
+            allowed=True,
+            reason=reason,
+            estimated_cost_usd=est_cost,
+            remaining_budget_usd=round(self.remaining_budget_usd - est_cost, 6),
+        )
+
+
 @dataclass
 class DoResult:
     """Unified receipt from ChunkPlanner.execute() across live, dry_run, and guide modes."""

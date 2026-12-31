@@ -116,13 +116,175 @@ def _box_center(box: object, *, image_size: tuple[int, int] | None = None) -> tu
     return (left + right) / 2, (top + bottom) / 2
 
 
+_XML_POINT_RE = re.compile(
+    r"<point(?:\s+[^>]*?x\s*=\s*['\"]?([0-9.]+)['\"]?\s+y\s*=\s*['\"]?([0-9.]+)['\"]?[^>]*?/?>|>\s*([0-9.]+)\s*,\s*([0-9.]+)\s*</point>)",
+    re.IGNORECASE,
+)
+_CLICK_CALL_RE = re.compile(r"click\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)", re.IGNORECASE)
+
+
+def _unrotate_norm_point(nx: float, ny: float, rotation: int) -> tuple[float, float]:
+    rot = int(rotation) % 360
+    if rot == 90:
+        return ny, 1000.0 - nx
+    if rot == 180:
+        return 1000.0 - nx, 1000.0 - ny
+    if rot == 270:
+        return 1000.0 - ny, nx
+    return nx, ny
+
+
+def parse_coordinate_contract(
+    raw: Any,
+    *,
+    units: str | None = None,
+    image_size: tuple[int, int] | None = None,
+    crop_origin: tuple[int, int] | None = None,
+    crop_size: tuple[int, int] | None = None,
+    display_size: tuple[int, int] | None = None,
+    dpi_scale: float = 1.0,
+    rotation: int = 0,
+) -> tuple[float, float]:
+    """Unified coordinate contract (Task 1) normalizing pixels, 0..1, or 0..1000 into canonical 0..1000 display space.
+
+    Accepts lists (`[x, y]`, `[x1, y1, x2, y2]`), structured dicts (`{"point": ..., "units": "pixels"}`,
+    `{"point_2d": ...}`, `{"bbox_2d": ...}`), `<point x="..." y="..."/>`, `<point>x, y</point>`,
+    and `click(x, y)` strings. Rejects out-of-range, negative, or ambiguous unit inputs.
+    """
+    eff_units = str(units or "").strip().lower()
+    val = raw
+    if isinstance(raw, str):
+        cleaned = _strip_reasoning_tags(raw)
+        m_xml = _XML_POINT_RE.search(cleaned)
+        m_clk = _CLICK_CALL_RE.search(cleaned)
+        if m_xml:
+            xs = m_xml.group(1) if m_xml.group(1) is not None else m_xml.group(3)
+            ys = m_xml.group(2) if m_xml.group(2) is not None else m_xml.group(4)
+            val = [float(xs), float(ys)]
+        elif m_clk:
+            val = [float(m_clk.group(1)), float(m_clk.group(2))]
+        else:
+            val = json.loads(cleaned)
+
+    if isinstance(val, dict):
+        if not eff_units and val.get("units"):
+            eff_units = str(val["units"]).strip().lower()
+        keys = val.keys() & {"point", "point_2d", "bbox_2d"}
+        if len(keys) != 1:
+            raise ValueError("Coordinate object must define exactly one of point, point_2d, or bbox_2d")
+        val = val[keys.pop()]
+
+    if not isinstance(val, (list, tuple)) or len(val) not in (2, 4):
+        raise ValueError("Expected 2-element point or 4-element box")
+    nums = [float(v) for v in val]
+    if any(not math.isfinite(v) or v < 0.0 for v in nums):
+        raise ValueError("Coordinates must be finite and non-negative")
+
+    if len(nums) == 4:
+        if nums[0] >= nums[2] or nums[1] >= nums[3]:
+            raise ValueError("Empty or inverted bounding box")
+        px, py = (nums[0] + nums[2]) / 2.0, (nums[1] + nums[3]) / 2.0
+    else:
+        px, py = nums[0], nums[1]
+
+    # Convert to canonical 0..1000 inside image/crop space according to declared (or inferred) units
+    if eff_units in ("0..1", "unit", "fraction"):
+        if px > 1.0 or py > 1.0:
+            raise ValueError(f"Unit coordinate out of [0,1] range: {(px, py)}")
+        nx, ny = px * 1000.0, py * 1000.0
+    elif eff_units in ("pixels", "px", "screen"):
+        ref_size = crop_size or image_size or display_size
+        if ref_size is None or ref_size[0] <= 0 or ref_size[1] <= 0:
+            raise ValueError("Pixel coordinates require positive image_size/crop_size")
+        scale = max(0.25, float(dpi_scale))
+        rw, rh = float(ref_size[0]) * scale, float(ref_size[1]) * scale
+        if px > rw or py > rh:
+            raise ValueError(f"Pixel coordinate {(px, py)} exceeds bounds {(rw, rh)}")
+        nx, ny = (px / rw) * 1000.0, (py / rh) * 1000.0
+    elif eff_units in ("0..1000", "norm1000", "normalized"):
+        if px > 1000.0 or py > 1000.0:
+            raise ValueError(f"Normalized coordinate out of [0,1000] range: {(px, py)}")
+        nx, ny = px, py
+    elif not eff_units:
+        # Backward-compatible inference when units omitted
+        if max(px, py) <= 1.0 and (0.0 < px < 1.0 or 0.0 < py < 1.0):
+            nx, ny = px * 1000.0, py * 1000.0
+        elif max(px, py) > 1000.0:
+            ref_size = crop_size or image_size or display_size
+            if ref_size is None or ref_size[0] <= 0 or ref_size[1] <= 0:
+                raise ValueError("Out-of-range coordinate without declared image_size")
+            if px > ref_size[0] or py > ref_size[1]:
+                raise ValueError(f"Coordinate {(px, py)} exceeds image_size {ref_size}")
+            nx, ny = (px / float(ref_size[0])) * 1000.0, (py / float(ref_size[1])) * 1000.0
+        else:
+            nx, ny = px, py
+    else:
+        raise ValueError(f"Unknown coordinate units: {eff_units!r}")
+
+    if rotation:
+        nx, ny = _unrotate_norm_point(nx, ny, rotation)
+
+    # Remap from crop space into full display space when crop_origin & display_size are provided
+    if crop_origin is not None and crop_size is not None and display_size is not None:
+        dw, dh = max(1, int(display_size[0])), max(1, int(display_size[1]))
+        cx, cy = int(crop_origin[0]), int(crop_origin[1])
+        cw, ch = max(1, int(crop_size[0])), max(1, int(crop_size[1]))
+        full_x = cx + (nx / 1000.0) * cw
+        full_y = cy + (ny / 1000.0) * ch
+        nx = max(0.0, min(1000.0, (full_x / float(dw)) * 1000.0))
+        ny = max(0.0, min(1000.0, (full_y / float(dh)) * 1000.0))
+
+    return round(nx, 3), round(ny, 3)
+
+
+def locate_target_consensus(
+    candidates: list[PointingResult],
+    *,
+    tolerance_norm: float = 25.0,
+) -> PointingResult:
+    """Compare independent grounding candidates and require spatial agreement before returning 'found'."""
+    valid = [c for c in candidates if c is not None and c.status == "found" and c.point is not None]
+    if len(valid) < 2:
+        return PointingResult(
+            status="ambiguous" if any(c.status == "ambiguous" for c in candidates if c) else "absent",
+            reason="insufficient_consensus_candidates",
+            corroborated=False,
+        )
+    p0, p1 = valid[0].point, valid[1].point
+    assert p0 is not None and p1 is not None
+    dist = math.hypot(p0[0] - p1[0], p0[1] - p1[1])
+    if dist <= float(tolerance_norm):
+        avg = (round((p0[0] + p1[0]) / 2.0, 2), round((p0[1] + p1[1]) / 2.0, 2))
+        return PointingResult(
+            status="found",
+            point=avg,
+            bbox=valid[0].bbox,
+            source="consensus",
+            match_count=1,
+            reason=f"consensus_dist={dist:.1f}",
+            corroborated=True,
+        )
+    return PointingResult(
+        status="ambiguous",
+        point=None,
+        source="consensus_disagreed",
+        match_count=len(valid),
+        reason=f"consensus_disagreed_dist={dist:.1f}_gt_{tolerance_norm:.1f}",
+        corroborated=False,
+    )
+
+
 def parse_point(text: str, *, image_size: tuple[int, int] | None = None) -> tuple[float, float]:
     cleaned = _strip_reasoning_tags(text)
+    if _XML_POINT_RE.search(cleaned) or _CLICK_CALL_RE.search(cleaned):
+        return parse_coordinate_contract(cleaned, image_size=image_size)
     value = json.loads(cleaned)
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
     from_dict = isinstance(value, dict)
     if from_dict:
+        if value.get("units"):
+            return parse_coordinate_contract(value, image_size=image_size)
         keys = value.keys() & {"point", "point_2d", "bbox_2d"}
         if len(keys) != 1:
             raise ValueError("Expected one point")
