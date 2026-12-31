@@ -896,6 +896,12 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
                 "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, bridge_gaps for drawing bridges, "
                 "sort_topview for top-view conveyor, or manual click/memory_set for labeled card/memory tasks)."
             )
+        if last_kind == "hold_and_track":
+            return (
+                "hold_and_track found no target field! Include voice_targets: [\"<field1>\", \"<field2>\", ...] "
+                "(e.g. the exact labeled fields named in the prompt) along with release_on and track_timeout_ms=300000, "
+                "or pass an explicit visible target."
+            )
         if last_kind == "fill_cells":
             return (
                 "fill_cells could not locate that cell label by text OCR. Do NOT repeat the same text label! "
@@ -2235,6 +2241,26 @@ class LiveOmniSession:
                                         "note": (
                                             "Controller is already running in background; let it complete "
                                             "or call stop_current_action to cancel."
+                                        ),
+                                    }
+                                elif any(
+                                    isinstance(s, dict)
+                                    and s.get("kind") == "hold_and_track"
+                                    and not [str(v).strip() for v in (s.get("voice_targets") or []) if str(v).strip()]
+                                    and not str(s.get("target") or "").strip()
+                                    for s in raw_steps
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": False,
+                                        "error": "missing_voice_targets",
+                                        "latency_ms": latency_ms,
+                                        "silent": False,
+                                        "note": (
+                                            "hold_and_track needs voice_targets: [\"<field1>\", \"<field2>\", ...] "
+                                            "(or an explicit target) — re-send [click Start (if still visible), "
+                                            "{\"kind\": \"hold_and_track\", \"voice_targets\": [...], "
+                                            "\"release_on\": \"show everything|let go\", \"track_timeout_ms\": 300000}]."
                                         ),
                                     }
                                 elif mismatch_note := _controller_goal_mismatch(

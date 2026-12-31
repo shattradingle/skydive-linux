@@ -2628,6 +2628,76 @@ def test_wave65_finite_solver_not_preempted_by_click_or_duplicate() -> None:
     asyncio.run(_run())
 
 
+def test_wave69_hold_and_track_missing_voice_targets_rejected() -> None:
+    """Wave 69: hold_and_track without voice_targets or target fails fast pre-submit with missing_voice_targets."""
+    from skydive.live_session import _ToolCallEvent, _motor_feedback
+    from skydive.fast_actor import ActorRunResult, StepOutcome
+
+    async def _run() -> None:
+        seat = _InstrumentedSeat()
+        submitted: list[list[str]] = []
+        sent: list[dict[str, Any]] = []
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": False, "job_id": "", "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                submitted.append([s.kind for s in steps])
+                return "motor-1"
+
+            async def interrupt(self, reason: str = "") -> Any:
+                return SimpleNamespace(interrupted=False, job_id="", latency_ms=0.0, released=True, reason=reason)
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+        actor = FastActor(seat)
+        actor._active_goal = "Hold the mouse button and follow the moving field; switch on each spoken request."
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ws = _MockWS()
+        stop_ev = asyncio.Event()
+
+        # Missing both voice_targets and target -> rejected pre-submit
+        ev_bad = _ToolCallEvent(
+            call_id="ht-bad",
+            name="act",
+            args={"steps": [{"kind": "click", "target": "Start"}, {"kind": "hold_and_track", "release_on": "show everything"}]},
+        )
+        await session._execute_tool(ws, ev_bad, stop_ev, stop_ev)
+        resp_bad = sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp_bad["ok"] is False and resp_bad["error"] == "missing_voice_targets"
+        assert submitted == []
+
+        # With voice_targets -> allowed cleanly
+        ev_ok = _ToolCallEvent(
+            call_id="ht-ok",
+            name="act",
+            args={"steps": [{"kind": "click", "target": "Start"}, {"kind": "hold_and_track", "voice_targets": ["phone", "address"], "release_on": "show everything"}]},
+        )
+        await session._execute_tool(ws, ev_ok, stop_ev, stop_ev)
+        assert submitted == [["click", "hold_and_track"]]
+
+        # With explicit target (single-target hold) -> also allowed cleanly
+        ev_tgt = _ToolCallEvent(
+            call_id="ht-tgt",
+            name="act",
+            args={"steps": [{"kind": "hold_and_track", "target": "@xy:500,500"}]},
+        )
+        await session._execute_tool(ws, ev_tgt, stop_ev, stop_ev)
+        assert submitted == [["click", "hold_and_track"], ["hold_and_track"]]
+
+    asyncio.run(_run())
+    fb = _motor_feedback(ActorRunResult(ok=False, status="escalate_planner", steps=[StepOutcome(index=0, kind="hold_and_track", status="not_found", elapsed_ms=10.0)], total_ms=10.0))
+    assert "voice_targets" in fb
+
+
 
 
 
