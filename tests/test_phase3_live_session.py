@@ -2328,5 +2328,85 @@ def test_wave52_watch_hijack_shield_and_faster_stalled_cc():
     asyncio.run(_run())
 
 
+def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
+    """Wave 59: hotkey tip leads with speech_loop; match_color_row fallback detects dim/specular/dead-zone bulbs."""
+    from skydive.live_session import _ToolCallEvent
+
+    async def _run() -> None:
+        import numpy as np
+        import cv2
+
+        # 1) hotkey tip leads with speech_loop (before watch_and_track) and includes its params
+        seat = _InstrumentedSeat()
+        actor = FastActor(seat)
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        sent: list[dict[str, Any]] = []
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": False, "job_id": None, "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                return "job-1"
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ev = _ToolCallEvent(call_id="hk", name="act", args={"steps": [{"kind": "hotkey", "keys": "enter"}]})
+        stop_ev = asyncio.Event()
+        await session._execute_tool(_MockWS(), ev, stop_ev, stop_ev)
+        tip = sent[-1]["toolResponse"]["functionResponses"][0]["response"]["tip"]
+        assert tip.index("speech_loop") < tip.index("watch_and_track")
+        assert "addressee=" in tip
+
+        # 2) match_color_row fallback matches 3 dim/dead-zone bulbs (area ~2500, V=130) that fail primary pass
+        h, w = 800, 1280
+        rgb = np.full((h, w, 3), 18, dtype=np.uint8)
+        # Small target dots above (red, green, blue)
+        target_colors = [(220, 40, 40), (40, 220, 40), (40, 90, 220)]
+        bulb_colors = [(200, 35, 35), (35, 200, 35), (140, 60, 130)]  # bulb #3 dim purple (V=140 -> fails primary V>155!)
+        xs = [420, 640, 860]
+        for x, tc, bc in zip(xs, target_colors, bulb_colors):
+            cv2.circle(rgb, (x, 280), 18, tc, -1)
+            cv2.circle(rgb, (x, 480), 28, bc, -1)  # area ~ 2463 (inside old 2200..2800 dead zone!)
+            cv2.circle(rgb, (x, 480), 6, (250, 250, 250), -1)  # specular white center
+
+        clicked: list[tuple[int, int]] = []
+        state = {"fixed": False}
+
+        class _BulbSeat:
+            width = w
+            height = h
+
+            async def capture_raw(self, scale: float = 1.0) -> Any:
+                cur = rgb.copy()
+                if state["fixed"]:
+                    cv2.circle(cur, (xs[2], 480), 28, (40, 90, 220), -1)
+                return SimpleNamespace(rgb=cur, width=w, height=h, frame_hash=f"f-{len(clicked)}")
+
+            async def move_abs(self, x: int, y: int) -> None:
+                self._xy = (x, y)
+
+            async def button(self, name: str, down: bool) -> None:
+                if down:
+                    clicked.append(self._xy)
+                    state["fixed"] = True
+
+        actor2 = FastActor(_BulbSeat())
+        res = await actor2.run_chunk([ActorStep("match_color_row", track_timeout_ms=5000)])
+        assert res.ok, res
+        assert len(clicked) == 1
+        assert abs(clicked[0][0] - xs[2]) < 15 and abs(clicked[0][1] - 480) < 15
+
+    asyncio.run(_run())
+
+
+
 
 

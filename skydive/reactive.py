@@ -875,35 +875,50 @@ class ReactiveControl:
         import cv2
         import numpy as np
 
-        def _detect_row(rgb: Any) -> tuple[list[tuple[float, float, Any]], list[tuple[float, float, Any]]]:
+        def _detect_row_pass(
+            rgb: Any,
+            *,
+            y_fracs: tuple[float, float],
+            x_fracs: tuple[float, float],
+            sat_min: int,
+            val_min: int,
+            aspect_tol: float,
+            small_range: tuple[int, int],
+            big_min: int,
+            close_k: int = 0,
+        ) -> tuple[list[tuple[float, float, Any]], list[tuple[float, float, Any]]]:
             h, w = rgb.shape[:2]
-            y0, y1, x0, x1 = int(h * 0.22), int(h * 0.78), int(w * 0.16), int(w * 0.84)
+            y0, y1 = int(h * y_fracs[0]), int(h * y_fracs[1])
+            x0, x1 = int(w * x_fracs[0]), int(w * x_fracs[1])
             sub = rgb[y0:y1, x0:x1]
             if sub.size == 0:
                 return [], []
             hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
-            mask = ((hsv[:, :, 1] > 85) & (hsv[:, :, 2] > 155)).astype(np.uint8)
+            mask = ((hsv[:, :, 1] > sat_min) & (hsv[:, :, 2] > val_min)).astype(np.uint8)
+            if close_k > 0:
+                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((close_k, close_k), np.uint8))
             num, _lbl, stats, cents = cv2.connectedComponentsWithStats(mask)
             small: list[tuple[float, float, Any]] = []
             big: list[tuple[float, float, Any]] = []
             for i in range(1, num):
                 area = int(stats[i, cv2.CC_STAT_AREA])
                 cw, ch = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
-                if cw < 12 or ch < 12 or abs(cw - ch) > max(cw, ch) * 0.45:
+                if cw < 12 or ch < 12 or abs(cw - ch) > max(cw, ch) * aspect_tol:
                     continue
                 cx, cy = float(cents[i, 0]) + x0, float(cents[i, 1]) + y0
                 rr = max(4, min(cw, ch) // 3)
                 patch = rgb[max(0, int(cy - rr)) : min(h, int(cy + rr)), max(0, int(cx - rr)) : min(w, int(cx + rr))].astype(np.float32)
                 sat = patch.max(axis=2) - patch.min(axis=2)
-                valid = sat > 50
+                valid = sat > 45
                 col = patch[valid].mean(axis=0) if valid.any() else patch.mean(axis=(0, 1))
                 # Store normalized circular HSV hue [0..180) so bulb glow/specular whiteness never skews matching
                 hsv_p = cv2.cvtColor(np.uint8([[col.clip(0, 255).astype(np.uint8)]]), cv2.COLOR_RGB2HSV)[0, 0]
                 hue_v = float(hsv_p[0])
-                if 320 <= area <= 2200:
+                if small_range[0] <= area <= small_range[1]:
                     small.append((cx, cy, hue_v))
-                elif area >= 2800:
+                elif area >= big_min:
                     big.append((cx, cy, hue_v))
+
             def _cluster_rows(items: list[tuple[float, float, Any]], tol_y: float = 18.0) -> list[list[tuple[float, float, Any]]]:
                 if not items:
                     return []
@@ -931,6 +946,35 @@ class ReactiveControl:
             else:
                 small_row = max(small_rows, key=lambda r: (len(r), float(np.mean([t[1] for t in r]))))
             return small_row, big_row
+
+        def _detect_row(rgb: Any) -> tuple[list[tuple[float, float, Any]], list[tuple[float, float, Any]]]:
+            sm, bg = _detect_row_pass(
+                rgb,
+                y_fracs=(0.22, 0.78),
+                x_fracs=(0.16, 0.84),
+                sat_min=85,
+                val_min=155,
+                aspect_tol=0.45,
+                small_range=(320, 2200),
+                big_min=2800,
+            )
+            if sm and len(sm) == len(bg) and len(sm) >= 2:
+                return sm, bg
+            # Fallback pass for dim/low-sat bulbs, wide rows, specular white centers, or 2200..2800 area dead zone
+            sm2, bg2 = _detect_row_pass(
+                rgb,
+                y_fracs=(0.18, 0.82),
+                x_fracs=(0.10, 0.90),
+                sat_min=55,
+                val_min=115,
+                aspect_tol=0.55,
+                small_range=(280, 2250),
+                big_min=2251,
+                close_k=11,
+            )
+            if sm2 and len(sm2) == len(bg2) and len(sm2) >= 2:
+                return sm2, bg2
+            return sm, bg
 
         def _color_match(a: float, b: float) -> bool:
             d = abs(float(a) - float(b)) % 180.0

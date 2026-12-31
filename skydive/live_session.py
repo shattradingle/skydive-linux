@@ -2238,10 +2238,11 @@ class LiveOmniSession:
                                         if step_kinds == ["hotkey"] and (self._tool_calls <= 5 or self._manual_repeat_streak >= 2):
                                             response["tip"] = (
                                                 "Do not press hotkey manually! Immediately call the matching 60-FPS local "
-                                                "controller instead: watch_and_track for identical shuffling objects "
-                                                "(repeat=10, follow_cursor=true, click_after=true, track_timeout_ms=300000), "
-                                                "speech_loop for spoken word/stop commands, audio_trigger for melody/tune "
-                                                "matching, rhythm_lanes for falling notes, or watch_cue_bars for cue bars."
+                                                "controller instead: speech_loop (keys='enter', interval_ms=140, "
+                                                "addressee='<your name>', stop_keys='space', repeat=10, track_timeout_ms=300000) "
+                                                "for spoken word/name+stop commands, audio_trigger for heard melody/tune "
+                                                "matching, rhythm_lanes for falling piano notes, watch_cue_bars for Ready->Play now "
+                                                "countdown cue bars, or watch_and_track ONLY for identical objects physically shuffling."
                                             )
                                             response["silent"] = False
                                         elif self._manual_repeat_streak in (3, 6):
