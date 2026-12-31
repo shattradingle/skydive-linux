@@ -270,3 +270,212 @@ class VisionTransport:
             return resp, data
         finally:
             stats["request_ms"] = elapsed()
+
+
+class ThinkingStallError(RuntimeError):
+    """Raised when a model streams thought tokens beyond budget with 0 action tokens under effort='none'."""
+
+
+class ThinkingStallGuard:
+    """Circuit breaker catching providers that ignore `effort: none` and stall in reasoning."""
+
+    def __init__(self, *, effort: str = "low", max_thinking_ms: float = 1500.0) -> None:
+        self.effort = str(effort or "low").strip().lower()
+        self.max_thinking_ms = max(100.0, float(max_thinking_ms))
+        self.thought_started_s: float = 0.0
+        self.thinking_ms: float = 0.0
+        self.thinking_chars: int = 0
+        self.saw_text: bool = False
+        self.stalled: bool = False
+
+    def observe(self, kind: str, text: str, *, now_s: float | None = None) -> bool:
+        """Record a delta. Returns True if ThinkingStall circuit breaker tripped."""
+        t = time.monotonic() if now_s is None else float(now_s)
+        if not text:
+            return self.stalled
+        if kind == "text":
+            self.saw_text = True
+            return False
+        if kind == "thought":
+            if self.thought_started_s == 0.0:
+                self.thought_started_s = t
+            self.thinking_chars += len(text)
+            self.thinking_ms = round((t - self.thought_started_s) * 1000.0, 2)
+            if (
+                self.effort in ("none", "off", "minimal")
+                and not self.saw_text
+                and self.thinking_ms >= self.max_thinking_ms
+            ):
+                self.stalled = True
+                return True
+        return self.stalled
+
+
+def build_anthropic_nothink_payload(
+    *,
+    model: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 320,
+    prefill_steps_first: bool = True,
+) -> dict[str, Any]:
+    """Build an Anthropic Messages payload with thinking hard-disabled and optional `{\"steps\":[` prefill."""
+    out_msgs = list(messages)
+    if prefill_steps_first:
+        out_msgs.append({"role": "assistant", "content": '{"steps":['})
+    return {
+        "model": model,
+        "system": system,
+        "messages": out_msgs,
+        "max_tokens": max(64, int(max_tokens)),
+        "thinking": {"type": "disabled"},
+    }
+
+
+class OpenAIResponsesWSClient:
+    """Persistent duplex WebSocket client for `wss://api.openai.com/v1/responses` with delta chaining.
+
+    Sends `previous_response_id` on subsequent turns so only the new screen/turn delta travels over
+    the wire, enforces `reasoning: {"effort": "none"}` when requested, and caps `max_output_tokens`.
+    """
+
+    DEFAULT_URL = "wss://api.openai.com/v1/responses"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gpt-5.4-mini",
+        url: str = DEFAULT_URL,
+        effort: str = "none",
+        max_output_tokens: int = 320,
+        timeout_s: float = 30.0,
+        connect_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.url = url
+        self.effort = effort
+        self.max_output_tokens = max(64, int(max_output_tokens))
+        self.timeout_s = float(timeout_s)
+        self._connect_fn = connect_fn
+        self._ws: Any = None
+        self.previous_response_id: str | None = None
+
+    async def connect(self) -> None:
+        if self._ws is not None:
+            return
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "OpenAI-Beta": "responses=v1",
+        }
+        if self._connect_fn is not None:
+            self._ws = await self._connect_fn(self.url, additional_headers=headers)
+            return
+        import websockets
+
+        self._ws = await websockets.connect(
+            self.url,
+            additional_headers=headers,
+            max_size=16 * 1024 * 1024,
+            ping_interval=20.0,
+        )
+
+    async def send_turn(
+        self,
+        input_items: list[dict[str, Any]],
+        *,
+        instructions: str = "",
+        effort: str | None = None,
+        max_output_tokens: int | None = None,
+        reset_chain: bool = False,
+        on_text_delta: Callable[[str], Any] | None = None,
+        on_thought_delta: Callable[[str], Any] | None = None,
+    ) -> dict[str, Any]:
+        if reset_chain:
+            self.previous_response_id = None
+        await self.connect()
+        assert self._ws is not None
+
+        eff = effort if effort is not None else self.effort
+        req_body: dict[str, Any] = {
+            "model": self.model,
+            "input": input_items,
+            "max_output_tokens": int(max_output_tokens or self.max_output_tokens),
+            "reasoning": {"effort": eff},
+        }
+        if instructions and not self.previous_response_id:
+            req_body["instructions"] = instructions
+        if self.previous_response_id:
+            req_body["previous_response_id"] = self.previous_response_id
+
+        t0 = time.perf_counter()
+        await self._ws.send(json.dumps({"type": "response.create", "response": req_body}))
+
+        text_parts: list[str] = []
+        thought_parts: list[str] = []
+        guard = ThinkingStallGuard(effort=eff)
+        usage: dict[str, Any] = {}
+        resp_id = ""
+        first_ms = 0.0
+
+        async with asyncio.timeout(self.timeout_s):
+            while True:
+                raw = await self._ws.recv()
+                ev = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+                if not isinstance(ev, dict):
+                    continue
+                etype = str(ev.get("type") or "")
+                if etype == "response.output_text.delta":
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        if first_ms == 0.0:
+                            first_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        guard.observe("text", delta)
+                        text_parts.append(delta)
+                        if on_text_delta is not None:
+                            r = on_text_delta(delta)
+                            if asyncio.iscoroutine(r):
+                                await r
+                elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                    delta = str(ev.get("delta") or "")
+                    if delta:
+                        thought_parts.append(delta)
+                        if on_thought_delta is not None:
+                            r = on_thought_delta(delta)
+                            if asyncio.iscoroutine(r):
+                                await r
+                        if guard.observe("thought", delta):
+                            raise ThinkingStallError(
+                                f"ThinkingStall: {guard.thinking_ms:.0f}ms thought with 0 text under effort={eff!r}"
+                            )
+                elif etype == "response.completed":
+                    robj = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                    resp_id = str(robj.get("id") or "")
+                    if resp_id:
+                        self.previous_response_id = resp_id
+                    if isinstance(robj.get("usage"), dict):
+                        usage = robj["usage"]
+                    break
+                elif etype in ("error", "response.failed"):
+                    err = ev.get("error") or (ev.get("response") or {}).get("error") or ev
+                    raise RuntimeError(f"OpenAI WS Responses error: {err}")
+
+        return {
+            "id": resp_id,
+            "text": "".join(text_parts),
+            "thought": "".join(thought_parts),
+            "first_token_ms": first_ms,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "thinking_ms": guard.thinking_ms,
+            "usage": usage,
+            "previous_response_id": self.previous_response_id,
+        }
+
+    async def close(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            finally:
+                self._ws = None
+

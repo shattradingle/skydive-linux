@@ -213,6 +213,7 @@ class LiveOmniConfig:
     max_reconnects: int = 2
     reconnect_backoff_s: float = 0.5
     response_modalities: tuple[str, ...] | None = None
+    prompt_profile: Literal["auto", "desktop", "realtime-bench"] = "auto"
     extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
 
     def _secret_values(self) -> tuple[str, ...]:
@@ -3164,7 +3165,14 @@ class LiveOmniSession:
         t_start = monotonic_s()
         duration_limit = float(self.config.max_duration_s if max_duration_s is None else max_duration_s)
         deadline_s = t_start + max(0.0, duration_limit)
-        sys_prompt = system_instruction if system_instruction is not None else LIVE_SYSTEM_PROMPT
+        if system_instruction is not None:
+            sys_prompt = system_instruction
+        elif self.config.prompt_profile == "desktop":
+            from .prompt_registry import build_desktop_system_prompt
+
+            sys_prompt, _ = build_desktop_system_prompt(goal=goal, profile="desktop")
+        else:
+            sys_prompt = LIVE_SYSTEM_PROMPT
         self._secrets = self.config._secret_values()
         spec = self.adapter.build_connect_spec(self.config)
 

@@ -294,6 +294,8 @@ def cmd_grounder(args: argparse.Namespace) -> None:
             port=args.port,
             image_max_tokens=args.image_max_tokens,
             ctx_size=args.ctx_size,
+            model_tier=getattr(args, "tier", "2b"),
+            idle_ttl_s=float(getattr(args, "idle_ttl", 300.0)),
         )
         print(json.dumps(res, indent=2))
         if not res.get("ok"):
@@ -375,6 +377,75 @@ def cmd_abort() -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(f"{time.time():.6f}\n", encoding="utf-8")
     print(json.dumps({"ok": True, "abort_file": str(p)}))
+
+
+async def cmd_bench_compare(args: argparse.Namespace) -> None:
+    from .chunk_planner import CHUNK_SYSTEM_PROMPT, REACTION_PROMPT
+    from .grounder_server import grounder_health, resolve_grounder_paths
+    from .prompt_registry import CORE_DESKTOP_KERNEL, estimate_tokens
+    from .warm_providers import WarmProviderPool, WarmTurnRequest, probe_warm_providers
+
+    provs = [p.strip() for p in str(args.providers or "").split(",") if p.strip()]
+    legacy_tokens = estimate_tokens(CHUNK_SYSTEM_PROMPT + REACTION_PROMPT)
+    core_tokens = estimate_tokens(CORE_DESKTOP_KERNEL)
+    report: dict[str, Any] = {
+        "prompt_tokens": {
+            "legacy_monolith": legacy_tokens,
+            "core_desktop_kernel": core_tokens,
+            "reduction_pct": round((1.0 - (core_tokens / max(1, legacy_tokens))) * 100.0, 1),
+        },
+        "grounder": {
+            "health": grounder_health(),
+            "paths_2b": resolve_grounder_paths(model_tier="2b"),
+            "paths_4b": resolve_grounder_paths(model_tier="4b"),
+        },
+        "warm_providers": probe_warm_providers(),
+        "live_runs": {},
+    }
+
+    if args.live:
+        pool = WarmProviderPool(isolated=True)
+        try:
+            for name in provs:
+                info = report["warm_providers"].get(name) or {}
+                if not info.get("available"):
+                    report["live_runs"][name] = {"ok": False, "error": "not_installed"}
+                    continue
+                try:
+                    r1 = await pool.send_turn(
+                        name,
+                        WarmTurnRequest(
+                            prompt='Return ONLY JSON: {"steps":[],"done":true,"reply":"ok"}',
+                            system_prompt=CORE_DESKTOP_KERNEL,
+                            effort="low",
+                            new_session=True,
+                            timeout_s=30.0,
+                        ),
+                    )
+                    r2 = await pool.send_turn(
+                        name,
+                        WarmTurnRequest(
+                            prompt='Return ONLY JSON: {"steps":[],"done":true,"reply":"ok2"}',
+                            system_prompt=CORE_DESKTOP_KERNEL,
+                            effort="low",
+                            new_session=False,
+                            timeout_s=30.0,
+                        ),
+                    )
+                    report["live_runs"][name] = {
+                        "ok": True,
+                        "turn1_ms": r1.latency_ms,
+                        "turn1_first_token_ms": r1.first_token_ms,
+                        "turn2_warm_ms": r2.latency_ms,
+                        "turn2_first_token_ms": r2.first_token_ms,
+                        "turn2_warm_hit": r2.warm_session_hit,
+                    }
+                except Exception as exc:
+                    report["live_runs"][name] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"}
+        finally:
+            await pool.close_all()
+
+    print(json.dumps(report, indent=2))
 
 
 async def cmd_do(args: argparse.Namespace) -> None:
@@ -663,6 +734,8 @@ def build_parser() -> argparse.ArgumentParser:
     gstart = gsub.add_parser("start", help="Start local Vulkan llama-server if not running")
     gstart.add_argument("--image-max-tokens", type=int, default=512)
     gstart.add_argument("--ctx-size", type=int, default=4096)
+    gstart.add_argument("--tier", choices=["2b", "4b"], default="2b")
+    gstart.add_argument("--idle-ttl", type=float, default=300.0)
     gsub.add_parser("stop", help="Stop managed local grounder process")
 
     ch = sub.add_parser("chunk", help="Execute a FastActor micro-plan JSON array locally")
@@ -719,11 +792,23 @@ def build_parser() -> argparse.ArgumentParser:
     bar_p.add_argument("--model", default="")
     bar_p.add_argument("--no-overlay", action="store_true")
 
-    pip_p = sub.add_parser("pip", help="Open a floating PiP viewer window streaming an isolated headless Sway seat")
-    pip_p.add_argument("wayland_display", help="WAYLAND_DISPLAY of the isolated seat (e.g. wayland-2)")
-    pip_p.add_argument("--width", type=int, default=560)
-    pip_p.add_argument("--height", type=int, default=315)
-    pip_p.add_argument("--fps", type=float, default=25.0)
+    pip_p = sub.add_parser("pip", help="Open interactive Multi-Seat PiP Cockpit streaming isolated headless Sway seat(s)")
+    pip_p.add_argument("wayland_display", nargs="+", help="One or more WAYLAND_DISPLAYs of isolated seats (e.g. wayland-2)")
+    pip_p.add_argument("--width", type=int, default=640)
+    pip_p.add_argument("--height", type=int, default=440)
+    pip_p.add_argument("--fps", type=float, default=30.0)
+
+    ctrl_p = sub.add_parser("control", help="Send sub-1ms command over private Skydive control socket (for Hyprland binds)")
+    ctrl_p.add_argument("action", choices=["abort", "pause", "resume", "steer", "status", "toggle-bar", "toggle-pip"])
+    ctrl_p.add_argument("--text", default="", help="Text payload for `steer`")
+
+    hb_p = sub.add_parser("install-hypr-binds", help="Print (or with --apply, install) Hyprland instant-abort & toggle keybinds")
+    hb_p.add_argument("--apply", action="store_true", help="Append snippet to ~/.config/hypr/hyprland.conf if missing")
+    hb_p.add_argument("--config", default="", help="Optional Hyprland config file path override")
+
+    bc_p = sub.add_parser("bench-compare", help="Benchmark Core Kernel token savings, warm BYOS turns, and local grounder latency")
+    bc_p.add_argument("--providers", default="codex,agy,opencode", help="Comma-separated BYOS providers to probe/bench")
+    bc_p.add_argument("--live", action="store_true", help="Run live warm Turn 1 + Turn 2 latency measurements against installed CLIs")
     return p
 
 
@@ -793,6 +878,29 @@ def main(argv: list[str] | None = None) -> None:
         from .command_bar import run_seat_pip_viewer
 
         run_seat_pip_viewer(args.wayland_display, width=args.width, height=args.height, fps=args.fps)
+    elif args.cmd == "control":
+        from .control_socket import send_control_command
+
+        res = send_control_command(args.action, text=args.text)
+        print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
+    elif args.cmd == "install-hypr-binds":
+        from pathlib import Path
+        from .control_socket import HYPR_BINDS_SNIPPET, hyprland_abort_bind_configured
+
+        target = Path(args.config) if args.config else (Path.home() / ".config" / "hypr" / "hyprland.conf")
+        already = hyprland_abort_bind_configured([target])
+        if args.apply:
+            if not already:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("a", encoding="utf-8") as fp:
+                    fp.write("\n" + HYPR_BINDS_SNIPPET)
+            print(json.dumps({"ok": True, "path": str(target), "applied": not already, "already_configured": already}, indent=2))
+        else:
+            print(HYPR_BINDS_SNIPPET.rstrip())
+    elif args.cmd == "bench-compare":
+        asyncio.run(cmd_bench_compare(args))
 
 
 if __name__ == "__main__":

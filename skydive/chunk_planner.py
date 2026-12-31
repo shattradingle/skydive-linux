@@ -14,20 +14,29 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from .fast_actor import ActorRunResult, ActorStep, FastActor
 from .instant_commands import InstantCommandRouter, describe_plan
-from .planner_transport import VisionTransport, pooled_client
+from .planner_transport import ThinkingStallError, ThinkingStallGuard, VisionTransport, pooled_client
 from .pointing import normalize_pointing_url
+from .prompt_registry import PromptProfile, build_desktop_system_prompt
 from .safety_guard import ActionSafetyGuard
+from .streaming_parser import StepsFirstActionParser
 from .timing import monotonic_ms
 from .visual_memory import VisualMemoryBank, normalize_key
 from .visual_stream import VisualEventStream, compose_keyframe_strip
+from .warm_providers import (
+    WARM_PROVIDER_ORDER,
+    TurnDelta,
+    WarmProviderPool,
+    WarmTurnRequest,
+    get_warm_provider_pool,
+)
 
-_SUPPORTED_CLI_BRAINS: tuple[str, ...] = ("claude", "codex", "opencode", "agy")
+_SUPPORTED_CLI_BRAINS: tuple[str, ...] = WARM_PROVIDER_ORDER
 
 
 def detect_cli_planner(preferred: str = "auto") -> tuple[str, str] | None:
@@ -418,6 +427,11 @@ class DoResult:
     prompt_tokens: int = 0
     cached_prompt_tokens: int = 0
     kv_cache_hit_rate: float = 0.0
+    warm_cli_hit: bool = False
+    compaction_rollover_ms: float = 0.0
+    thinking_ms: float = 0.0
+    first_action_ms: float = 0.0
+    prompt_addenda: list[str] = field(default_factory=list)
     reflection_triggers: int = 0
     transient_strips_attached: int = 0
     working_memory: dict[str, Any] = field(default_factory=dict)
@@ -689,6 +703,12 @@ class ChunkPlanner:
         json_mode: bool | None = None,
         planner_fallback_models: tuple[str, ...] | list[str] = (),
         visual_memory_max_items: int = 12,
+        prompt_profile: PromptProfile | Literal["legacy"] = "auto",
+        warm_cli: bool | None = None,
+        cli_isolation: bool = True,
+        codex_fast: bool | None = None,
+        warm_pool: WarmProviderPool | None = None,
+        thought_speculator: Any = None,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -701,6 +721,21 @@ class ChunkPlanner:
             str(m).strip() for m in (planner_fallback_models or ()) if str(m).strip()
         )
         self.planner_cli = planner_cli if planner_cli is not None else os.environ.get("SKYDIVE_PLANNER_CLI", "off")
+        self.prompt_profile: str = str(prompt_profile or "auto")
+        self.warm_cli: bool = (
+            bool(warm_cli)
+            if warm_cli is not None
+            else os.environ.get("SKYDIVE_WARM_CLI", "1").strip() not in ("0", "false", "no", "off")
+        )
+        self.cli_isolation: bool = bool(cli_isolation)
+        self.codex_fast: bool = (
+            bool(codex_fast)
+            if codex_fast is not None
+            else os.environ.get("SKYDIVE_CODEX_FAST", "").strip() in ("1", "true", "yes")
+        )
+        self._warm_pool: WarmProviderPool | None = warm_pool
+        self.thought_speculator = thought_speculator
+        self._last_warm_meta: dict[str, Any] = {}
         self.pointing_url = pointing_url
         self.pointing_model = pointing_model
         self._http_client = http_client
@@ -750,6 +785,47 @@ class ChunkPlanner:
             audio_source=audio_source,
             classifier_fn=self._quick_classify_image,
         )
+
+    def _resolve_system_prompt(self, *, goal: str, mode: str, digest: str) -> tuple[str, list[str]]:
+        if self.prompt_profile == "legacy":
+            return (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT, ["legacy"]
+        if self.realtime and self.prompt_profile == "auto":
+            return LIVE_PROMPT + REACTION_PROMPT, ["realtime_live"]
+        win_title = ""
+        hypr = getattr(self.client, "hypr", None)
+        if hypr is not None and getattr(hypr, "available", False):
+            with contextlib.suppress(Exception):
+                aw = hypr.active_window()
+                if isinstance(aw, dict):
+                    win_title = f"{aw.get('class', '')} {aw.get('title', '')}".strip()
+        profile: PromptProfile = (
+            self.prompt_profile if self.prompt_profile in ("auto", "desktop", "realtime-bench") else "auto"
+        )
+        return build_desktop_system_prompt(
+            goal=goal,
+            window_title=win_title,
+            digest=digest,
+            mode=mode,
+            profile=profile,
+            realtime=self.realtime,
+        )
+
+    async def _handle_thought_speculation(self, chunk: str, digest: str) -> None:
+        spec = self.thought_speculator
+        if spec is None or not chunk:
+            return
+        hints = spec.push_thought(chunk, digest=digest)
+        for h in hints:
+            if getattr(h, "kind", "") == "pre_glide" and self.overlay is not None:
+                with contextlib.suppress(Exception):
+                    await self.overlay.cursor(float(h.x), float(h.y))
+
+    async def aclose(self) -> None:
+        if self._warm_pool is not None:
+            await self._warm_pool.close_all()
+        if self._session is not None:
+            await self._session.aclose()
+            self._session = None
 
     async def _quick_classify_image(self, jpeg_bytes: bytes, prompt: str) -> dict[str, Any] | None:
         """Fast single-frame semantic JSON classification for async reactive cue controllers."""
@@ -1169,29 +1245,97 @@ class ChunkPlanner:
                     recall_path = rf.name
                     rf.write(recall_jpeg)
             mem_txt = self._format_working_memory()
-            parts = [
-                (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT,
-                f"Screen screenshot path: {img_path}",
+            system_prompt, addenda_names = self._resolve_system_prompt(goal=goal, mode=mode, digest=digest)
+            turn_parts = [
                 f"Mode: {mode}\nGoal: {goal}",
                 f"Previous rounds:\n{hist_txt}",
             ]
             if mem_txt:
-                parts.append(mem_txt)
+                turn_parts.append(mem_txt)
             if visual_mem_txt:
                 if recall_path:
-                    parts.append(f"[Pinned Visual Memory] (contact sheet path: {recall_path}):\n{visual_mem_txt}")
+                    turn_parts.append(f"[Pinned Visual Memory] (contact sheet path: {recall_path}):\n{visual_mem_txt}")
                 else:
-                    parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
+                    turn_parts.append(f"[Pinned Visual Memory]:\n{visual_mem_txt}")
             if strip_path:
-                parts.append(
+                turn_parts.append(
                     f"Recent transient screen changes strip path: {strip_path}\n"
                     "(Shows brief flash reveals/overlays captured T-X.Xs before the current screen while the previous turn ran.)"
                 )
             if digest:
-                parts.append(f"Structured UI digest:\n{digest}")
+                turn_parts.append(f"Structured UI digest:\n{digest}")
             if reflection_hint:
-                parts.append(f"Reflection note: {reflection_hint}")
-            parts.append("Inspect the screenshot if supported and return ONLY the JSON object.")
+                turn_parts.append(f"Reflection note: {reflection_hint}")
+            turn_parts.append("Inspect the attached screenshot(s) and return ONLY the JSON object.")
+
+            # Phase 1: Warm persistent BYOS CLI session (0ms cold start, cli_isolation, streaming deltas, turn-7/10 pre-compaction)
+            can_use_warm = (
+                self.warm_cli
+                and cli_name in WARM_PROVIDER_ORDER
+                and (self._warm_pool is not None or (bool(cli_path) and Path(cli_path).is_file()))
+            )
+            if can_use_warm:
+                try:
+                    pool = self._warm_pool or get_warm_provider_pool(isolated=self.cli_isolation)
+                    img_list = [p for p in (img_path, strip_path, recall_path) if p]
+                    steps_parser = StepsFirstActionParser()
+                    stall_guard = ThinkingStallGuard(effort=str(self.reasoning_effort or "low"))
+                    t_turn = monotonic_ms()
+                    first_action_ms = 0.0
+
+                    async def _on_delta(delta: TurnDelta) -> None:
+                        nonlocal first_action_ms
+                        if delta.kind == "thought":
+                            if self.thought_speculator is not None:
+                                await self._handle_thought_speculation(delta.text, digest)
+                            if stall_guard.observe("thought", delta.text):
+                                await pool.cancel_active(cli_name)
+                                raise ThinkingStallError(
+                                    f"ThinkingStall ({stall_guard.thinking_ms:.0f}ms) on {cli_name}"
+                                )
+                        else:
+                            stall_guard.observe("text", delta.text)
+                            emitted = steps_parser.feed(delta.text)
+                            if emitted and first_action_ms == 0.0:
+                                first_action_ms = round(monotonic_ms() - t_turn, 2)
+
+                    warm_res = await pool.send_turn(
+                        cli_name,
+                        WarmTurnRequest(
+                            prompt="\n\n".join(turn_parts),
+                            system_prompt=system_prompt,
+                            image_paths=img_list,
+                            model=self.planner_model,
+                            effort=str(self.reasoning_effort or "low"),
+                            new_session=(not history),
+                            codex_fast=self.codex_fast,
+                            timeout_s=60.0,
+                        ),
+                        executable=cli_path,
+                        on_delta=_on_delta,
+                        turn_summary_hint=goal[:120],
+                    )
+                    self._last_warm_meta = {
+                        "warm_cli_hit": warm_res.warm_session_hit,
+                        "compaction_rollover_ms": warm_res.rollover_ms,
+                        "thinking_ms": warm_res.thinking_ms,
+                        "first_action_ms": first_action_ms or warm_res.first_token_ms,
+                        "prompt_addenda": addenda_names,
+                    }
+                    parsed = _extract_json_object(warm_res.text)
+                    if parsed is not None:
+                        return parsed, "", bool(strip_jpeg)
+                except ThinkingStallError as exc:
+                    return None, f"thinking_stall:{cli_name}:{exc}", bool(strip_jpeg)
+                except Exception:
+                    # Cleanly fall back to legacy one-shot CLI invocation if warm transport unavailable
+                    pass
+
+            parts = [
+                system_prompt,
+                f"Screen screenshot path: {img_path}",
+                *turn_parts,
+            ]
             prompt = "\n\n".join(parts)
             fallback_cmd: list[str] | None = None
             if cli_name == "claude":
@@ -1367,7 +1511,8 @@ class ChunkPlanner:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
 
         mem_txt = self._format_working_memory()
-        system = (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT
+        system, addenda_names = self._resolve_system_prompt(goal=goal, mode=mode, digest=digest)
+        self._last_warm_meta["prompt_addenda"] = addenda_names
         use_prefix = self.conversation_mode == "prefix_cache" and messages is not None
         appended_user = False
         if use_prefix:
@@ -1780,6 +1925,11 @@ class ChunkPlanner:
                         prompt_tokens=total_ptoks,
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
+                        warm_cli_hit=bool(self._last_warm_meta.get("warm_cli_hit", False)),
+                        compaction_rollover_ms=float(self._last_warm_meta.get("compaction_rollover_ms", 0.0)),
+                        thinking_ms=float(self._last_warm_meta.get("thinking_ms", 0.0)),
+                        first_action_ms=float(self._last_warm_meta.get("first_action_ms", 0.0)),
+                        prompt_addenda=list(self._last_warm_meta.get("prompt_addenda") or []),
                         reflection_triggers=reflect_triggers,
                         transient_strips_attached=transient_strips,
                         working_memory=dict(self.working_memory),
@@ -1819,6 +1969,11 @@ class ChunkPlanner:
                         prompt_tokens=total_ptoks,
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
+                        warm_cli_hit=bool(self._last_warm_meta.get("warm_cli_hit", False)),
+                        compaction_rollover_ms=float(self._last_warm_meta.get("compaction_rollover_ms", 0.0)),
+                        thinking_ms=float(self._last_warm_meta.get("thinking_ms", 0.0)),
+                        first_action_ms=float(self._last_warm_meta.get("first_action_ms", 0.0)),
+                        prompt_addenda=list(self._last_warm_meta.get("prompt_addenda") or []),
                         reflection_triggers=reflect_triggers,
                         transient_strips_attached=transient_strips,
                         working_memory=dict(self.working_memory),
@@ -1851,6 +2006,11 @@ class ChunkPlanner:
                         prompt_tokens=total_ptoks,
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
+                        warm_cli_hit=bool(self._last_warm_meta.get("warm_cli_hit", False)),
+                        compaction_rollover_ms=float(self._last_warm_meta.get("compaction_rollover_ms", 0.0)),
+                        thinking_ms=float(self._last_warm_meta.get("thinking_ms", 0.0)),
+                        first_action_ms=float(self._last_warm_meta.get("first_action_ms", 0.0)),
+                        prompt_addenda=list(self._last_warm_meta.get("prompt_addenda") or []),
                         reflection_triggers=reflect_triggers,
                         transient_strips_attached=transient_strips,
                         working_memory=dict(self.working_memory),
@@ -1921,6 +2081,11 @@ class ChunkPlanner:
                         prompt_tokens=total_ptoks,
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
+                        warm_cli_hit=bool(self._last_warm_meta.get("warm_cli_hit", False)),
+                        compaction_rollover_ms=float(self._last_warm_meta.get("compaction_rollover_ms", 0.0)),
+                        thinking_ms=float(self._last_warm_meta.get("thinking_ms", 0.0)),
+                        first_action_ms=float(self._last_warm_meta.get("first_action_ms", 0.0)),
+                        prompt_addenda=list(self._last_warm_meta.get("prompt_addenda") or []),
                         reflection_triggers=reflect_triggers,
                         transient_strips_attached=transient_strips,
                         working_memory=dict(self.working_memory),
@@ -1954,6 +2119,11 @@ class ChunkPlanner:
                         prompt_tokens=total_ptoks,
                         cached_prompt_tokens=total_ctoks,
                         kv_cache_hit_rate=_hit_rate(),
+                        warm_cli_hit=bool(self._last_warm_meta.get("warm_cli_hit", False)),
+                        compaction_rollover_ms=float(self._last_warm_meta.get("compaction_rollover_ms", 0.0)),
+                        thinking_ms=float(self._last_warm_meta.get("thinking_ms", 0.0)),
+                        first_action_ms=float(self._last_warm_meta.get("first_action_ms", 0.0)),
+                        prompt_addenda=list(self._last_warm_meta.get("prompt_addenda") or []),
                         reflection_triggers=reflect_triggers,
                         transient_strips_attached=transient_strips,
                         working_memory=dict(self.working_memory),

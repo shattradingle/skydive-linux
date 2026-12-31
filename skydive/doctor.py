@@ -158,6 +158,29 @@ def _collect_degraded(report: dict[str, Any]) -> list[str]:
     return degraded
 
 
+def _probe_warm_providers_safe() -> dict[str, Any]:
+    try:
+        from .warm_providers import probe_warm_providers
+
+        return probe_warm_providers()
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def _probe_control_socket() -> dict[str, Any]:
+    try:
+        from .control_socket import default_control_socket_path, hyprland_abort_bind_configured
+
+        sock = default_control_socket_path()
+        return {
+            "path": str(sock),
+            "listening": sock.exists(),
+            "hypr_abort_bind": hyprland_abort_bind_configured(),
+        }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 async def run_doctor() -> dict[str, Any]:
     wl_bin, wl_source = find_wl_binary()
     atspi_info = _probe_atspi()
@@ -191,6 +214,8 @@ async def run_doctor() -> dict[str, Any]:
             "tracking_cv2": track_info["cv2"],
             "pillow": track_info["pillow"],
         },
+        "warm_providers": _probe_warm_providers_safe(),
+        "control_socket": _probe_control_socket(),
     }
 
     client = NativeWaylandClient(binary_path=wl_bin if wl_bin.exists() else None)

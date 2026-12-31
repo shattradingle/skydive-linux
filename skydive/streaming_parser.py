@@ -197,3 +197,89 @@ def _decode_partial_json_string(s: str) -> str:
             out.append(ch)
             i += 1
     return "".join(out)
+
+
+class StepsFirstActionParser:
+    """Incremental parser extracting individual step dicts inside `\"steps\": [{...}, {...}]` as each closes.
+
+    Designed for `steps_first` prompts (`{\"steps\":[...],\"done\":false,\"reply\":\"...\"}`) so
+    step 1 can dispatch immediately while later steps or `\"reply\"` are still streaming.
+    """
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._array_started: bool = False
+        self._array_ended: bool = False
+        self._scan_pos: int = 0
+        self._in_str: bool = False
+        self._escape: bool = False
+        self._obj_depth: int = 0
+        self._obj_start: int = -1
+        self.emitted_count: int = 0
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._array_started = False
+        self._array_ended = False
+        self._scan_pos = 0
+        self._in_str = False
+        self._escape = False
+        self._obj_depth = 0
+        self._obj_start = -1
+        self.emitted_count = 0
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk or self._array_ended:
+            return []
+        self._buf += chunk
+        ready: list[dict[str, Any]] = []
+
+        if not self._array_started:
+            m = re.search(r'"steps"\s*:\s*\[', self._buf)
+            if not m:
+                return []
+            self._array_started = True
+            self._scan_pos = m.end()
+
+        n = len(self._buf)
+        i = self._scan_pos
+        while i < n:
+            ch = self._buf[i]
+            if self._in_str:
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._in_str = False
+                i += 1
+                continue
+
+            if ch == '"':
+                self._in_str = True
+            elif ch == "{":
+                if self._obj_depth == 0:
+                    self._obj_start = i
+                self._obj_depth += 1
+            elif ch == "}":
+                if self._obj_depth > 0:
+                    self._obj_depth -= 1
+                    if self._obj_depth == 0 and self._obj_start >= 0:
+                        raw = self._buf[self._obj_start : i + 1]
+                        self._obj_start = -1
+                        try:
+                            step = json.loads(raw)
+                        except json.JSONDecodeError:
+                            step = None
+                        if isinstance(step, dict) and ("kind" in step or "action" in step or "type" in step):
+                            self.emitted_count += 1
+                            ready.append(step)
+            elif ch == "]" and self._obj_depth == 0:
+                self._array_ended = True
+                i += 1
+                break
+            i += 1
+
+        self._scan_pos = i
+        return ready
+

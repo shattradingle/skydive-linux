@@ -8,10 +8,12 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .agenda import SteeringHub
 from .chunk_planner import ChunkPlanner
 from .fast_actor import default_abort_file
 from .native_client import NativeWaylandClient
 from .overlay import OverlayClient
+from .pip_cockpit import run_pip_cockpit
 from .safety_guard import ActionSafetyGuard
 
 
@@ -117,26 +119,33 @@ def run_command_bar(
     t = threading.Thread(target=_bg_thread, daemon=True)
     t.start()
 
+    # Midnight Teal & Sand tokens (ui-craft compliant, 4pt/8pt spacing, >=12px floor, full states)
     css = b"""
-    window { background-color: #0e141f; border: 1px solid #38bdf8; border-radius: 14px; }
+    window { background-color: #0A1317; border: 1px solid #233742; border-radius: 12px; color: #EAF1F4; }
     entry {
-      background-color: #161f2e; color: #f1f5f9; border: 1px solid #334155;
-      border-radius: 9px; padding: 8px 12px; font-size: 14px;
+      background-color: #192A32; color: #EAF1F4; border: 1px solid #2B4350;
+      border-radius: 8px; padding: 8px 12px; font-size: 14px;
     }
-    entry:focus { border-color: #38bdf8; }
+    entry:focus { border: 2px solid #3EC6B8; }
     button {
-      background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;
-      border-radius: 8px; padding: 6px 12px; font-weight: 700; font-size: 12px;
+      background-color: #192A32; color: #EAF1F4; border: 1px solid #2B4350;
+      border-radius: 8px; padding: 8px 12px; font-weight: 500; font-size: 12px;
     }
-    button.stop-btn { background-color: #5c161e; color: #fca5a5; border-color: #ef4444; }
-    button.approve-btn { background-color: #14532d; color: #bbf7d0; border-color: #22c55e; }
-    button.approve-btn:disabled { background-color: #1e293b; color: #64748b; border-color: #334155; }
+    button:hover { background-color: #213742; border-color: #3EC6B8; }
+    button:active { background-color: #142229; }
+    button:focus { border: 2px solid #3EC6B8; }
+    button:disabled { background-color: #111E24; color: #6B828E; border-color: #1D2E37; }
+    button.stop-btn { background-color: #2A1418; color: #F9C5C7; border-color: #E56B6F; }
+    button.stop-btn:hover { background-color: #3B1B20; }
+    button.approve-btn { background-color: #3EC6B8; color: #071316; border-color: #3EC6B8; }
+    button.approve-btn:hover { background-color: #54D4C7; }
+    button.approve-btn:disabled { background-color: #111E24; color: #6B828E; border-color: #1D2E37; }
     box.review-strip {
-      background-color: #2a1016; border: 1px solid #ef4444; border-radius: 9px; padding: 6px 10px;
+      background-color: #261A12; border: 1px solid #E88D4F; border-radius: 8px; padding: 8px 12px;
     }
-    label.review-lbl { color: #fecaca; font-size: 12px; font-weight: 700; }
+    label.review-lbl { color: #F7C6A1; font-size: 12px; font-weight: 500; }
     combobox button { padding: 4px 8px; }
-    label.status-lbl { color: #94a3b8; font-size: 12px; padding: 2px 4px; }
+    label.status-lbl { color: #9EB4BF; font-size: 12px; padding: 4px 4px; }
     """
     provider = Gtk.CssProvider()
     provider.load_from_data(css)
@@ -147,14 +156,16 @@ def run_command_bar(
     win = Gtk.Window(title="Skydive Bar")
     win.set_decorated(False)
     win.set_keep_above(True)
-    win.set_default_size(720, 86)
+    win.set_default_size(720, 96)
     win.set_resizable(False)
 
-    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    vbox.set_margin_top(10)
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    vbox.set_margin_top(12)
     vbox.set_margin_bottom(8)
     vbox.set_margin_start(12)
     vbox.set_margin_end(12)
+
+    steering_hub = SteeringHub()
 
     row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     entry = Gtk.Entry()
@@ -283,11 +294,23 @@ def run_command_bar(
             return
         entry.set_text("")
         if state["running"]:
-            planner.steer(text)
-            GLib.idle_add(_set_status, f"Steering live -> {text}")
+            async def _submit_busy() -> None:
+                ev = await steering_hub.submit(text, mode=mode_combo.get_active_id() or "live")
+                if ev.kind == "stopped_all":
+                    _do_abort()
+                elif ev.kind == "queued":
+                    GLib.idle_add(_set_status, ev.detail)
+                elif ev.kind == "dropped_previous":
+                    GLib.idle_add(_set_status, ev.detail)
+                else:
+                    planner.steer(ev.task.goal if ev.task else text)
+                    GLib.idle_add(_set_status, f"[{ev.kind}] {ev.detail}")
+
+            asyncio.run_coroutine_threadsafe(_submit_busy(), loop)
             return
         _hide_review_strip()
         mode = mode_combo.get_active_id() or "live"
+        asyncio.run_coroutine_threadsafe(steering_hub.submit(text, mode=mode), loop)
         _run_instruction(text, mode)
 
     def _on_key(_w: Any, ev: Any) -> bool:
@@ -326,79 +349,11 @@ def run_command_bar(
 
 
 def run_seat_pip_viewer(
-    wayland_display: str,
+    wayland_display: str | list[str],
     *,
-    width: int = 560,
-    height: int = 315,
-    fps: float = 25.0,
+    width: int = 640,
+    height: int = 440,
+    fps: float = 30.0,
 ) -> None:
-    """Open a lightweight floating GTK3 PiP viewer streaming an isolated headless Sway seat."""
-    import gi
-
-    gi.require_version("Gdk", "3.0")
-    gi.require_version("GdkPixbuf", "2.0")
-    gi.require_version("Gtk", "3.0")
-    from gi.repository import GdkPixbuf, GLib, Gtk
-
-    env = dict(os.environ)
-    env["WAYLAND_DISPLAY"] = wayland_display
-    env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
-
-    win = Gtk.Window(title=f"Skydive Seat PiP — {wayland_display}")
-    win.set_default_size(width, height)
-    win.set_keep_above(True)
-    img = Gtk.Image()
-    win.add(img)
-
-    stop_ev = threading.Event()
-    interval = max(0.02, 1.0 / max(1.0, float(fps)))
-
-    def _update_pixbuf(jpeg_bytes: bytes) -> bool:
-        try:
-            loader = GdkPixbuf.PixbufLoader.new_with_type("jpeg")
-            loader.write(jpeg_bytes)
-            loader.close()
-            pb = loader.get_pixbuf()
-            if pb is not None:
-                scaled = pb.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
-                if scaled is not None:
-                    img.set_from_pixbuf(scaled)
-        except Exception:
-            pass
-        return False
-
-    def _stream_thread() -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        client = NativeWaylandClient(env=env)
-
-        async def _run() -> None:
-            await client.start()
-            fid = 1
-            try:
-                while not stop_ev.is_set():
-                    t0 = time.monotonic()
-                    f = await client.capture(fid, 1, scale=0.5, quality=70, overlay_cursor=True)
-                    fid += 1
-                    GLib.idle_add(_update_pixbuf, f.jpeg_bytes)
-                    rem = interval - (time.monotonic() - t0)
-                    if rem > 0:
-                        await asyncio.sleep(rem)
-            finally:
-                await client.close()
-
-        try:
-            loop.run_until_complete(_run())
-        finally:
-            loop.close()
-
-    t = threading.Thread(target=_stream_thread, daemon=True)
-    t.start()
-
-    def _on_destroy(*_args: Any) -> None:
-        stop_ev.set()
-        Gtk.main_quit()
-
-    win.connect("destroy", _on_destroy)
-    win.show_all()
-    Gtk.main()
+    """Open the interactive Multi-Seat PiP Cockpit (CAP_DIFF streaming + click-to-takeover + Baton Pass)."""
+    run_pip_cockpit(wayland_display, width=width, height=height, fps=fps)
