@@ -86,7 +86,7 @@ Tools:
 - `act(steps, replace=true)`: execute a multi-step local action chunk. Runs non-blocking in the background so video/audio keep streaming; `replace=true` interrupts any running action and releases held inputs in <50 ms. Coordinates use 0..1000 normalized `@xy:X,Y` or visible text labels.
   Manual step kinds (use when NO local controller above matches):
   - `{"kind": "click", "target": "Start" | "@xy:500,740"}` (for ANY button, card, or choice option showing a unique visible text label — e.g. `"Start"`, `"Step done"`, or a single-word choice card inside a horizontal row — ALWAYS pass the exact text label instead of guessing `@xy:X,Y` so FastOCR hits dead-center to 0.5 px! NEVER guess `@xy:X,Y` across a wide row of labeled choice cards. Only pass `@xy:X,Y` if the element has no unique label or the word also appears inside an instruction/chat/partner message/footer paragraph. If a click misses or returns `not_found`, IMMEDIATELY retry with `@xy:X,Y`, never stop or wait silently.) / `click_many` (`targets: [...]`)
-  - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
+  - `{"kind": "fill_many", "fields": [["Label", "val"]]}` / `fill_cells` (`fields: [["B2", "val"], ["@xy:X,Y", "val"]]`) / `select_option` (`target`, `text`)
   - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
   - `{"kind": "hotkey", "keys": "space"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
   - Other specialized step kinds: `servo_target`, `watch_trigger`, `draw_paths`.
@@ -887,6 +887,12 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
                 "speech_loop for spoken stop commands, hold_and_track for press-and-hold covering/redacting moving fields, "
                 "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, bridge_gaps for drawing bridges, "
                 "sort_topview for top-view conveyor, or manual click/memory_set for labeled card/memory tasks)."
+            )
+        if last_kind == "fill_cells":
+            return (
+                "fill_cells could not locate that cell label by text OCR. Do NOT repeat the same text label! "
+                "Pass exact spreadsheet A1 cell references like [[\"B2\", \"123\"], [\"C2\", \"456\"]] "
+                "(jumps directly via the Name Box with zero OCR error) or direct @xy:X,Y normalized coordinates (0..1000)."
             )
         return "Target not found by text OCR. Retry immediately using direct @xy:X,Y normalized coordinates (0..1000) for the visible button!"
     if status == "timeout":
@@ -2337,6 +2343,21 @@ class LiveOmniSession:
                                                 "for spoken word/name+stop commands, audio_trigger for heard melody/tune "
                                                 "matching, rhythm_lanes for falling piano notes, watch_cue_bars for Ready->Play now "
                                                 "countdown cue bars, or watch_and_track ONLY for identical objects physically shuffling."
+                                            )
+                                            response["silent"] = False
+                                        elif (
+                                            step_kinds == ["click"]
+                                            and self._manual_repeat_streak >= 2
+                                            and not self._speech_loop_attempted
+                                            and any(
+                                                t in str(getattr(self.actor, "_active_goal", "") or "").lower()
+                                                for t in _CONTROLLER_GOAL_TERMS["speech_loop"][1]
+                                            )
+                                        ):
+                                            response["tip"] = (
+                                                "Do NOT click manually! Immediately call speech_loop "
+                                                "(keys='enter', interval_ms=140, addressee='<your name>', "
+                                                "stop_keys='space', repeat=10, track_timeout_ms=300000) now!"
                                             )
                                             response["silent"] = False
                                         elif self._manual_repeat_streak in (3, 6):

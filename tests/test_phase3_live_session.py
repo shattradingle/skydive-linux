@@ -2550,6 +2550,22 @@ def test_wave62_full_controller_goal_mismatch_and_hotkey_guard() -> None:
     asyncio.run(_run())
 
 
+def test_wave63_fill_cells_not_found_feedback_mentions_a1_refs() -> None:
+    """Wave 63: fill_cells not_found feedback guides Gemini to A1 Name Box cell refs instead of 'visible button'."""
+    from skydive.fast_actor import ActorRunResult, StepOutcome
+    from skydive.live_session import _motor_feedback
+
+    res = ActorRunResult(
+        ok=False,
+        status="escalate_planner",
+        steps=[StepOutcome(index=0, kind="fill_cells", status="not_found", elapsed_ms=10.0)],
+        total_ms=10.0,
+    )
+    msg = _motor_feedback(res)
+    assert "A1" in msg and "Name Box" in msg and "visible button" not in msg
+
+
+
 
 
 
