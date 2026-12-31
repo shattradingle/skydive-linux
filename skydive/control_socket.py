@@ -20,10 +20,14 @@ from typing import Any
 from .fast_actor import default_abort_file
 from .timing import monotonic_ms
 
-HYPR_BINDS_SNIPPET = """# Skydive-Linux v0.6 instant control binds (put in ~/.config/hypr/hyprland.conf)
+HYPR_BINDS_SNIPPET = """# Skydive-Linux v0.6 floating overlay rules & instant control binds (put in ~/.config/hypr/hyprland.conf)
+bind = CTRL, Space, exec, skydive control toggle-bar
 bind = SUPER, Escape, exec, skydive control abort
-bind = ALT SHIFT, Space, exec, skydive control toggle-bar
 bind = SUPER SHIFT, P, exec, skydive control toggle-pip
+windowrulev2 = float, title:^(Skydive Bar|Skydive PiP Cockpit|Skydive Seatbox)$
+windowrulev2 = pin, title:^(Skydive Bar|Skydive PiP Cockpit|Skydive Seatbox)$
+windowrulev2 = center, title:^(Skydive Bar|Skydive Seatbox)$
+windowrulev2 = size 680 120, title:^(Skydive Bar)$
 """
 
 

@@ -32,7 +32,65 @@ CDP_SUPPORTED_INTENTS: frozenset[str] = frozenset({
     "wait_until",
     "read_value",
     "set_input_files",
+    "cdp_extract_table",
+    "cdp_batch_fill",
 })
+
+_EXTRACT_TABLE_JS = r"""(opts) => {
+  const maxRows = Math.max(1, Math.min(2000, opts.maxRows || 200));
+  const selector = (opts.selector || '').trim();
+  const root = selector ? document.querySelector(selector) : (document.querySelector('table, [role="table"], [role="grid"]'));
+  if (!root) return { found: false, headers: [], rows: [], truncated: false };
+
+  const clean = (el) => {
+    if (!el) return '';
+    const pwd = el.querySelector && el.querySelector('input[type="password"]');
+    if (pwd) return '<protected>';
+    const inp = el.querySelector && el.querySelector('input, select, textarea');
+    if (inp) {
+      const t = (inp.getAttribute('type') || '').toLowerCase();
+      if (t === 'password') return '<protected>';
+      if (t === 'checkbox' || t === 'radio') return inp.checked ? 'true' : 'false';
+      return String(inp.value || '').trim();
+    }
+    return String(el.textContent || '').replace(/\s+/g, ' ').trim();
+  };
+
+  let headers = [];
+  const rows = [];
+  let truncated = false;
+
+  if (root.tagName && root.tagName.toLowerCase() === 'table') {
+    const ths = Array.from(root.querySelectorAll('thead th, tr:first-child th'));
+    headers = ths.map(clean);
+    const bodyRows = Array.from(root.querySelectorAll('tbody tr'));
+    const allRows = bodyRows.length ? bodyRows : Array.from(root.querySelectorAll('tr')).slice(headers.length ? 1 : 0);
+    for (const tr of allRows) {
+      if (rows.length >= maxRows) { truncated = true; break; }
+      const cells = Array.from(tr.querySelectorAll('td, th')).map(clean);
+      if (cells.length) rows.push(cells);
+    }
+  } else {
+    const hdrCells = Array.from(root.querySelectorAll('[role="columnheader"]'));
+    headers = hdrCells.map(clean);
+    const roleRows = Array.from(root.querySelectorAll('[role="row"]'));
+    for (const r of roleRows) {
+      const cells = Array.from(r.querySelectorAll('[role="cell"], [role="gridcell"]')).map(clean);
+      if (!cells.length) continue;
+      if (rows.length >= maxRows) { truncated = true; break; }
+      rows.push(cells);
+    }
+  }
+
+  return {
+    found: true,
+    url: window.location.href,
+    headers,
+    rows,
+    row_count: rows.length,
+    truncated,
+  };
+}"""
 
 _ALLOWED_CDP_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss"})
 _ALLOWED_NAV_SCHEMES: frozenset[str] = frozenset({"http", "https", "about"})
@@ -553,6 +611,10 @@ class BrowserCdpAdapter:
             return await self._exec_navigate(page, intent, timeout_ms)
         if kind == "wait_until":
             return await self._exec_wait_until(page, intent, timeout_ms)
+        if kind == "cdp_extract_table":
+            return await self._exec_extract_table(page, intent)
+        if kind == "cdp_batch_fill":
+            return await self._exec_batch_fill(page, intent, timeout_ms)
 
         if kind == "set_input_files":
             raw_files = intent.get("files") if "files" in intent else intent.get("path")
@@ -803,10 +865,305 @@ class BrowserCdpAdapter:
             await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
         except Exception as exc:
             return {"ok": False, "status": "failed", "error": f"navigate_failed:{exc}", "planner_calls": 0, "image_bytes": 0}
+        # Recheck final origin after any redirects (Task 3 security invariant)
+        final_url = str(page.url or "")
+        ok_final, final_err = self.policy.check_domain(final_url)
+        if not ok_final:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": f"redirect_domain_blocked:{final_err}",
+                "evidence": {"policy_denied": True, "final_url": final_url},
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
         return {
             "ok": True,
             "status": "verified",
-            "evidence": {"url": page.url, "title": await page.title()},
+            "evidence": {"url": final_url, "title": await page.title()},
+            "planner_calls": 0,
+            "image_bytes": 0,
+        }
+
+    async def _exec_extract_table(self, page: Any, intent: dict[str, Any]) -> dict[str, Any]:
+        """Extract structured rows from an HTML table or ARIA grid in one CDP call (0 VLM calls)."""
+        t0 = monotonic_ms()
+        ok_dom, dom_err = self.policy.check_domain(str(page.url or ""))
+        if not ok_dom:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": dom_err,
+                "evidence": {"policy_denied": True},
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+        sel = str(intent.get("table_selector") or intent.get("selector") or "").strip()
+        max_rows = int(intent.get("max_rows") or 200)
+        try:
+            raw = await page.evaluate(_EXTRACT_TABLE_JS, {"selector": sel, "maxRows": max_rows})
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error": f"extract_table_failed:{exc}",
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+        if not raw.get("found"):
+            return {
+                "ok": False,
+                "status": "absent",
+                "error": f"table_not_found:{sel or 'default'}",
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+        headers = list(raw.get("headers") or [])
+        rows = list(raw.get("rows") or [])
+        # Optional allowlisted column projection
+        req_cols = intent.get("columns")
+        if isinstance(req_cols, list) and req_cols and headers:
+            col_indices = [i for i, h in enumerate(headers) if h in req_cols]
+            headers = [headers[i] for i in col_indices]
+            rows = [[r[i] if i < len(r) else "" for i in col_indices] for r in rows]
+        records = (
+            [{headers[i]: (r[i] if i < len(r) else "") for i in range(len(headers))} for r in rows]
+            if headers
+            else []
+        )
+        return {
+            "ok": True,
+            "status": "verified",
+            "evidence": {
+                "url": raw.get("url", ""),
+                "headers": headers,
+                "rows": rows,
+                "records": records,
+                "row_count": len(rows),
+                "truncated": bool(raw.get("truncated")),
+                "extract_ms": round(monotonic_ms() - t0, 2),
+            },
+            "planner_calls": 0,
+            "image_bytes": 0,
+        }
+
+    async def _exec_batch_fill(
+        self,
+        page: Any,
+        intent: dict[str, Any],
+        timeout_ms: int,
+    ) -> dict[str, Any]:
+        """Batch-fill multiple verified fields/selects/checkboxes, stopping at the first conflict."""
+        t0 = monotonic_ms()
+        writes = list(intent.get("writes") or [])
+        if not writes:
+            return {
+                "ok": False,
+                "status": "failed",
+                "error": "cdp_batch_fill_requires_writes",
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+        expected_origin = str(intent.get("expected_origin") or "").strip()
+        initial_url = str(page.url or "")
+        ok_dom, dom_err = self.policy.check_domain(initial_url)
+        if not ok_dom:
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": dom_err,
+                "evidence": {"policy_denied": True},
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+        if expected_origin and not initial_url.startswith(expected_origin):
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": f"origin_mismatch:{initial_url}_vs_{expected_origin}",
+                "planner_calls": 0,
+                "image_bytes": 0,
+            }
+
+        results: list[dict[str, Any]] = []
+        completed_prefix = 0
+        for idx, item in enumerate(writes):
+            if not isinstance(item, dict):
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error": f"invalid_write_item:{idx}",
+                    "evidence": {
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            # Re-verify origin on every step so unexpected navigation/redirects abort immediately
+            cur_url = str(page.url or "")
+            if expected_origin and not cur_url.startswith(expected_origin):
+                return {
+                    "ok": False,
+                    "status": "blocked",
+                    "error": f"origin_changed_mid_batch:{cur_url}",
+                    "evidence": {
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            op = str(item.get("op") or item.get("type") or "set_value").strip().lower()
+            loc, lstat, lerr, count = await self._resolve_unique_locator(page, item, kind=op)
+            if loc is None:
+                return {
+                    "ok": False,
+                    "status": lstat,
+                    "error": f"step_{idx}:{lerr}",
+                    "evidence": {
+                        "match_count": count,
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            meta = await self._inspect_element(loc)
+            if meta.get("isProtected") and not bool(item.get("allow_protected", False)):
+                return {
+                    "ok": False,
+                    "status": "protected",
+                    "error": f"step_{idx}:protected_password_field",
+                    "evidence": {
+                        "protected": True,
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            if meta.get("disabled"):
+                return {
+                    "ok": False,
+                    "status": "blocked",
+                    "error": f"step_{idx}:target_disabled",
+                    "evidence": {
+                        "disabled": True,
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            # Actionability check: verify visible & non-intercepted when supported by locator
+            is_vis_fn = getattr(loc, "is_visible", None)
+            if callable(is_vis_fn):
+                vis = await is_vis_fn()
+                if not vis:
+                    return {
+                        "ok": False,
+                        "status": "blocked",
+                        "error": f"step_{idx}:target_not_visible",
+                        "evidence": {
+                            "completed_prefix": completed_prefix,
+                            "failed_index": idx,
+                            "pending_writes": writes[idx:],
+                            "results": results,
+                        },
+                        "planner_calls": 0,
+                        "image_bytes": 0,
+                    }
+
+            # Optional preserve_if_nonempty guard so user edits are never overwritten blindly
+            if bool(item.get("preserve_existing", False)) and op == "set_value":
+                existing_val = await loc.input_value(timeout=timeout_ms)
+                if existing_val and existing_val != str(item.get("expected_previous", "")):
+                    results.append({"index": idx, "status": "preserved_user_edit", "value_len": len(existing_val)})
+                    completed_prefix += 1
+                    continue
+
+            if op == "select_option":
+                opt = item.get("option")
+                opt_idx = item.get("index")
+                if opt_idx is not None:
+                    await loc.select_option(index=int(opt_idx), timeout=timeout_ms)
+                else:
+                    try:
+                        await loc.select_option(value=str(opt), timeout=timeout_ms)
+                    except Exception:
+                        await loc.select_option(label=str(opt), timeout=timeout_ms)
+                readback = await loc.evaluate(
+                    "el => ({ value: String(el.value || ''), index: el.selectedIndex })"
+                )
+                matched = (opt_idx is not None and readback["index"] == int(opt_idx)) or (
+                    opt is not None and str(opt) == readback["value"]
+                )
+            elif op == "ensure_checked":
+                want = bool(item.get("checked", True))
+                if want:
+                    await loc.check(timeout=timeout_ms)
+                else:
+                    await loc.uncheck(timeout=timeout_ms)
+                matched = (await loc.is_checked(timeout=timeout_ms)) == want
+            else:
+                val = str(item.get("value", ""))
+                await loc.fill(val, timeout=timeout_ms)
+                # React/Vue controlled-input dispatch + blur readback
+                await loc.evaluate(
+                    """(el, v) => {
+                      const proto = el.tagName === 'TEXTAREA'
+                        ? window.HTMLTextAreaElement.prototype
+                        : window.HTMLInputElement.prototype;
+                      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                      if (desc && desc.set) desc.set.call(el, v);
+                      else el.value = v;
+                      el.dispatchEvent(new Event('input', { bubbles: true }));
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                      if (typeof el.blur === 'function') el.blur();
+                    }""",
+                    val,
+                )
+                actual = await loc.input_value(timeout=timeout_ms)
+                matched = actual == val
+
+            if not matched:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "error": f"step_{idx}:readback_mismatch",
+                    "evidence": {
+                        "completed_prefix": completed_prefix,
+                        "failed_index": idx,
+                        "pending_writes": writes[idx:],
+                        "results": results,
+                    },
+                    "planner_calls": 0,
+                    "image_bytes": 0,
+                }
+            results.append({"index": idx, "op": op, "status": "verified"})
+            completed_prefix += 1
+
+        return {
+            "ok": True,
+            "status": "verified",
+            "evidence": {
+                "completed_prefix": completed_prefix,
+                "total_writes": len(writes),
+                "pending_writes": [],
+                "results": results,
+                "batch_ms": round(monotonic_ms() - t0, 2),
+            },
             "planner_calls": 0,
             "image_bytes": 0,
         }

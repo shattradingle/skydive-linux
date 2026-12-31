@@ -64,6 +64,192 @@ def frame_change_score(thumb_a: Any, thumb_b: Any) -> float:
     return min(1.0, 0.45 * mae + 0.55 * changed_frac)
 
 
+def compute_change_bbox(
+    prev_rgb: Any,
+    cur_rgb: Any,
+    *,
+    threshold: int = 22,
+    logical_size: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int, int, int] | None, float]:
+    """Compute logical `(x, y, w, h)` dirty bounding box and area fraction between two RGB arrays."""
+    if prev_rgb is None or cur_rgb is None or np is None:
+        return None, 0.0
+    if getattr(prev_rgb, "shape", None) != getattr(cur_rgb, "shape", None):
+        h, w = int(cur_rgb.shape[0]), int(cur_rgb.shape[1])
+        lw, lh = logical_size or (w, h)
+        return (0, 0, int(lw), int(lh)), 1.0
+    diff = np.max(np.abs(cur_rgb.astype(np.int16) - prev_rgb.astype(np.int16)), axis=2) if cur_rgb.ndim == 3 else np.abs(cur_rgb.astype(np.int16) - prev_rgb.astype(np.int16))
+    ys, xs = np.where(diff > int(threshold))
+    if ys.size == 0:
+        return None, 0.0
+    ih, iw = int(cur_rgb.shape[0]), int(cur_rgb.shape[1])
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    area_frac = float((x1 - x0) * (y1 - y0)) / float(max(1, iw * ih))
+    lw, lh = logical_size or (iw, ih)
+    sx = float(lw) / float(max(1, iw))
+    sy = float(lh) / float(max(1, ih))
+    bbox = (
+        int(round(x0 * sx)),
+        int(round(y0 * sy)),
+        max(1, int(round((x1 - x0) * sx))),
+        max(1, int(round((y1 - y0) * sy))),
+    )
+    return bbox, min(1.0, area_frac)
+
+
+def is_region_stable(
+    thumb_a: Any,
+    thumb_b: Any,
+    region_frac: tuple[float, float, float, float],
+    *,
+    threshold: float = 0.02,
+) -> bool:
+    """Check visual stability strictly inside normalized `(x0, y0, x1, y1)` so unrelated spinners don't block."""
+    if thumb_a is None or thumb_b is None or np is None:
+        return True
+    if thumb_a.shape != thumb_b.shape:
+        return False
+    h, w = int(thumb_a.shape[0]), int(thumb_a.shape[1])
+    rx0 = max(0, min(w - 1, int(round(region_frac[0] * w))))
+    ry0 = max(0, min(h - 1, int(round(region_frac[1] * h))))
+    rx1 = max(rx0 + 1, min(w, int(round(region_frac[2] * w))))
+    ry1 = max(ry0 + 1, min(h, int(round(region_frac[3] * h))))
+    return frame_change_score(thumb_a[ry0:ry1, rx0:rx1], thumb_b[ry0:ry1, rx0:rx1]) < float(threshold)
+
+
+def extract_dirty_crop(
+    jpeg_bytes: bytes,
+    dirty_bbox: tuple[int, int, int, int],
+    *,
+    src_size: tuple[int, int],
+    pad_px: int = 16,
+    quality: int = 85,
+) -> bytes:
+    """Extract a crisp high-res JPEG crop around a logical dirty rectangle (`<35%` screen area)."""
+    if not jpeg_bytes or Image is None:
+        return b""
+    src_w, src_h = max(1, int(src_size[0])), max(1, int(src_size[1]))
+    with Image.open(io.BytesIO(jpeg_bytes)) as im:
+        rgb = im.convert("RGB")
+    iw, ih = rgb.size
+    sx = iw / float(src_w)
+    sy = ih / float(src_h)
+    bx, by, bw, bh = dirty_bbox
+    x0 = max(0, int(round(bx * sx)) - pad_px)
+    y0 = max(0, int(round(by * sy)) - pad_px)
+    x1 = min(iw, int(round((bx + bw) * sx)) + pad_px)
+    y1 = min(ih, int(round((by + bh) * sy)) + pad_px)
+    if x1 <= x0 or y1 <= y0:
+        return b""
+    crop = rgb.crop((x0, y0, x1, y1))
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=int(quality))
+    return buf.getvalue()
+
+
+class SeatCaptureHub:
+    """Single capture owner per seat feeding VisualEventStream + subscribers without pausing during actions (Task 7)."""
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        stream: VisualEventStream | None = None,
+        max_buffer: int = 16,
+        dirty_crop_area_ceiling: float = 0.35,
+    ) -> None:
+        self.client = client
+        self.stream = stream or VisualEventStream(client)
+        self.max_buffer = max(4, int(max_buffer))
+        self.dirty_crop_area_ceiling = float(dirty_crop_area_ceiling)
+        self.frames: deque[dict[str, Any]] = deque(maxlen=self.max_buffer)
+        self._subscribers: list[Any] = []
+        self._seq: int = 1
+        self._last_hash: str = ""
+        self._last_geometry_seq: int = int(getattr(client, "geometry_seq", 1) or 1)
+        self._last_rgb: Any = None
+
+    def subscribe(self, fn: Any) -> None:
+        if fn not in self._subscribers:
+            self._subscribers.append(fn)
+
+    def unsubscribe(self, fn: Any) -> None:
+        if fn in self._subscribers:
+            self._subscribers.remove(fn)
+
+    async def poll_once(self, *, quality: int = 75) -> dict[str, Any]:
+        """Perform one owned capture (preferring CAP_DIFF), computing dirty rect & optional hi-res crop."""
+        fid = self._seq
+        self._seq += 1
+        now_ms = monotonic_ms()
+        cap_diff = getattr(self.client, "capture_diff", None)
+        if callable(cap_diff) and self._last_hash:
+            frame = await cap_diff(fid, 1, quality=quality, prev_hash=self._last_hash)
+        else:
+            frame = await self.client.capture(fid, 1, scale=1.0, quality=quality, overlay_cursor=False)
+
+        jpeg = getattr(frame, "jpeg_bytes", b"") or b""
+        fhash = str(getattr(frame, "frame_hash", "") or "")
+        geom_seq = int(getattr(frame, "geometry_seq", self._last_geometry_seq) or self._last_geometry_seq)
+        need_full_refresh = geom_seq != self._last_geometry_seq or bool(getattr(frame, "full_frame", False))
+        self._last_geometry_seq = geom_seq
+        if fhash:
+            self._last_hash = fhash
+
+        src_w = int(getattr(frame, "src_width", 0) or getattr(frame, "width", 1280) or 1280)
+        src_h = int(getattr(frame, "src_height", 0) or getattr(frame, "height", 720) or 720)
+        dirty_bbox = getattr(frame, "logical_diff_bbox", None) or getattr(frame, "diff_bbox", None)
+        area_frac = 1.0 if need_full_refresh else 0.0
+
+        if jpeg and np is not None and Image is not None:
+            try:
+                with Image.open(io.BytesIO(jpeg)) as im:
+                    cur_rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                if dirty_bbox is None and self._last_rgb is not None:
+                    dirty_bbox, area_frac = compute_change_bbox(
+                        self._last_rgb,
+                        cur_rgb,
+                        logical_size=(src_w, src_h),
+                    )
+                elif dirty_bbox is not None:
+                    area_frac = float(dirty_bbox[2] * dirty_bbox[3]) / float(max(1, src_w * src_h))
+                self._last_rgb = cur_rgb
+            except Exception:
+                pass
+
+        dirty_crop = b""
+        if (
+            jpeg
+            and dirty_bbox is not None
+            and not need_full_refresh
+            and 0.0 < area_frac <= self.dirty_crop_area_ceiling
+        ):
+            dirty_crop = extract_dirty_crop(jpeg, dirty_bbox, src_size=(src_w, src_h))
+
+        if jpeg:
+            self.stream.push_frame(jpeg, mono_ms=now_ms, frame_hash=fhash)
+
+        packet: dict[str, Any] = {
+            "frame_id": fid,
+            "mono_ms": now_ms,
+            "frame_hash": fhash,
+            "geometry_seq": geom_seq,
+            "full_refresh": need_full_refresh,
+            "changed": bool(getattr(frame, "changed", bool(jpeg))),
+            "dirty_bbox": dirty_bbox,
+            "dirty_area_frac": round(area_frac, 4),
+            "jpeg_bytes": jpeg,
+            "dirty_crop_bytes": dirty_crop,
+        }
+        self.frames.append(packet)
+        for sub in list(self._subscribers):
+            res = sub(packet)
+            if asyncio.iscoroutine(res):
+                await res
+        return packet
+
+
 def compose_keyframe_strip(
     keyframes: list[VisualKeyframe],
     *,

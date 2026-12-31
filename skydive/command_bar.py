@@ -72,13 +72,15 @@ class ArmedReviewState:
 def run_command_bar(
     *,
     default_mode: str = "live",
+    profile: str = "desktop",
     window_target: str = "",
     planner_url: str = "",
     planner_model: str = "",
     planner_api_key: str = "",
     use_overlay: bool = True,
+    whisper_url: str = "",
 ) -> None:
-    """Launch a dark-glass floating Wayland text-command & mid-flight steering bar (no mic required)."""
+    """Launch a floating Wayland text-command, PTT voice & mid-flight steering bar."""
     # Prevent GDK_SCALE=2 on HiDPI/Omarchy Hyprland setups from double-scaling the bar (OpenSky #984)
     os.environ.setdefault("GDK_SCALE", "1")
     os.environ.setdefault("GDK_DPI_SCALE", "1")
@@ -90,9 +92,12 @@ def run_command_bar(
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
 
+    from .desktop_app import LocalWhisperPTT, format_receipt_status
+
     loop = asyncio.new_event_loop()
     client = NativeWaylandClient()
     overlay = OverlayClient() if use_overlay else None
+    ptt = LocalWhisperPTT(whisper_url or None)
     planner = ChunkPlanner(
         client,
         overlay=overlay,
@@ -100,6 +105,8 @@ def run_command_bar(
         planner_url=planner_url or None,
         planner_api_key=planner_api_key or None,
         planner_model=planner_model or None,
+        profile="realtime" if profile == "realtime" else "desktop",
+        realtime=(profile == "realtime"),
     )
     state: dict[str, Any] = {"running": False, "last_esc": 0.0, "ready": False}
     review_state = ArmedReviewState(arm_delay_ms=300.0)
@@ -154,9 +161,11 @@ def run_command_bar(
     )
 
     win = Gtk.Window(title="Skydive Bar")
+    win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
     win.set_decorated(False)
     win.set_keep_above(True)
-    win.set_default_size(720, 96)
+    win.set_default_size(680, 108)
+    win.set_size_request(520, 96)
     win.set_resizable(False)
 
     vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -173,14 +182,20 @@ def run_command_bar(
     entry.set_hexpand(True)
 
     mode_combo = Gtk.ComboBoxText()
-    for m_id, m_lbl in (("live", "Live"), ("dry_run", "Dry-Run"), ("guide", "Guide")):
+    for m_id, m_lbl in (("live", "Do it"), ("guide", "Show me"), ("dry_run", "Preview")):
         mode_combo.append(m_id, m_lbl)
     mode_combo.set_active_id(default_mode if default_mode in ("live", "dry_run", "guide") else "live")
+
+    ptt_btn = Gtk.Button(label="Voice" if ptt.is_available() else "No mic")
+    ptt_btn.set_sensitive(ptt.is_available())
+    ptt_btn.set_tooltip_text(
+        f"Local Whisper PTT ({ptt.base_url})" if ptt.is_available() else "Local Whisper (127.0.0.1:8093) offline — typing active"
+    )
 
     stop_btn = Gtk.Button(label="Stop")
     stop_btn.get_style_context().add_class("stop-btn")
 
-    status_lbl = Gtk.Label(label="Ready · Enter to run (or steer mid-flight) · Esc×2 abort")
+    status_lbl = Gtk.Label(label="Ready · Ctrl+Space toggle · Enter to run or steer mid-flight")
     status_lbl.get_style_context().add_class("status-lbl")
     status_lbl.set_xalign(0.0)
 
@@ -201,6 +216,7 @@ def run_command_bar(
 
     row.pack_start(entry, True, True, 0)
     row.pack_start(mode_combo, False, False, 0)
+    row.pack_start(ptt_btn, False, False, 0)
     row.pack_start(stop_btn, False, False, 0)
     vbox.pack_start(row, False, False, 0)
     vbox.pack_start(review_strip, False, False, 0)
@@ -253,11 +269,16 @@ def run_command_bar(
                 res = await planner.execute(text, mode=mode, region=reg)
                 if res.status == "blocked_safety" and res.review_prompt:
                     GLib.idle_add(_show_review_strip, text, mode, res.review_prompt)
+                badge = format_receipt_status({
+                    "status": res.status,
+                    "verified": res.status == "verified",
+                    "error": res.error,
+                })
                 summary = (
-                    f"{res.status} ({res.route}, {res.total_ms:.0f} ms, {res.clicks_executed} clicks) — "
+                    f"[{badge['badge']}] {res.status} ({res.route}, {res.total_ms:.0f} ms, {res.clicks_executed} clicks) — "
                     f"{res.reply or res.error}"
                 )
-                GLib.idle_add(_set_status, summary[:110])
+                GLib.idle_add(_set_status, summary[:116])
             except Exception as exc:
                 GLib.idle_add(_set_status, f"Error: {exc}")
             finally:
@@ -314,16 +335,21 @@ def run_command_bar(
         _run_instruction(text, mode)
 
     def _on_key(_w: Any, ev: Any) -> bool:
+        # Defect 5 fix: NEVER hijack Esc when idle unless explicitly double-tapped to dismiss a focused bar
         if ev.keyval == Gdk.KEY_Escape:
-            now = time.monotonic()
-            if state["running"] or (now - state["last_esc"]) < 0.65:
+            if state["running"]:
                 _do_abort()
-                if not state["running"]:
-                    Gtk.main_quit()
-            else:
-                state["last_esc"] = now
-                GLib.idle_add(_set_status, "Press Esc again to close (or abort)")
-            return True
+                return True
+            if review_state.active:
+                _on_deny()
+                return True
+            now = time.monotonic()
+            if (now - state["last_esc"]) < 0.55:
+                Gtk.main_quit()
+                return True
+            state["last_esc"] = now
+            GLib.idle_add(_set_status, "Idle · Press Esc again to hide bar")
+            return False
         return False
 
     def _on_destroy(*_args: Any) -> None:

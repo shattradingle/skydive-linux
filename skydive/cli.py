@@ -819,6 +819,13 @@ def build_parser() -> argparse.ArgumentParser:
     bc_p = sub.add_parser("bench-compare", help="Benchmark Core Kernel token savings, warm BYOS turns, and local grounder latency")
     bc_p.add_argument("--providers", default="codex,agy,opencode", help="Comma-separated BYOS providers to probe/bench")
     bc_p.add_argument("--live", action="store_true", help="Run live warm Turn 1 + Turn 2 latency measurements against installed CLIs")
+
+    desk_p = sub.add_parser("desktop", help="Unified Seatbox/Skydive Door 1 desktop overlay, offline demo & model setup")
+    desk_p.add_argument("--offline-demo", action="store_true", help="Run the zero-account verified offline draft exercise")
+    desk_p.add_argument("--show-models", action="store_true", help="Print honest model-tier & connection options as JSON")
+    desk_p.add_argument("--export-html", default="", help="Write the ui-craft unified desktop cockpit HTML preview to PATH")
+    desk_p.add_argument("--profile", choices=["desktop", "realtime"], default="desktop")
+    desk_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
     return p
 
 
@@ -878,6 +885,7 @@ def main(argv: list[str] | None = None) -> None:
 
         run_command_bar(
             default_mode=args.mode,
+            profile=getattr(args, "profile", "desktop"),
             window_target=args.window,
             planner_url=args.api_base,
             planner_model=args.model,
@@ -911,6 +919,37 @@ def main(argv: list[str] | None = None) -> None:
             print(HYPR_BINDS_SNIPPET.rstrip())
     elif args.cmd == "bench-compare":
         asyncio.run(cmd_bench_compare(args))
+    elif args.cmd == "desktop":
+        from dataclasses import asdict
+        from pathlib import Path
+
+        from .desktop_app import (
+            LocalWhisperPTT,
+            probe_model_connections,
+            render_desktop_cockpit_html,
+            run_try_offline_demo,
+        )
+
+        if args.offline_demo:
+            receipt = run_try_offline_demo()
+            print(json.dumps(receipt.to_dict(), indent=2))
+            if not receipt.ok:
+                raise SystemExit(1)
+        elif args.show_models:
+            opts = [asdict(o) for o in probe_model_connections()]
+            print(json.dumps({"options": opts, "whisper_ptt_ready": LocalWhisperPTT().is_available()}, indent=2))
+        elif args.export_html:
+            out_p = Path(args.export_html)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                render_desktop_cockpit_html(whisper_ready=LocalWhisperPTT().is_available()),
+                encoding="utf-8",
+            )
+            print(json.dumps({"ok": True, "path": str(out_p)}, indent=2))
+        else:
+            from .command_bar import run_command_bar
+
+            run_command_bar(default_mode=args.mode, profile=args.profile)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ SUPPORTED_ACTION_TYPES: frozenset[str] = frozenset({
     "set_value", "activate", "ensure_checked", "wait_until",
     "select_option", "set_numeric", "grab_focus", "navigate", "read_value", "locate",
     "set_input_files", "terminal_run", "scroll_until",
+    "cdp_extract_table", "cdp_batch_fill",
 })
 
 VALID_VFS_OPS: frozenset[str] = frozenset({"list", "read", "write", "append", "search", "patch"})
@@ -85,6 +86,10 @@ def _validate_kind_fields(kind: str, cmd: dict[str, Any]) -> tuple[bool, str]:
         return validate_predicate_spec(exp, cmd)
     if kind == "navigate" and (not isinstance(cmd.get("url"), str) or not cmd["url"].strip()):
         return False, "navigate requires non-empty string 'url'"
+    if kind == "cdp_batch_fill":
+        writes = cmd.get("writes")
+        if not isinstance(writes, list) or not writes:
+            return False, "cdp_batch_fill requires non-empty list 'writes'"
     return True, ""
 
 
