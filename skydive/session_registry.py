@@ -22,13 +22,41 @@ class SessionRegistry:
         self.seat_manager = seat_manager or SeatManager()
         self._runtimes: dict[str, SkydiveRuntime] = {"host": default_runtime}
         self._last_hashes: dict[str, str] = {"host": ""}
+        # Distinct runtime handle binding `(runtime_dir, wayland_display)` per seat so two seats
+        # sharing the same socket basename (e.g. `wayland-1`) in different dirs never collide.
+        self._seat_bindings: dict[str, tuple[str, str]] = {}
 
-    def get(self, seat_id: str | None = None) -> SkydiveRuntime:
-        key = (seat_id or "").strip() or "host"
+    def get(
+        self,
+        seat_id: str | None = None,
+        *,
+        allow_host_default: bool = True,
+        expected_runtime_dir: str | None = None,
+        expected_wayland_display: str | None = None,
+    ) -> SkydiveRuntime:
+        raw = (seat_id or "").strip()
+        if not raw:
+            if not allow_host_default:
+                raise KeyError("seat_binding_required:missing_seat_id")
+            key = "host"
+        else:
+            key = raw
         rt = self._runtimes.get(key)
         if rt is None:
             raise KeyError(f"seat_not_found:{key}")
+        if key != "host":
+            binding = self._seat_bindings.get(key)
+            seat = getattr(rt, "seat", None)
+            if seat is not None and not seat.is_healthy():
+                raise KeyError(f"seat_expired:{key}")
+            if expected_runtime_dir is not None and binding is not None and binding[0] != str(expected_runtime_dir):
+                raise KeyError(f"seat_binding_mismatch:{key}:runtime_dir")
+            if expected_wayland_display is not None and binding is not None and binding[1] != str(expected_wayland_display):
+                raise KeyError(f"seat_binding_mismatch:{key}:wayland_display")
         return rt
+
+    def seat_binding(self, seat_id: str) -> tuple[str, str] | None:
+        return self._seat_bindings.get((seat_id or "").strip())
 
     def get_last_hash(self, seat_id: str | None = None) -> str:
         key = (seat_id or "").strip() or "host"
@@ -55,6 +83,7 @@ class SessionRegistry:
             return {"ok": False, "status": "unavailable", "error": f"seat_runtime_start_failed:{exc}"}
         self._runtimes[seat_id] = rt
         self._last_hashes[seat_id] = ""
+        self._seat_bindings[seat_id] = (str(handle.runtime_dir), str(handle.wayland_display))
         return {"ok": True, "status": "ready", "seat": handle.to_dict()}
 
     def list_seats(self) -> list[dict[str, Any]]:
@@ -75,6 +104,7 @@ class SessionRegistry:
             return {"ok": False, "status": "blocked", "error": "cannot_close_host_seat"}
         rt = self._runtimes.pop(key, None)
         self._last_hashes.pop(key, None)
+        self._seat_bindings.pop(key, None)
         if rt is None:
             return {"ok": False, "status": "absent", "error": f"seat_not_found:{key}"}
         try:

@@ -170,8 +170,6 @@ async def test_speech_loop_temporarily_tightens_partial_interval():
 
 
 async def test_hold_and_track_voice_switched_releases_and_tracks():
-    from PIL import ImageFont
-
     def _card_frame(cx: int) -> SimpleNamespace:
         im = Image.new("RGB", (640, 400), (20, 26, 38))
         dr = ImageDraw.Draw(im)

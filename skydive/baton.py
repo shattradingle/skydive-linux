@@ -57,7 +57,8 @@ class BatonController:
                 "error": f"invalid_baton_reason:{reason!r}; expected one of {sorted(BATON_REASONS)}",
             }
 
-        released = await self._rt.executor.release_all()
+        # Latch HUMAN_HOLD and advance the frame fence BEFORE awaiting release_all() so no
+        # concurrent action can slip through while IPC release is in flight or fails.
         new_gen = self._rt.fence.advance()
         self.state = BatonState.HUMAN_HOLD
         self.hold_reason = clean_reason
@@ -66,8 +67,15 @@ class BatonController:
         self.hold_generation = new_gen
         self.handoff_count += 1
 
+        release_error = ""
+        try:
+            released = await self._rt.executor.release_all()
+        except Exception as exc:
+            released = {"ok": False, "error": str(exc)}
+            release_error = f"{type(exc).__name__}:{exc}"
+
         seat = getattr(self._rt, "seat", None)
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "status": "blocked",
             "state": self.state.value,
@@ -80,6 +88,9 @@ class BatonController:
             "cdp_port": getattr(seat, "cdp_port", None) if seat is not None else None,
             "resume_requires": "fresh_observation_id",
         }
+        if release_error:
+            out["release_error"] = release_error
+        return out
 
     def resume_agent(self, observation_id: str) -> dict[str, Any]:
         if not observation_id:

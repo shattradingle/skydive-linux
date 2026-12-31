@@ -213,8 +213,18 @@ class LiveOmniConfig:
     max_reconnects: int = 2
     reconnect_backoff_s: float = 0.5
     response_modalities: tuple[str, ...] | None = None
+    profile: Literal["desktop", "realtime"] | None = None
     prompt_profile: Literal["auto", "desktop", "realtime-bench"] = "auto"
+    capabilities: tuple[str, ...] = ("screen", "audio", "input")
     extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def resolved_profile(self) -> Literal["desktop", "realtime"]:
+        if self.profile in ("desktop", "realtime"):
+            return self.profile
+        if self.prompt_profile == "desktop":
+            return "desktop"
+        return "realtime"
 
     def _secret_values(self) -> tuple[str, ...]:
         vals: list[str] = []
@@ -328,19 +338,28 @@ _InboundEvent = (
 )
 
 
-def live_tool_declarations() -> list[dict[str, Any]]:
+def live_tool_declarations(profile: Literal["desktop", "realtime"] = "realtime") -> list[dict[str, Any]]:
     """Return general-purpose Live tool JSON schemas shared by Gemini Live and OpenAI Realtime."""
+    if profile == "desktop":
+        act_desc = (
+            "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
+            "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
+            "any running action and releases held inputs in <50 ms. Prefer verified shortcuts, visible "
+            "labels, and batched clicks/fills over single repeated calls."
+        )
+    else:
+        act_desc = (
+            "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
+            "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
+            "any running action and releases held inputs in <50 ms. Prefer matching 60-FPS local "
+            "controllers (watch_and_track, match_silhouettes, solve_schedule_grid, match_color_row, "
+            "bridge_gaps, sort_topview, select_by_speech, speech_loop, watch_cue_bars, rhythm_lanes, "
+            "audio_trigger, hold_and_track) over repeated manual click/drag/hotkey calls."
+        )
     return [
         {
             "name": "act",
-            "description": (
-                "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
-                "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
-                "any running action and releases held inputs in <50 ms. Prefer matching 60-FPS local "
-                "controllers (watch_and_track, match_silhouettes, solve_schedule_grid, match_color_row, "
-                "bridge_gaps, sort_topview, select_by_speech, speech_loop, watch_cue_bars, rhythm_lanes, "
-                "audio_trigger, hold_and_track) over repeated manual click/drag/hotkey calls."
-            ),
+            "description": act_desc,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -993,7 +1012,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         else:
             modalities = ["TEXT"]
         decls: list[dict[str, Any]] = []
-        for decl in live_tool_declarations():
+        for decl in live_tool_declarations(profile=config.resolved_profile):
             d = dict(decl)
             if d.get("name") == "act":
                 d["behavior"] = "NON_BLOCKING"
@@ -1322,7 +1341,7 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
                 "description": decl["description"],
                 "parameters": decl["parameters"],
             }
-            for decl in live_tool_declarations()
+            for decl in live_tool_declarations(profile=config.resolved_profile)
         ]
         msgs: list[dict[str, Any]] = [
             {
@@ -2153,9 +2172,10 @@ class LiveOmniSession:
                                     if has_autonomous
                                     else ""
                                 )
+                                is_realtime_profile = self.config.resolved_profile == "realtime"
                                 # Reorder [autonomous_controller, click] -> [click, autonomous_controller] so a
                                 # bundled Start click never sits behind a 300s continuous controller.
-                                if has_autonomous and self._tool_calls <= 3 and step_kinds and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS:
+                                if is_realtime_profile and has_autonomous and self._tool_calls <= 3 and step_kinds and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS:
                                     late_clicks = [s for s in parsed_steps if s.kind == "click"]
                                     if late_clicks:
                                         parsed_steps = late_clicks + [s for s in parsed_steps if s.kind != "click"]
@@ -2163,7 +2183,8 @@ class LiveOmniSession:
                                 # If Start was already clicked on an earlier turn, drop the redundant leading Start
                                 # click so a bundled [click Start, <autonomous_controller>] never aborts with not_found.
                                 if (
-                                    has_autonomous
+                                    is_realtime_profile
+                                    and has_autonomous
                                     and len(parsed_steps) >= 2
                                     and parsed_steps[0].kind == "click"
                                     and "start" in str(getattr(parsed_steps[0], "target", "") or "").strip().lower()
@@ -2264,10 +2285,12 @@ class LiveOmniSession:
                                             "\"release_on\": \"show everything|let go\", \"track_timeout_ms\": 300000}]."
                                         ),
                                     }
-                                elif mismatch_note := _controller_goal_mismatch(
-                                    step_kinds,
-                                    str(getattr(self.actor, "_active_goal", "") or ""),
-                                    used_speech_loop=self._speech_loop_attempted,
+                                elif is_realtime_profile and (
+                                    mismatch_note := _controller_goal_mismatch(
+                                        step_kinds,
+                                        str(getattr(self.actor, "_active_goal", "") or ""),
+                                        used_speech_loop=self._speech_loop_attempted,
+                                    )
                                 ):
                                     latency_ms = round(monotonic_ms() - t0, 3)
                                     response = {
@@ -2278,7 +2301,8 @@ class LiveOmniSession:
                                         "note": mismatch_note,
                                     }
                                 elif (
-                                    has_autonomous
+                                    is_realtime_profile
+                                    and has_autonomous
                                     and step_kinds
                                     and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS
                                     and self._tool_calls <= 3
@@ -2297,7 +2321,8 @@ class LiveOmniSession:
                                         ),
                                     }
                                 elif (
-                                    not has_reactive
+                                    is_realtime_profile
+                                    and not has_reactive
                                     and not has_autonomous
                                     and step_kinds
                                     and "solve_schedule_grid" not in step_kinds
@@ -2958,7 +2983,8 @@ class LiveOmniSession:
                         return
 
                 if (
-                    self.config.protocol == "gemini_live"
+                    self.config.resolved_profile == "realtime"
+                    and self.config.protocol == "gemini_live"
                     and not motor_running
                     and not self._done
                     and self._tool_calls >= 1
@@ -3001,7 +3027,8 @@ class LiveOmniSession:
                         return
 
                 if (
-                    self.config.protocol == "gemini_live"
+                    self.config.resolved_profile == "realtime"
+                    and self.config.protocol == "gemini_live"
                     and not motor_running
                     and not self._done
                     and self._tool_calls >= 1
@@ -3167,7 +3194,7 @@ class LiveOmniSession:
         deadline_s = t_start + max(0.0, duration_limit)
         if system_instruction is not None:
             sys_prompt = system_instruction
-        elif self.config.prompt_profile == "desktop":
+        elif self.config.resolved_profile == "desktop":
             from .prompt_registry import build_desktop_system_prompt
 
             sys_prompt, _ = build_desktop_system_prompt(goal=goal, profile="desktop")
@@ -3483,6 +3510,9 @@ class LiveOmniSession:
             memory=dict(self._memory),
             visual_memory_keys=self.visual_memory.keys(),
             telemetry={
+                "profile": self.config.resolved_profile,
+                "transport": self.config.protocol,
+                "capabilities": list(self.config.capabilities),
                 "audio_chunks_dropped": self._audio_chunks_dropped,
                 "recall_sheets_sent": self._recall_sheets_sent,
                 "motor_state": self.motor.active_state(),

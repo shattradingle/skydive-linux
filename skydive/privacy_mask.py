@@ -9,8 +9,35 @@ Fast-path invariant:
 from __future__ import annotations
 
 import io
+import re
 from collections.abc import Iterable
 from typing import Any
+
+
+class PrivacyRedactionError(RuntimeError):
+    """Raised when required privacy redaction cannot be guaranteed (fail-closed)."""
+
+
+_SENSITIVE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"([?&](?:api_?key|key|token|access_token|secret|password|passwd)=)[^&#\s]+", re.IGNORECASE), r"\1REDACTED"),
+    (re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE), r"\1REDACTED"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-REDACTED"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"), "AIzaREDACTED"),
+)
+
+
+def redact_sensitive_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+    """Scrub tokens, API keys, and query secrets from URLs, OCR, AX, clipboard, and typed-text logs."""
+    out = str(text or "")
+    if not out:
+        return out
+    for pat, repl in _SENSITIVE_TEXT_PATTERNS:
+        out = pat.sub(repl, out)
+    for sec in extra_secrets:
+        s = str(sec or "")
+        if len(s) >= 4:
+            out = out.replace(s, "***")
+    return out
 
 try:
     from PIL import Image, ImageDraw
@@ -149,20 +176,32 @@ def mask_jpeg_regions(
     crop_bbox: tuple[int, int, int, int] | None = None,
     quality: int = 82,
     pad_px: int = 2,
+    fail_closed: bool = False,
 ) -> tuple[bytes, int]:
     """Paint solid black (0, 0, 0) boxes over protected rects on outbound JPEG bytes.
 
     Returns (possibly_masked_jpeg_bytes, masked_rect_count).
     Zero decode/encode overhead when `rects` is empty.
+    When `fail_closed=True` and non-empty `rects` cannot be masked (e.g. PIL unavailable
+    or corrupt JPEG), raises `PrivacyRedactionError` instead of leaking unmasked bytes.
     """
-    if not rects or not jpeg_bytes or Image is None or ImageDraw is None:
+    if not rects or not jpeg_bytes:
+        return jpeg_bytes, 0
+    if Image is None or ImageDraw is None:
+        if fail_closed:
+            raise PrivacyRedactionError("pillow_unavailable_cannot_mask_protected_regions")
         return jpeg_bytes, 0
 
     src_w = max(1, int(src_size[0]))
     src_h = max(1, int(src_size[1]))
 
-    with Image.open(io.BytesIO(jpeg_bytes)) as im:
-        rgb = im.convert("RGB")
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+    except Exception as exc:
+        if fail_closed:
+            raise PrivacyRedactionError(f"jpeg_decode_failed_during_mask:{type(exc).__name__}") from exc
+        return jpeg_bytes, 0
     iw, ih = rgb.size
 
     if crop_bbox is not None:

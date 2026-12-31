@@ -181,6 +181,49 @@ def _probe_control_socket() -> dict[str, Any]:
         return {"error": str(exc)}
 
 
+def _probe_audio(timeout_s: float = 0.25) -> dict[str, Any]:
+    whisper_url = (os.environ.get("SKYDIVE_WHISPER_URL") or "http://127.0.0.1:8093").strip()
+    whisper_reachable = False
+    error = ""
+    try:
+        parsed = urlparse(whisper_url if "://" in whisper_url else f"http://{whisper_url}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8093
+        with socket.create_connection((host, port), timeout=timeout_s):
+            whisper_reachable = True
+    except OSError as exc:
+        error = str(exc)
+    pw_record = shutil.which("pw-record") or ""
+    parec = shutil.which("parec") or ""
+    return {
+        "whisper_endpoint": whisper_url,
+        "whisper_reachable": whisper_reachable,
+        "mic_capture_tool": pw_record or parec,
+        "ptt_ready": bool(whisper_reachable and (pw_record or parec)),
+        "error": "" if whisper_reachable else error,
+    }
+
+
+def _probe_model_readiness(pointing_info: dict[str, Any], warm_providers: dict[str, Any]) -> dict[str, Any]:
+    cli_ready = [
+        name for name, st in (warm_providers or {}).items()
+        if isinstance(st, dict) and st.get("installed")
+    ]
+    has_api_key = bool(
+        os.environ.get("SKYDIVE_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+    )
+    return {
+        "local_grounder_reachable": bool(pointing_info.get("reachable")),
+        "local_cli_providers": cli_ready,
+        "api_key_configured": has_api_key,
+        "offline_demo_available": True,
+        "any_model_ready": bool(cli_ready or has_api_key or pointing_info.get("reachable")),
+    }
+
+
 async def run_doctor() -> dict[str, Any]:
     wl_bin, wl_source = find_wl_binary()
     atspi_info = _probe_atspi()
@@ -188,6 +231,10 @@ async def run_doctor() -> dict[str, Any]:
     cdp_info = _probe_browser_cdp()
     track_info = _probe_tracking()
     pointing_info = _probe_pointing(timeout_s=0.25)
+    audio_info = _probe_audio(timeout_s=0.25)
+    warm_info = _probe_warm_providers_safe()
+    model_info = _probe_model_readiness(pointing_info, warm_info)
+    private_ready = bool(wl_bin.exists() and seat_info.get("available"))
 
     report: dict[str, Any] = {
         "binary": {
@@ -199,10 +246,23 @@ async def run_doctor() -> dict[str, Any]:
         "wayland": {"ok": False},
         "hyprland_ipc": {"available": False},
         "isolated_seat": seat_info,
+        "private_desktop": {
+            "ready": private_ready,
+            "requires": [] if private_ready else (
+                (["binary"] if not wl_bin.exists() else [])
+                + (["sway_and_dbus"] if not seat_info.get("available") else [])
+            ),
+        },
+        "host_display": {
+            "wayland_display": os.environ.get("WAYLAND_DISPLAY", ""),
+            "ready": False,
+        },
         "browser_cdp": cdp_info,
         "atspi": atspi_info,
         "tracking": track_info,
         "pointing": pointing_info,
+        "audio": audio_info,
+        "model": model_info,
         "clipboard": {
             "wl_copy": bool(shutil.which("wl-copy")),
             "wl_paste": bool(shutil.which("wl-paste")),
@@ -214,7 +274,7 @@ async def run_doctor() -> dict[str, Any]:
             "tracking_cv2": track_info["cv2"],
             "pillow": track_info["pillow"],
         },
-        "warm_providers": _probe_warm_providers_safe(),
+        "warm_providers": warm_info,
         "control_socket": _probe_control_socket(),
     }
 
@@ -245,10 +305,19 @@ async def run_doctor() -> dict[str, Any]:
     wl = report["wayland"]
     has_cap = bool(wl.get("ok") and wl.get("has_screencopy"))
     has_input = bool(wl.get("ok") and wl.get("has_pointer") and wl.get("has_keyboard"))
-    mode = "full_control" if (has_cap and has_input) else ("read_only" if has_cap else "unavailable")
+    report["host_display"]["ready"] = bool(has_cap and has_input)
+    if has_cap and has_input:
+        mode = "full_control"
+    elif has_cap:
+        mode = "read_only"
+    elif private_ready:
+        mode = "private_seat_ready"
+    else:
+        mode = "unavailable"
     report["degraded"] = _collect_degraded(report)
     report["mode"] = mode
-    report["ok"] = mode == "full_control"
+    report["private_ready"] = private_ready
+    report["ok"] = mode in ("full_control", "private_seat_ready")
     if not report["ok"] and "error" not in report:
         report["error"] = str(wl.get("error") or f"mode_{mode}")
     return report

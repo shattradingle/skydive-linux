@@ -29,6 +29,7 @@ Step kinds:
 
 Rules:
 - Use exact short visible labels for text controls, or "@xy:X,Y" (0..1000 coords) for unlabeled icons/canvas items.
+- Prefer a verified app shortcut or command palette (Ctrl+K, Ctrl+Shift+P, /) when focus and context support it.
 - Only act on elements currently visible; scroll first if off-screen.
 - Batch consecutive clicks into click_many and form fields into fill_many.
 - Never click page/app header chrome (Sound, Exit, Records, Help) unless explicitly asked.

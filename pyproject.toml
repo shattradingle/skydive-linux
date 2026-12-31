@@ -38,7 +38,7 @@ tracking-cv2 = ["opencv-python-headless", "numpy"]
 bench = ["pillow"]
 browser = ["playwright"]
 live = ["websockets>=14"]
-all = ["numpy", "pillow", "playwright", "websockets>=14"]
+all = ["numpy", "opencv-python-headless", "pillow", "playwright", "websockets>=14"]
 
 [tool.ruff]
 target-version = "py311"

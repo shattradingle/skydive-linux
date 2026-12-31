@@ -546,6 +546,7 @@ async def cmd_do(args: argparse.Namespace) -> None:
                     model=args.model or "",
                     api_key=api_key,
                     max_duration_s=max_duration_s,
+                    profile=getattr(args, "profile", "desktop"),
                 )
                 session = LiveOmniSession(actor, cfg, region=reg)
                 try:
@@ -563,7 +564,9 @@ async def cmd_do(args: argparse.Namespace) -> None:
             print(json.dumps({
                 "ok": live_res.ok,
                 "status": "completed" if live_res.ok else live_res.stop_reason,
+                "profile": live_res.telemetry.get("profile", getattr(args, "profile", "desktop")),
                 "transport": transport,
+                "capabilities": live_res.telemetry.get("capabilities", ["screen", "audio", "input"]),
                 "protocol": live_res.protocol,
                 "model": live_res.model,
                 "done": live_res.done,
@@ -601,6 +604,8 @@ async def cmd_do(args: argparse.Namespace) -> None:
             verify_effects=not args.no_verify,
             conversation_mode=args.conversation_mode,
             max_in_prefix_images=args.max_prefix_images,
+            profile=getattr(args, "profile", "desktop"),
+            realtime=(getattr(args, "profile", "desktop") == "realtime"),
         )
         res = await planner.execute(
             args.instruction,
@@ -612,6 +617,9 @@ async def cmd_do(args: argparse.Namespace) -> None:
         print(json.dumps({
             "ok": res.ok,
             "status": res.status,
+            "profile": res.profile,
+            "transport": res.transport,
+            "capabilities": res.capabilities,
             "mode": res.mode,
             "route": res.route,
             "reply": res.reply,
@@ -752,6 +760,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     do_p = sub.add_parser("do", help="Run a natural-language desktop command via <1ms instant grammar or split-brain ChunkPlanner")
     do_p.add_argument("instruction", help='Natural-language command (e.g. "scroll down", "click Apply", "drag A to B")')
+    do_p.add_argument("--profile", choices=["desktop", "realtime"], default="desktop", help="Execution profile (desktop or realtime)")
     do_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
     do_p.add_argument("--window", default="")
     do_p.add_argument("--region", default="")
@@ -785,6 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     conn_p.add_argument("--config-path", default="", help="Optional explicit config file path override")
 
     bar_p = sub.add_parser("bar", help="Launch sleek floating dark-glass command & live-steering bar (Hyprland/Wayland)")
+    bar_p.add_argument("--profile", choices=["desktop", "realtime"], default="desktop")
     bar_p.add_argument("--mode", choices=["live", "dry_run", "guide"], default="live")
     bar_p.add_argument("--window", default="")
     bar_p.add_argument("--api-base", default="")

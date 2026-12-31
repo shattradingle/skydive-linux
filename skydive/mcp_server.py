@@ -345,6 +345,12 @@ TOOLS = [
                     "default": "http",
                     "description": "Execution transport ('http' runs local FastActor chunk; 'live-gemini' / 'live-openai' routes through LiveOmniSession).",
                 },
+                "profile": {
+                    "type": "string",
+                    "enum": ["desktop", "realtime"],
+                    "default": "desktop",
+                    "description": "Execution profile ('desktop' for concise real-world desktop control; 'realtime' for 60-FPS real-time controllers).",
+                },
                 "live_url": {
                     "type": "string",
                     "default": "",
@@ -422,6 +428,12 @@ TOOLS = [
                     "enum": ["http", "live-gemini", "live-openai"],
                     "default": "http",
                     "description": "Planner transport ('http' uses ChunkPlanner; 'live-gemini' / 'live-openai' streams through LiveOmniSession).",
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["desktop", "realtime"],
+                    "default": "desktop",
+                    "description": "Execution profile ('desktop' for concise real-world desktop control; 'realtime' for 60-FPS real-time controllers).",
                 },
                 "live_url": {
                     "type": "string",
@@ -546,6 +558,7 @@ class SkydiveMCPServer:
         region: tuple[int, int, int, int] | None = None,
         seat_key: str = "host",
         allowed_api_hosts: tuple[str, ...] | None = None,
+        profile: str = "desktop",
     ) -> dict[str, Any]:
         if transport not in ("live-gemini", "live-openai"):
             return {
@@ -616,6 +629,7 @@ class SkydiveMCPServer:
                 model=str(model or "").strip(),
                 api_key=resolved_key,
                 max_duration_s=duration_s,
+                profile="realtime" if profile == "realtime" else "desktop",
             )
             session = LiveOmniSession(actor, cfg, region=region)
             try:
@@ -634,7 +648,9 @@ class SkydiveMCPServer:
             "ok": res.ok,
             "status": "completed" if res.ok else res.stop_reason,
             "seat_id": seat_key,
+            "profile": res.telemetry.get("profile", profile),
             "transport": transport,
+            "capabilities": res.telemetry.get("capabilities", ["screen", "audio", "input"]),
             "protocol": res.protocol,
             "model": res.model,
             "done": res.done,
@@ -1153,6 +1169,7 @@ class SkydiveMCPServer:
                     region=default_reg,
                     seat_key=seat_key,
                     allowed_api_hosts=allowed_hosts,
+                    profile=str(args.get("profile") or "desktop"),
                 )
                 return {"content": [{"type": "text", "text": json.dumps(payload)}]}
             steps = self._parse_actor_steps(raw_steps, default_reg)
@@ -1294,6 +1311,7 @@ class SkydiveMCPServer:
                     region=default_reg,
                     seat_key=seat_key,
                     allowed_api_hosts=allowed_hosts,
+                    profile=str(args.get("profile") or "desktop"),
                 )
                 return {"content": [{"type": "text", "text": json.dumps(live_payload)}]}
             planner = ChunkPlanner(
@@ -1311,6 +1329,8 @@ class SkydiveMCPServer:
                 pointing_model=args.get("pointing_model"),
                 takeover_policy=str(args.get("takeover_policy") or "mouse_and_keyboard"),
                 verify_effects=bool(args.get("verify_effects", True)),
+                profile="realtime" if str(args.get("profile") or "desktop") == "realtime" else "desktop",
+                realtime=(str(args.get("profile") or "desktop") == "realtime"),
             )
             do_res = await planner.execute(
                 str(args["instruction"]),
@@ -1321,6 +1341,9 @@ class SkydiveMCPServer:
             return {"content": [{"type": "text", "text": json.dumps({
                 "ok": do_res.ok,
                 "status": do_res.status,
+                "profile": do_res.profile,
+                "transport": do_res.transport,
+                "capabilities": do_res.capabilities,
                 "mode": do_res.mode,
                 "route": do_res.route,
                 "reply": do_res.reply,

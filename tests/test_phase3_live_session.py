@@ -2372,7 +2372,7 @@ def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
         target_colors = [(220, 40, 40), (40, 220, 40), (40, 90, 220)]
         bulb_colors = [(200, 35, 35), (35, 200, 35), (140, 60, 130)]  # bulb #3 dim purple (V=140 -> fails primary V>155!)
         xs = [420, 640, 860]
-        for x, tc, bc in zip(xs, target_colors, bulb_colors):
+        for x, tc, bc in zip(xs, target_colors, bulb_colors, strict=True):
             cv2.circle(rgb, (x, 280), 18, tc, -1)
             cv2.circle(rgb, (x, 480), 28, bc, -1)  # area ~ 2463 (inside old 2200..2800 dead zone!)
             cv2.circle(rgb, (x, 480), 6, (250, 250, 250), -1)  # specular white center

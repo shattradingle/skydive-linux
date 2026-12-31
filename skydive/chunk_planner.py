@@ -441,6 +441,9 @@ class DoResult:
     effect_warnings: list[dict[str, Any]] = field(default_factory=list)
     guide_boxes: list[list[float]] = field(default_factory=list)
     guide_arrows: list[list[float]] = field(default_factory=list)
+    profile: str = "desktop"
+    transport: str = "http"
+    capabilities: list[str] = field(default_factory=list)
     error: str = ""
 
 
@@ -703,7 +706,9 @@ class ChunkPlanner:
         json_mode: bool | None = None,
         planner_fallback_models: tuple[str, ...] | list[str] = (),
         visual_memory_max_items: int = 12,
+        profile: Literal["desktop", "realtime"] | None = None,
         prompt_profile: PromptProfile | Literal["legacy"] = "auto",
+        capabilities: tuple[str, ...] | list[str] | None = None,
         warm_cli: bool | None = None,
         cli_isolation: bool = True,
         codex_fast: bool | None = None,
@@ -722,6 +727,19 @@ class ChunkPlanner:
         )
         self.planner_cli = planner_cli if planner_cli is not None else os.environ.get("SKYDIVE_PLANNER_CLI", "off")
         self.prompt_profile: str = str(prompt_profile or "auto")
+        if profile in ("desktop", "realtime"):
+            self.profile: Literal["desktop", "realtime"] = profile
+        elif realtime or self.prompt_profile == "realtime-bench":
+            self.profile = "realtime"
+        else:
+            self.profile = "desktop"
+        if capabilities is not None:
+            self.capabilities: tuple[str, ...] = tuple(str(c).strip() for c in capabilities if str(c).strip())
+        elif self.profile == "realtime":
+            self.capabilities = ("screen", "audio", "input")
+        else:
+            self.capabilities = ("screen", "input", "ax", "cdp")
+        self.transport_kind: str = "cli" if str(self.planner_cli).strip().lower() not in ("", "off", "none", "false", "0") else "http"
         self.warm_cli: bool = (
             bool(warm_cli)
             if warm_cli is not None
@@ -789,7 +807,7 @@ class ChunkPlanner:
     def _resolve_system_prompt(self, *, goal: str, mode: str, digest: str) -> tuple[str, list[str]]:
         if self.prompt_profile == "legacy":
             return (LIVE_PROMPT if self.realtime else CHUNK_SYSTEM_PROMPT) + REACTION_PROMPT, ["legacy"]
-        if self.realtime and self.prompt_profile == "auto":
+        if (self.realtime or self.profile == "realtime") and self.prompt_profile == "auto":
             return LIVE_PROMPT + REACTION_PROMPT, ["realtime_live"]
         win_title = ""
         hypr = getattr(self.client, "hypr", None)
@@ -798,16 +816,19 @@ class ChunkPlanner:
                 aw = hypr.active_window()
                 if isinstance(aw, dict):
                     win_title = f"{aw.get('class', '')} {aw.get('title', '')}".strip()
-        profile: PromptProfile = (
-            self.prompt_profile if self.prompt_profile in ("auto", "desktop", "realtime-bench") else "auto"
-        )
+        if self.prompt_profile == "realtime-bench":
+            eff_profile: PromptProfile = "realtime-bench"
+        elif self.profile == "desktop":
+            eff_profile = "desktop"
+        else:
+            eff_profile = "auto"
         return build_desktop_system_prompt(
             goal=goal,
             window_title=win_title,
             digest=digest,
             mode=mode,
-            profile=profile,
-            realtime=self.realtime,
+            profile=eff_profile,
+            realtime=(self.profile == "realtime" and self.realtime),
         )
 
     async def _handle_thought_speculation(self, chunk: str, digest: str) -> None:
@@ -1522,7 +1543,7 @@ class ChunkPlanner:
             turn_lines = [f"Round {round_num} | Mode: {mode}"]
             if round_num == 1:
                 turn_lines.append(f"Goal: {goal}")
-                if self.realtime:
+                if self.realtime and self.profile == "realtime":
                     turn_lines.append(_TURN1_STRATEGY_CHECKLIST)
             if mem_txt:
                 turn_lines.append(mem_txt)
@@ -2200,6 +2221,9 @@ class ChunkPlanner:
                 working_memory=dict(self.working_memory),
                 planned_steps=all_planned,
                 effect_warnings=all_warnings,
+                profile=self.profile,
+                transport=self.transport_kind,
+                capabilities=list(self.capabilities),
             )
         finally:
             self._last_ungridded_jpeg = b""

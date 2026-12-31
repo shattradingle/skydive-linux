@@ -163,7 +163,8 @@ class ActionRouter:
             if not isinstance(res, dict):
                 res = {"ok": False, "status": "failed", "error": f"invalid_adapter_result:{type(res).__name__}"}
 
-            status = str(res.get("status") or ("verified" if res.get("ok") else "failed")).strip().lower()
+            raw_status = str(res.get("status") or "").strip().lower()
+            status = raw_status or ("completed_unverified" if res.get("ok") else "failed")
             err = str(res.get("error") or "")
             p_calls = int(res.get("planner_calls", 0) or 0)
             i_bytes = int(res.get("image_bytes", 0) or 0)
@@ -198,7 +199,8 @@ class ActionRouter:
                 )
 
             if status in SUCCESS_STATUSES or bool(res.get("ok")):
-                final_status = "verified" if status == "ok" else status
+                # Never promote bare 'ok' to 'verified': only explicit postcondition/readback grants 'verified'.
+                final_status = "completed_unverified" if status == "ok" else status
                 return make_v3_receipt(
                     ok=True,
                     status=final_status,
@@ -209,7 +211,7 @@ class ActionRouter:
                     seat_id=eff_ctx.seat_id,
                     evidence=res.get("evidence") if isinstance(res.get("evidence"), dict) else {},
                     elapsed_ms=monotonic_ms() - t0,
-                    extra={"router_mode": eff_mode},
+                    extra={"router_mode": eff_mode, "verified": final_status == "verified"},
                 )
 
             if status in FALLTHROUGH_STATUSES:

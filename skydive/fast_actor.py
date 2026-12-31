@@ -15,7 +15,7 @@ import httpx
 from .fast_ocr import FastOCR, get_fast_ocr
 from .keymap import CHAR_TO_KEY, MOD_SHIFT, parse_key_spec
 from .pointing import PointingResult, locate_target_zoom_refine, locate_targets_kv_cached
-from .privacy_mask import extract_window_privacy_rects, mask_jpeg_regions
+from .privacy_mask import PrivacyRedactionError, extract_window_privacy_rects, mask_jpeg_regions
 from .reactive import KINDS as REACTIVE_KINDS
 from .reactive import ReactiveControl
 from .safety_guard import ActionSafetyGuard, SafetyVerdict
@@ -214,6 +214,7 @@ class StepOutcome:
     status: str  # "ok" | "blocked_safety" | "aborted" | "steered" | "user_takeover" | "not_found" | "error"
     elapsed_ms: float
     detail: dict[str, Any] = field(default_factory=dict)
+    verification_status: str = "completed_unverified"  # "verified" | "completed_unverified" | "unknown" | "failed"
 
 
 @dataclass
@@ -231,6 +232,8 @@ class ActorRunResult:
     takeover: dict[str, Any] | None = None
     privacy_masked_rects: int = 0
     effect_warnings: list[dict[str, Any]] = field(default_factory=list)
+    verified: bool = False
+    verification_status: str = "completed_unverified"
 
 
 class FastActor:
@@ -260,6 +263,8 @@ class FastActor:
         takeover_policy: str = "mouse_and_keyboard",
         verify_effects: bool = False,
         privacy_masking: bool = True,
+        privacy_fail_closed: bool = False,
+        protected_rects_fn: Any = None,
         scope_active_monitor: bool = True,
         guard_session_chrome: bool = True,
         audio_source: Any = None,
@@ -285,6 +290,8 @@ class FastActor:
         self.takeover = PhysicalTakeoverGuard(getattr(client, "hypr", None), policy=takeover_policy)
         self.verify_effects = bool(verify_effects)
         self.privacy_masking = bool(privacy_masking)
+        self.privacy_fail_closed = bool(privacy_fail_closed)
+        self.protected_rects_fn = protected_rects_fn
         self.scope_active_monitor = bool(scope_active_monitor)
         self.guard_session_chrome = bool(guard_session_chrome)
         self._active_goal: str = ""
@@ -292,6 +299,7 @@ class FastActor:
         self._steering_queue: asyncio.Queue[str] = asyncio.Queue()
         self._frame_seq = 1
         self._last_hash = ""
+        self._cap_diff_primed_geom: int | None = None
         self._privacy_masked_total = 0
         self._cached_name_box_pt: tuple[float, float] | None = None
         self.auto_start_grounder: bool = (
@@ -380,35 +388,70 @@ class FastActor:
         jpeg_bytes: bytes,
         region: tuple[int, int, int, int] | None,
     ) -> bytes:
-        """Auto-redact password managers & non-allowlisted windows before OCR/VLM/MCP (DeskDive #380)."""
+        """Auto-redact password managers, protected fields & non-allowlisted windows before OCR/VLM/MCP.
+
+        Fail-closed when `privacy_fail_closed=True` or `SKYDIVE_PRIVACY_ALLOWLIST`/`SKYDIVE_PRIVACY_REQUIRED`
+        is set: if window/field inspection fails or cannot verify safety (e.g. non-Hyprland Sway without
+        `protected_rects_fn` or missing PIL), raises `PrivacyRedactionError` instead of leaking raw bytes.
+        """
         if not self.privacy_masking or not jpeg_bytes:
             return jpeg_bytes
+        require_mask = (
+            self.privacy_fail_closed
+            or bool(os.environ.get("SKYDIVE_PRIVACY_ALLOWLIST", "").strip())
+            or os.environ.get("SKYDIVE_PRIVACY_REQUIRED", "").strip() in ("1", "true", "yes")
+        )
+        rects: list[tuple[int, int, int, int]] = []
         hypr = getattr(self.client, "hypr", None)
-        if hypr is None or not getattr(hypr, "available", False):
-            return jpeg_bytes
-        try:
-            mons = hypr.monitors()
-            active_ws = {
-                int((m.get("activeWorkspace") or {}).get("id"))
-                for m in mons
-                if (m.get("activeWorkspace") or {}).get("id") is not None
-            }
-            rects = extract_window_privacy_rects(
-                hypr.clients(),
-                active_workspace_ids=active_ws or None,
-            )
-            if not rects:
+        hypr_ok = hypr is not None and bool(getattr(hypr, "available", False))
+        had_provider = False
+
+        if hypr_ok:
+            had_provider = True
+            try:
+                mons = hypr.monitors()
+                active_ws = {
+                    int((m.get("activeWorkspace") or {}).get("id"))
+                    for m in mons
+                    if (m.get("activeWorkspace") or {}).get("id") is not None
+                }
+                rects.extend(
+                    extract_window_privacy_rects(
+                        hypr.clients(),
+                        active_workspace_ids=active_ws or None,
+                    )
+                )
+            except Exception as exc:
+                if require_mask:
+                    raise PrivacyRedactionError(f"hypr_privacy_scan_failed:{type(exc).__name__}") from exc
                 return jpeg_bytes
-            masked, count = mask_jpeg_regions(
-                jpeg_bytes,
-                rects,
-                src_size=self.display_size,
-                crop_bbox=region,
-            )
-            self._privacy_masked_total += count
-            return masked
-        except Exception:
+
+        if callable(self.protected_rects_fn):
+            had_provider = True
+            try:
+                extra_rects = self.protected_rects_fn()
+                if extra_rects:
+                    rects.extend(extra_rects)
+            except Exception as exc:
+                if require_mask:
+                    raise PrivacyRedactionError(f"protected_rects_scan_failed:{type(exc).__name__}") from exc
+
+        if not had_provider:
+            if require_mask:
+                raise PrivacyRedactionError("privacy_mask_required_but_no_window_or_field_scanner_available")
             return jpeg_bytes
+
+        if not rects:
+            return jpeg_bytes
+        masked, count = mask_jpeg_regions(
+            jpeg_bytes,
+            rects,
+            src_size=self.display_size,
+            crop_bbox=region,
+            fail_closed=require_mask,
+        )
+        self._privacy_masked_total += count
+        return masked
 
     async def _capture_masked(
         self,
@@ -433,26 +476,88 @@ class FastActor:
             self._last_hash = getattr(frame, "frame_hash", "") or self._last_hash
             return self._apply_privacy_mask(frame.jpeg_bytes, eff_region)
 
+    async def _prime_cap_diff_baseline(self) -> str:
+        """Prime native CAP_DIFF baseline before a mutating action so the first full frame is never mistaken for an action effect."""
+        if not hasattr(self.client, "capture_diff"):
+            return self._last_hash
+        cur_geom = getattr(self.client, "geometry_seq", None)
+        if self._cap_diff_primed_geom is not None and self._cap_diff_primed_geom == cur_geom and self._last_hash:
+            return self._last_hash
+        ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
+        async with ctx:
+            f = await self.client.capture_diff(
+                self._next_frame_id(),
+                1,
+                quality=60,
+                prev_hash=self._last_hash,
+            )
+        fhash = str(getattr(f, "frame_hash", "") or "")
+        if fhash:
+            self._last_hash = fhash
+        self._cap_diff_primed_geom = getattr(f, "geometry_seq", cur_geom)
+        return self._last_hash
+
     async def _verify_post_action_effect(self, *, should_verify: bool) -> dict[str, Any]:
-        """Use 6ms CAP_DIFF to verify click/type/drag actually changed pixels (Freefall #214/#1297, DeskDive #371)."""
+        """Use native 6ms CAP_DIFF to verify click/type/drag actually changed pixels.
+
+        Matches the exact `NativeWaylandClient.capture_diff` signature (no invalid `scale` kwarg),
+        requires a primed baseline / differing hash rather than treating a first unprimed full frame
+        as a verified effect, and returns an explicit `unknown` receipt on capture error instead of
+        silently swallowing exceptions.
+        """
         if not should_verify or not hasattr(self.client, "capture_diff"):
             return {}
         await asyncio.sleep(0.025)
         ctx = self.overlay.self_masked() if self.overlay is not None else contextlib.nullcontext()
+        prev_hash = self._last_hash
+        prev_geom = self._cap_diff_primed_geom
         try:
             async with ctx:
-                f = await self.client.capture_diff(self._next_frame_id(), 1, scale=0.5, quality=60)
+                f = await self.client.capture_diff(
+                    self._next_frame_id(),
+                    1,
+                    quality=60,
+                    prev_hash=prev_hash,
+                )
             diff_bytes = len(getattr(f, "jpeg_bytes", b"") or b"")
-            fhash = getattr(f, "frame_hash", "") or ""
-            changed = (diff_bytes > 0) or (bool(self._last_hash) and bool(fhash) and fhash != self._last_hash)
+            fhash = str(getattr(f, "frame_hash", "") or "")
+            f_geom = getattr(f, "geometry_seq", prev_geom)
+            f_changed = bool(getattr(f, "changed", diff_bytes > 0))
+            f_full = bool(getattr(f, "full_frame", False))
+            # A first unprimed full frame or geometry reset cannot prove a post-action effect
+            unprimed_full = (not prev_hash) and f_full
+            geom_reset = (prev_geom is not None) and (f_geom is not None) and (f_geom != prev_geom)
+            hash_changed = bool(prev_hash) and bool(fhash) and (fhash != prev_hash)
+            changed = (
+                not unprimed_full
+                and not geom_reset
+                and f_changed
+                and (hash_changed or (not fhash and diff_bytes > 0))
+            )
             if fhash:
                 self._last_hash = fhash
-            info: dict[str, Any] = {"effect_verified": changed, "diff_bytes": diff_bytes}
-            if not changed:
+            self._cap_diff_primed_geom = f_geom
+            info: dict[str, Any] = {
+                "effect_verified": changed,
+                "verification_status": "verified" if changed else "completed_unverified",
+                "diff_bytes": diff_bytes,
+            }
+            if unprimed_full:
+                info["post_action_warning"] = "unprimed_cap_diff_baseline"
+                info["verification_status"] = "unknown"
+            elif geom_reset:
+                info["post_action_warning"] = "geometry_changed_rebaselined"
+                info["verification_status"] = "unknown"
+            elif not changed:
                 info["post_action_warning"] = "no_visual_change_detected"
             return info
-        except Exception:
-            return {}
+        except Exception as exc:
+            return {
+                "effect_verified": False,
+                "verification_status": "unknown",
+                "post_action_warning": f"capture_diff_error:{type(exc).__name__}",
+                "error": str(exc),
+            }
 
     def _resolve_deictic_cursor(
         self,
@@ -1970,11 +2075,22 @@ class FastActor:
 
             if self.overlay is not None:
                 await self.overlay.status("done", f"Completed {len(steps)} steps ({clicks} clicks)")
+            any_verified = any(
+                bool(o.detail.get("effect_verified")) or o.verification_status == "verified"
+                for o in outcomes
+            )
+            all_verified = bool(outcomes) and any_verified and not effect_warnings and all(
+                o.detail.get("effect_verified") is not False and o.verification_status != "unknown"
+                for o in outcomes
+            )
+            v_status = "verified" if all_verified else ("unknown" if any(o.detail.get("verification_status") == "unknown" for o in outcomes) else "completed_unverified")
             return ActorRunResult(
                 ok=True, status="completed", steps=outcomes,
                 total_ms=round(monotonic_ms() - t_start, 2),
                 clicks_executed=clicks, fast_ocr_hits=ocr_hits, vlm_calls=vlm_calls, kv_cache_hits=kv_hits,
                 privacy_masked_rects=self._privacy_masked_total, effect_warnings=effect_warnings,
+                verified=all_verified,
+                verification_status=v_status,
             )
         finally:
             if own_http:

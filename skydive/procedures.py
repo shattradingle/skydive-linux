@@ -361,11 +361,14 @@ class ProcedureRunner:
             if res.get("status") == "verified":
                 verified_steps += 1
 
-        proc.success_count += 1
-        final_status = "verified" if verified_steps == len(proc.steps) else "executed_unverified"
+        all_verified = verified_steps == len(proc.steps)
+        if all_verified:
+            proc.success_count += 1
+        final_status = "verified" if all_verified else "completed_unverified"
         return _receipt(
-            proc.name, t0, ok=True, status=final_status, fallback=False,
+            proc.name, t0, ok=True, status=final_status, fallback=not all_verified,
             planner_calls=total_planner_calls,
             drift_invalidated=False,
+            verified=all_verified,
             steps_verified=verified_steps, total_steps=len(proc.steps), results=results,
         )

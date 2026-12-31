@@ -9,9 +9,10 @@ import asyncio
 import contextlib
 import json
 import os
+import signal
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .agenda import SteeringHub
@@ -166,6 +167,17 @@ _GTK_BUTTON_MAP: dict[int, int] = {
     3: 273,  # BTN_RIGHT
 }
 
+_MODIFIER_KEY_MASKS: dict[int, int] = {
+    42: 1,   # KEY_LEFTSHIFT -> Shift
+    54: 1,   # KEY_RIGHTSHIFT -> Shift
+    29: 4,   # KEY_LEFTCTRL -> Ctrl
+    97: 4,   # KEY_RIGHTCTRL -> Ctrl
+    56: 8,   # KEY_LEFTALT -> Alt
+    100: 8,  # KEY_RIGHTALT -> Alt
+    125: 64, # KEY_LEFTMETA -> Super
+    126: 64, # KEY_RIGHTMETA -> Super
+}
+
 _GTK_KEYVAL_NAME_MAP: dict[str, str] = {
     "return": "enter",
     "kp_enter": "enter",
@@ -182,7 +194,37 @@ _GTK_KEYVAL_NAME_MAP: dict[str, str] = {
     "end": "end",
     "page_up": "pageup",
     "page_down": "pagedown",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "super_l": "super",
+    "super_r": "super",
 }
+
+
+def normalize_wayland_scroll(
+    direction: str,
+    *,
+    delta_x: float = 0.0,
+    delta_y: float = 0.0,
+    step: float = 3.0,
+) -> tuple[float, float]:
+    """Normalize scroll direction/deltas into Wayland wl_pointer axis sign (+dy = down, -dy = up)."""
+    d = str(direction or "").strip().lower()
+    if d == "up":
+        return 0.0, -abs(float(step))
+    if d == "down":
+        return 0.0, abs(float(step))
+    if d == "left":
+        return -abs(float(step)), 0.0
+    if d == "right":
+        return abs(float(step)), 0.0
+    if d == "smooth":
+        return float(delta_x) * abs(float(step)), float(delta_y) * abs(float(step))
+    return 0.0, 0.0
 
 
 @dataclass
@@ -202,6 +244,7 @@ class PipSeatState:
     seat_id: str
     wayland_display: str
     label: str = ""
+    runtime_dir: str = ""
     width: int = 1920
     height: int = 1080
     human_hold: bool = False
@@ -209,6 +252,8 @@ class PipSeatState:
     last_observation_id: str = ""
     drawn_frames: int = 0
     skipped_idle_frames: int = 0
+    held_keys: set[int] = field(default_factory=set)
+    held_buttons: set[int] = field(default_factory=set)
     baton: Any = None
     client: Any = None
 
@@ -231,9 +276,26 @@ def map_viewport_point(
     return sx, sy
 
 
+_GTK_MODIFIER_EVDEV: dict[str, int] = {
+    "shift_l": 42,
+    "shift_r": 54,
+    "control_l": 29,
+    "control_r": 97,
+    "alt_l": 56,
+    "alt_r": 100,
+    "super_l": 125,
+    "super_r": 126,
+    "meta_l": 125,
+    "meta_r": 126,
+}
+
+
 def gtk_key_to_evdev(key_name: str, unicode_char: str = "") -> int | None:
     """Translate a GDK keyval name or typed character into a Linux evdev keycode."""
-    norm = _GTK_KEYVAL_NAME_MAP.get(str(key_name or "").strip().lower(), str(key_name or "").strip().lower())
+    raw = str(key_name or "").strip().lower()
+    if raw in _GTK_MODIFIER_EVDEV:
+        return _GTK_MODIFIER_EVDEV[raw]
+    norm = _GTK_KEYVAL_NAME_MAP.get(raw, raw)
     if norm in NAMED_KEYS:
         return NAMED_KEYS[norm]
     if unicode_char and len(unicode_char) == 1:
@@ -345,13 +407,13 @@ class PipCockpitController:
             return None
         cap_diff = getattr(seat.client, "capture_diff", None)
         if callable(cap_diff) and seat.last_frame_hash:
+            # Match NativeWaylandClient.capture_diff signature (no unsupported `scale=` kwarg)
             frame = await cap_diff(
                 frame_id,
                 1,
-                prev_hash=seat.last_frame_hash,
-                scale=scale,
                 quality=quality,
                 overlay_cursor=True,
+                prev_hash=seat.last_frame_hash,
             )
         else:
             frame = await seat.client.capture(
@@ -387,6 +449,32 @@ class PipCockpitController:
             self.record_trace("baton", f"Human takeover active ({reason})", seat_id=seat.seat_id, verified=True)
         return res
 
+    async def release_seat_inputs(self, seat_id: str | None = None) -> int:
+        """Release all tracked held keys, modifiers, and buttons so no stuck modifiers remain."""
+        seat = self.seats.get(seat_id or self.active_seat_id)
+        if seat is None or seat.client is None:
+            return 0
+        released = 0
+        mods_fn = getattr(seat.client, "modifiers", None)
+        if callable(mods_fn) and any(k in _MODIFIER_KEY_MASKS for k in seat.held_keys):
+            with contextlib.suppress(Exception):
+                await mods_fn(0)
+        for code in list(seat.held_keys):
+            with contextlib.suppress(Exception):
+                await seat.client.key(code, False)
+            seat.held_keys.discard(code)
+            released += 1
+        for btn in list(seat.held_buttons):
+            with contextlib.suppress(Exception):
+                await seat.client.button(btn, False)
+            seat.held_buttons.discard(btn)
+            released += 1
+        rel_all = getattr(seat.client, "release_all", None)
+        if callable(rel_all):
+            with contextlib.suppress(Exception):
+                await rel_all()
+        return released
+
     async def hand_back(
         self,
         seat_id: str | None = None,
@@ -396,6 +484,7 @@ class PipCockpitController:
         seat = self.seats.get(seat_id or self.active_seat_id)
         if seat is None:
             return {"ok": False, "error": "seat_not_found"}
+        await self.release_seat_inputs(seat.seat_id)
         obs_id = observation_id or seat.last_observation_id
         if not obs_id and seat.client is not None:
             await self.poll_seat_frame(seat.seat_id, frame_id=seat.drawn_frames + 1)
@@ -434,6 +523,10 @@ class PipCockpitController:
         sx, sy = map_viewport_point(px, py, vp_w, vp_h, seat.width, seat.height)
         await seat.client.move_abs(sx, sy)
         await seat.client.button(btn_code, bool(pressed))
+        if pressed:
+            seat.held_buttons.add(btn_code)
+        else:
+            seat.held_buttons.discard(btn_code)
         return True
 
     async def forward_scroll(self, dx: float, dy: float) -> bool:
@@ -450,7 +543,19 @@ class PipCockpitController:
         code = gtk_key_to_evdev(key_name, unicode_char)
         if code is None:
             return False
+        if pressed:
+            seat.held_keys.add(code)
+        else:
+            seat.held_keys.discard(code)
         await seat.client.key(code, bool(pressed))
+        # Always synchronize Wayland modifier mask on modifier press/release to avoid stuck Ctrl/Shift/Alt
+        if code in _MODIFIER_KEY_MASKS:
+            mods_fn = getattr(seat.client, "modifiers", None)
+            if callable(mods_fn):
+                mask = 0
+                for k in seat.held_keys:
+                    mask |= _MODIFIER_KEY_MASKS.get(k, 0)
+                await mods_fn(mask)
         return True
 
 
@@ -726,8 +831,17 @@ def run_pip_cockpit(
         return False
 
     def _on_scroll(_w: Any, ev: Any) -> bool:
-        dy = -3.0 if ev.direction == Gdk.ScrollDirection.UP else (3.0 if ev.direction == Gdk.ScrollDirection.DOWN else 0.0)
-        dx = -3.0 if ev.direction == Gdk.ScrollDirection.LEFT else (3.0 if ev.direction == Gdk.ScrollDirection.RIGHT else 0.0)
+        if ev.direction == Gdk.ScrollDirection.SMOOTH:
+            ok_d, ddx, ddy = ev.get_scroll_deltas()
+            dx, dy = normalize_wayland_scroll("smooth", delta_x=ddx, delta_y=ddy) if ok_d else (0.0, 0.0)
+        else:
+            dir_map = {
+                Gdk.ScrollDirection.UP: "up",
+                Gdk.ScrollDirection.DOWN: "down",
+                Gdk.ScrollDirection.LEFT: "left",
+                Gdk.ScrollDirection.RIGHT: "right",
+            }
+            dx, dy = normalize_wayland_scroll(dir_map.get(ev.direction, ""))
         if dx or dy:
             asyncio.run_coroutine_threadsafe(ctrl.forward_scroll(dx, dy), loop)
         return False
@@ -784,6 +898,8 @@ def run_pip_cockpit(
                 for s in seats:
                     if s.client is not None:
                         with contextlib.suppress(Exception):
+                            await ctrl.release_seat_inputs(s.seat_id)
+                        with contextlib.suppress(Exception):
                             await s.client.close()
 
         try:
@@ -797,6 +913,14 @@ def run_pip_cockpit(
     def _on_destroy(*_args: Any) -> None:
         stop_ev.set()
         Gtk.main_quit()
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        stop_ev.set()
+        GLib.idle_add(Gtk.main_quit)
+
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        signal.signal(signal.SIGINT, _on_sigterm)
 
     win.connect("destroy", _on_destroy)
     win.show_all()

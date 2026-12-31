@@ -279,6 +279,8 @@ class BrowserCdpAdapter:
         *,
         page_index: int | None = None,
         url_contains: str | None = None,
+        page_id: str | None = None,
+        require_unique: bool = False,
     ) -> tuple[Any | None, str]:
         browser, err = await self._ensure_browser(cdp_url)
         if browser is None:
@@ -290,16 +292,31 @@ class BrowserCdpAdapter:
                     pages.append(p)
         if not pages:
             return None, "no_browser_page_open"
+        if page_id:
+            target_id = str(page_id).strip()
+            matched_by_id = [
+                p for idx, p in enumerate(pages)
+                if str(getattr(p, "page_id", "") or f"page-{idx}") == target_id
+            ]
+            if len(matched_by_id) == 1:
+                return matched_by_id[0], ""
+            if len(matched_by_id) > 1:
+                return None, f"ambiguous_pages:{len(matched_by_id)}_matching_id:{target_id}"
+            return None, f"no_page_matching_id:{target_id}"
         if url_contains:
             needle = url_contains.lower()
-            for p in pages:
-                if needle in str(getattr(p, "url", "") or "").lower():
-                    return p, ""
+            matches = [p for p in pages if needle in str(getattr(p, "url", "") or "").lower()]
+            if len(matches) == 1:
+                return matches[0], ""
+            if len(matches) > 1:
+                return None, f"ambiguous_pages:{len(matches)}_matching:{url_contains}"
             return None, f"no_page_matching:{url_contains}"
         if page_index is not None:
             if 0 <= page_index < len(pages):
                 return pages[page_index], ""
             return None, f"page_index_out_of_range:{page_index}"
+        if require_unique and len(pages) > 1:
+            return None, f"ambiguous_pages:{len(pages)}_open_specify_page_id_or_url"
         return pages[0], ""
 
     async def snapshot_dom(
@@ -318,7 +335,8 @@ class BrowserCdpAdapter:
             return {"ok": False, "status": "blocked", "error": url_err, "planner_calls": 0, "image_bytes": 0}
         page, perr = await self._pick_page(cdp_url, page_index=page_index, url_contains=url_contains)
         if page is None:
-            return {"ok": False, "status": "unavailable", "error": perr, "planner_calls": 0, "image_bytes": 0}
+            st = "ambiguous" if str(perr).startswith("ambiguous_pages:") else "unavailable"
+            return {"ok": False, "status": st, "error": perr, "planner_calls": 0, "image_bytes": 0}
         try:
             raw = await page.evaluate(
                 _DOM_SNAPSHOT_JS,

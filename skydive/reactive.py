@@ -683,7 +683,7 @@ class ReactiveControl:
             min_gap_w = max(16, int(round(w * 0.02)))
             max_gap_w = int(round(w * 0.48))
             gaps: list[tuple[float, float, float, float]] = []
-            for (_lx0, lx1, _ll, ly), (rx0, _rx1, ry, _rr) in zip(plats, plats[1:]):
+            for (_lx0, lx1, _ll, ly), (rx0, _rx1, ry, _rr) in zip(plats, plats[1:], strict=False):
                 gw = rx0 - lx1
                 if gw < min_gap_w or gw > max_gap_w:
                     continue
@@ -698,7 +698,7 @@ class ReactiveControl:
                     half_band = max(20, int(round(h * 0.035)))
                     cov = np.zeros(span_w, dtype=bool)
                     end_ok = np.zeros(span_w, dtype=bool)
-                    for col_i, (xc, yc) in enumerate(zip(xs_line, ys_line)):
+                    for col_i, (xc, yc) in enumerate(zip(xs_line, ys_line, strict=True)):
                         y0c = max(0, int(yc) - half_band)
                         y1c = min(h, int(yc) + half_band + 1)
                         strip = rgb[y0c:y1c, int(xc)]
@@ -1677,8 +1677,6 @@ class ReactiveControl:
         last_ocr_s = 0.0
         last_status_s = 0.0
         status_open: bool | None = None
-        status_holding = False
-        height_cm: int | None = None
         geom: dict[str, Any] | None = None
 
         await_override = False
@@ -1752,7 +1750,7 @@ class ReactiveControl:
                 if len(runs) == 3:
                     ry_vals = np.where(dlet.any(axis=1))[0]
                     bin_y = bl_y0 + int(ry_vals.mean()) if len(ry_vals) else (by1 + py1) // 2
-                    for lbl, (a, b) in zip(("A", "B", "C"), runs):
+                    for lbl, (a, b) in zip(("A", "B", "C"), runs, strict=True):
                         bins[lbl] = ((a + b) // 2, bin_y)
             if len(bins) != 3:
                 bw = bx1 - bx0
@@ -2041,12 +2039,9 @@ class ReactiveControl:
 
                 if (now - last_status_s) >= 0.40:
                     last_status_s = now
-                    so, shold, hc = await asyncio.to_thread(_read_status, rgb)
+                    so, _shold, _hc = await asyncio.to_thread(_read_status, rgb)
                     if so is not None:
                         status_open = so
-                    status_holding = shold
-                    if hc is not None:
-                        height_cm = hc
 
                 items = _detect_items(rgb, geom["belt"])
                 for cname, cx, _cy, _area, lum in items:
@@ -2142,7 +2137,6 @@ class ReactiveControl:
                 await asyncio.sleep(0.06)
                 rgb_chk, _, _ = await self.capture_rgb()
                 so_chk, got_item, _hc_chk = await asyncio.to_thread(_read_status, rgb_chk)
-                status_holding = got_item
                 if so_chk is False and not got_item:
                     # Confirmed empty closed grab: re-open and retry immediately instead of wasting a bin trip
                     await self.actor._press_chord("space", hold_ms=25.0)
@@ -2400,7 +2394,7 @@ class ReactiveControl:
                 await asyncio.sleep(0.002)
                 continue
 
-            r_c, g_c, b_c = strip[:, :, 0], strip[:, :, 1], strip[:, :, 2]
+            r_c, _g_c, b_c = strip[:, :, 0], strip[:, :, 1], strip[:, :, 2]
             sat_c = strip.max(axis=2) - strip.min(axis=2)
             diff_l = np.max(np.abs(strip - base_strip), axis=2)
 
@@ -2556,7 +2550,6 @@ class ReactiveControl:
         valid_set = set(valid_keys)
         # Default tightly to the pure horizontal progress-bar row (excludes header text above!)
         wb = _box(step.watch_box) if step.watch_box is not None else (200.0, 246.0, 800.0, 268.0)
-        goal_hint = str(getattr(self.actor, "_active_goal", "") or "").strip()
         max_hits = max(1, min(200, int(step.repeat or 60)))
         frames = hits = 0
         pending_tasks: set[asyncio.Task[Any]] = set()
@@ -2988,7 +2981,6 @@ class ReactiveControl:
         import numpy as np
 
         from .fast_ocr import get_fast_ocr
-        from .tracking import LocalMotionTracker
 
         targets = [t.strip() for t in voice_targets if str(t).strip()]
         release_terms = [

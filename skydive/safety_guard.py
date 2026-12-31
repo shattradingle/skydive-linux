@@ -67,26 +67,67 @@ class SafetyVerdict:
 
 
 class ApprovalTokenStore:
-    """One-time SHA-256 argument-bound approval tokens for MCP Review Pause resume (DeskDive #374)."""
+    """One-time SHA-256 context-bound approval tokens for Review Pause resume.
+
+    Binds approvals to `(action_type, target_label)` plus any supplied execution context
+    (`session_id`, `seat_id`, `app`, `origin`, `tab_id`, `doc_revision`,
+    `observation_generation`, `goal_revision`, `payload_hash`, `expected_effect`).
+    Any material change in the bound context rejects and expires the single-use approval.
+    """
 
     def __init__(self, ttl_seconds: float = 180.0) -> None:
         self.ttl_seconds = max(5.0, float(ttl_seconds))
         self._tokens: dict[str, tuple[str, float]] = {}
 
     @staticmethod
-    def _fingerprint(action_type: str, target_label: str) -> str:
-        payload = f"{action_type.strip().lower()}::{target_label.strip().lower()}".encode()
-        return hashlib.sha256(payload).hexdigest()
+    def _fingerprint(
+        action_type: str,
+        target_label: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> str:
+        base = f"{action_type.strip().lower()}::{target_label.strip().lower()}"
+        if context:
+            bound_keys = (
+                "session_id",
+                "seat_id",
+                "app",
+                "origin",
+                "tab_id",
+                "frame_id",
+                "doc_revision",
+                "observation_generation",
+                "goal_revision",
+                "payload_hash",
+                "expected_effect",
+            )
+            parts = [f"{k}={str(context[k]).strip().lower()}" for k in bound_keys if context.get(k) not in (None, "")]
+            if parts:
+                base = base + "::" + "|".join(parts)
+        return hashlib.sha256(base.encode("utf-8")).hexdigest()
 
-    def issue(self, action_type: str, target_label: str) -> str:
+    def issue(
+        self,
+        action_type: str,
+        target_label: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> str:
         now = time.monotonic()
         self._prune(now)
-        fp = self._fingerprint(action_type, target_label)
+        fp = self._fingerprint(action_type, target_label, context=context)
         tok = f"skv_apv_{secrets.token_hex(8)}_{fp[:12]}"
         self._tokens[tok] = (fp, now + self.ttl_seconds)
         return tok
 
-    def consume(self, token: str, action_type: str, target_label: str) -> bool:
+    def consume(
+        self,
+        token: str,
+        action_type: str,
+        target_label: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> bool:
         tok = str(token or "").strip()
         if not tok:
             return False
@@ -99,7 +140,9 @@ class ApprovalTokenStore:
         if now > exp:
             self._tokens.pop(tok, None)
             return False
-        if expected_fp != self._fingerprint(action_type, target_label):
+        if expected_fp != self._fingerprint(action_type, target_label, context=context):
+            # Expire mismatched single-use approval on material context drift
+            self._tokens.pop(tok, None)
             return False
         self._tokens.pop(tok, None)
         return True
@@ -148,6 +191,7 @@ class ActionSafetyGuard:
         ax_label: str = "",
         ocr_text: str = "",
         action_type: str = "click",
+        context: dict[str, Any] | None = None,
     ) -> SafetyVerdict:
         """Inspect all available labels for a pending action in microseconds."""
         if action_type in ("move", "scroll", "sleep", "wait", "capture"):
@@ -158,7 +202,12 @@ class ActionSafetyGuard:
             m = self.pattern.search(text)
             if m:
                 term = (m.group(1) or m.group(2) or m.group(0)).lower()
-                if self.approval_token and self.token_store.consume(self.approval_token, action_type, target_label or text):
+                if self.approval_token and self.token_store.consume(
+                    self.approval_token,
+                    action_type,
+                    target_label or text,
+                    context=context,
+                ):
                     self.approval_token = ""
                     return SafetyVerdict(
                         safe=True,
@@ -169,7 +218,7 @@ class ActionSafetyGuard:
                         action_type=action_type,
                         target_label=target_label or text,
                     )
-                tok = self.token_store.issue(action_type, target_label or text)
+                tok = self.token_store.issue(action_type, target_label or text, context=context)
                 return SafetyVerdict(
                     safe=False,
                     risk_level="review",
