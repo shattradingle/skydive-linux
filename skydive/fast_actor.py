@@ -264,6 +264,8 @@ class FastActor:
         guard_session_chrome: bool = True,
         audio_source: Any = None,
         classifier_fn: Any = None,
+        auto_start_grounder: bool | None = None,
+        grounder_idle_ttl_s: float = 300.0,
     ) -> None:
         self.client = client
         self.audio_source = audio_source
@@ -292,11 +294,42 @@ class FastActor:
         self._last_hash = ""
         self._privacy_masked_total = 0
         self._cached_name_box_pt: tuple[float, float] | None = None
+        self.auto_start_grounder: bool = (
+            bool(auto_start_grounder)
+            if auto_start_grounder is not None
+            else os.environ.get("SKYDIVE_AUTO_GROUNDER", "1").strip() not in ("0", "false", "no", "off")
+        )
+        self.grounder_idle_ttl_s: float = float(grounder_idle_ttl_s)
+        self._grounder_boot_attempted: bool = False
 
     def _next_frame_id(self) -> int:
         fid = self._frame_seq
         self._frame_seq += 1
         return fid
+
+    async def _ensure_local_grounder_if_needed(self) -> None:
+        """Lazy-start local RX 6600 Vulkan grounder (:11480) on first visual miss with idle VRAM TTL."""
+        from urllib.parse import urlsplit
+
+        from .grounder_server import DEFAULT_PORT, ensure_grounder_running, touch_grounder_activity
+
+        url = self.pointing_url or os.environ.get("SKYDIVE_POINTING_URL", f"http://127.0.0.1:{DEFAULT_PORT}")
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or DEFAULT_PORT
+        if host not in ("127.0.0.1", "localhost"):
+            return
+        touch_grounder_activity(port)
+        if not self.auto_start_grounder or self._http_client is not None or self._grounder_boot_attempted:
+            return
+        self._grounder_boot_attempted = True
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                ensure_grounder_running,
+                host=host,
+                port=port,
+                idle_ttl_s=self.grounder_idle_ttl_s,
+            )
 
     def abort(self) -> None:
         """Immediately abort the running micro-plan."""
@@ -510,6 +543,7 @@ class FastActor:
 
         missing_indices = [i for i, r in enumerate(results) if r is None]
         if missing_indices:
+            await self._ensure_local_grounder_if_needed()
             missing_labels = [labels[i] for i in missing_indices]
             vlm_res = await locate_targets_kv_cached(
                 jpeg,
