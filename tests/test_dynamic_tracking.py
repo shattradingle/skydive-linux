@@ -78,3 +78,43 @@ async def test_lost_feed_during_motion_never_clicks_last_known_location():
     assert not result.ok and result.status == "escalate_planner"
     assert result.steps[-1].detail["cycles_completed"] == 0
     assert not stream.inputs
+
+
+def test_wave65_cross_arc_and_stationary_snap_rejected():
+    """Wave 65: moving track coasts across 1-frame occlusion instead of snapping to stationary/opposite-arc peers, and stationary track ignores passing cups."""
+    from skydive.tracking import MultiObjectMotionTracker
+
+    rng = np.random.default_rng(42)
+    h, w = 400, 640
+    r = 16
+    patch = rng.integers(45, 245, size=(2 * r + 1, 2 * r + 1), dtype=np.uint8)
+    scene = rng.integers(15, 25, size=(h, w), dtype=np.uint8)
+
+    def _draw(positions: list[tuple[int, int]]) -> np.ndarray:
+        f = scene.copy()
+        for cx, cy in positions:
+            f[cy - r : cy + r + 1, cx - r : cx + r + 1] = patch
+        return f
+
+    # Crossing frame: target temporarily occluded while an unpaired decoy sits at (380, 226) (+20 half-res px vertically).
+    # Without hard rejection, Hungarian accepts the +95 soft penalty and snaps y to 226.5 instead of coasting on 206.5.
+    f0_single = _draw([(440, 206)])
+    tr_s = MultiObjectMotionTracker(f0_single, 440 * 1000.0 / 639.0, 206 * 1000.0 / 399.0, radius=r, roi_px=(40, 120, 600, 320))
+    for k in range(1, 5):
+        tr_s.update_gray(_draw([(440 - 12 * k, 206)]))
+    pt_snap, _, _ = tr_s.update_gray(_draw([(380, 226)]))
+    sy_snap = pt_snap[1] * 399.0 / 1000.0
+    assert abs(sy_snap - 206.5) <= 2.0 and tr_s._tracks[0]["occ"] == 1.0, (
+        f"Cross-arc/stationary snap! y jumped to {sy_snap:.1f}, occ={tr_s._tracks[0]['occ']}"
+    )
+    # Re-emergence on back arc: re-acquires cleanly near (368, 206)
+    pt_re2, _, _ = tr_s.update_gray(_draw([(368, 206), (380, 226)]))
+    assert abs(pt_re2[0] * 639.0 / 1000.0 - 368.5) <= 3.0 and abs(pt_re2[1] * 399.0 / 1000.0 - 206.5) <= 2.0
+
+    # Stationary track must not jump onto a passing cup 19 half-res px away (dx=-15, dy=+11) even when not merged
+    f_s0 = _draw([(300, 226), (480, 226), (120, 226)])
+    ts = MultiObjectMotionTracker(f_s0, 300 * 1000.0 / 639.0, 226 * 1000.0 / 399.0, radius=r, roi_px=(40, 120, 600, 320))
+    f_s1 = _draw([(285, 237), (480, 226), (120, 226)])
+    pt_s1, _, _ = ts.update_gray(f_s1)
+    sx, sy = pt_s1[0] * 639.0 / 1000.0, pt_s1[1] * 399.0 / 1000.0
+    assert abs(sx - 300.0) <= 2.0 and abs(sy - 226.0) <= 2.0, f"Stationary cup hijacked to ({sx:.1f}, {sy:.1f})"

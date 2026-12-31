@@ -97,7 +97,7 @@ Tools:
 
 Rules:
 - On Turn 1, bundle `[click Start, matching controller]` in the SAME `act` call ONLY after confirming BOTH the task rules and the screen clearly match that exact controller above (do NOT click Start alone first when it matches!). If no controller above clearly matches (e.g., spreadsheet, report, quiz, form, dialogue/memory puzzle), call `[click Start]` alone — NEVER guess or default to `watch_and_track` or `watch_cue_bars`!
-- While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes all levels!
+- While a continuous real-time controller (`watch_and_track`, `bridge_gaps`, `sort_topview`, `rhythm_lanes`, `hold_and_track`, `select_by_speech`, `audio_trigger`, `speech_loop`) or active solver (`solve_schedule_grid`, `match_silhouettes`, `match_color_row`) is actively running, DO NOT interrupt it with manual `click`, `drag`, or `hotkey` actions — wait silently until it finishes!
 - Wait through automatic transitions and countdowns. Do not use an early exit or finish control to advance.
 - Never click page/app header chrome controls (Records, Exit, Agent Guide, Sound on) unless explicitly requested. If header already shows "Sound on", do NOT click it (clicking mutes audio).
 - NEVER call `done()` while a level, active gameplay, or a multi-step `"Step done"` button is still on screen — keep completing instructions until the final summary screen appears! If clicking `"Step done"` flashes a miss or does not advance the step, IMMEDIATELY fix the element and click `"Step done"` again — NEVER wait silently for the timer!
@@ -759,6 +759,14 @@ _AUTONOMOUS_CONTROLLER_KINDS = frozenset(
         "audio_trigger",
         "speech_loop",
         "select_by_speech",
+    }
+)
+
+_FINITE_SOLVER_KINDS = frozenset(
+    {
+        "solve_schedule_grid",
+        "match_silhouettes",
+        "match_color_row",
     }
 )
 
@@ -1881,6 +1889,7 @@ class LiveOmniSession:
         self._call_to_job: dict[str, str] = {}
         self._cancelled_call_ids: set[str] = set()
         self._active_reactive_job: tuple[str, str] | None = None
+        self._active_solver_job: tuple[str, str, float] | None = None
         self._last_tool_call_s: float = 0.0
         self._last_idle_nudge_s: float = 0.0
         self._idle_nudges_sent: int = 0
@@ -2162,6 +2171,17 @@ class LiveOmniSession:
                                     and self._active_reactive_job is not None
                                     and self._active_reactive_job[0] == st_before["job_id"]
                                 )
+                                active_is_solver = (
+                                    bool(st_before["running"])
+                                    and self._active_solver_job is not None
+                                    and self._active_solver_job[0] == st_before["job_id"]
+                                    and (monotonic_s() - self._active_solver_job[2]) < 15.0
+                                )
+                                solver_sig = (
+                                    json.dumps(sorted({k for k in step_kinds if k in _FINITE_SOLVER_KINDS}))
+                                    if any(k in _FINITE_SOLVER_KINDS for k in step_kinds)
+                                    else ""
+                                )
                                 active_kinds: list[str] = []
                                 if active_is_autonomous and self._active_reactive_job is not None:
                                     with contextlib.suppress(Exception):
@@ -2175,6 +2195,25 @@ class LiveOmniSession:
                                     and "watch_and_track" not in active_kinds
                                 )
                                 if (
+                                    replace
+                                    and active_is_solver
+                                ):
+                                    latency_ms = round(monotonic_ms() - t0, 3)
+                                    response = {
+                                        "ok": True,
+                                        "status": "already_running",
+                                        "job_id": st_before["job_id"],
+                                        "step_count": len(parsed_steps),
+                                        "step_kinds": step_kinds,
+                                        "barge_in": False,
+                                        "latency_ms": latency_ms,
+                                        "silent": True,
+                                        "note": (
+                                            "Solver is still executing in background; wait silently "
+                                            "for it to finish placing items and submitting."
+                                        ),
+                                    }
+                                elif (
                                     replace
                                     and active_is_autonomous
                                     and (
@@ -2266,6 +2305,7 @@ class LiveOmniSession:
                                         reason=reason,
                                     )
                                     self._active_reactive_job = (job_id, reactive_sig) if reactive_sig else None
+                                    self._active_solver_job = (job_id, solver_sig, monotonic_s()) if solver_sig else None
                                     latency_ms = round(monotonic_ms() - t0, 3)
                                     st_after = self.motor.active_state()
                                     did_barge = int(st_after["interrupt_count"]) > before_interrupts
@@ -2287,6 +2327,7 @@ class LiveOmniSession:
                                     if call_id and call_id in self._cancelled_call_ids:
                                         receipt = await self.motor.interrupt("tool_call_cancellation")
                                         self._active_reactive_job = None
+                                        self._active_solver_job = None
                                         if receipt.interrupted:
                                             self._barge_ins += 1
                                             self._trace(
@@ -2423,6 +2464,7 @@ class LiveOmniSession:
                 else:
                     receipt = await self.motor.interrupt(reason)
                     self._active_reactive_job = None
+                    self._active_solver_job = None
                     if receipt.interrupted:
                         self._barge_ins += 1
                         self._trace(
@@ -3115,6 +3157,8 @@ class LiveOmniSession:
         self._latest_motor_receipt = None
         self._call_to_job.clear()
         self._cancelled_call_ids.clear()
+        self._active_reactive_job = None
+        self._active_solver_job = None
         self._last_tool_call_s = 0.0
         self._last_idle_nudge_s = 0.0
         self._idle_nudges_sent = 0

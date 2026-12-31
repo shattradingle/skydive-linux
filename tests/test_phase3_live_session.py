@@ -2565,6 +2565,69 @@ def test_wave63_fill_cells_not_found_feedback_mentions_a1_refs() -> None:
     assert "column-row" in msg and "Name Box" in msg and "visible button" not in msg
 
 
+def test_wave65_finite_solver_not_preempted_by_click_or_duplicate() -> None:
+    """Wave 65: manual click or duplicate solver call must not preempt an in-flight solve_schedule_grid within 15s."""
+    from skydive.live_session import _ToolCallEvent
+
+    async def _run() -> None:
+        seat = _InstrumentedSeat()
+        submitted: list[list[str]] = []
+        sent: list[dict[str, Any]] = []
+        running_flag = {"on": False}
+
+        class _MockMotor:
+            def active_state(self) -> dict[str, Any]:
+                return {"running": running_flag["on"], "job_id": "motor-solver", "interrupt_count": 0}
+
+            async def submit(self, steps: list[Any], **kwargs: Any) -> str:
+                submitted.append([s.kind for s in steps])
+                running_flag["on"] = True
+                return "motor-solver"
+
+            async def interrupt(self, reason: str = "") -> Any:
+                running_flag["on"] = False
+                return SimpleNamespace(interrupted=True, job_id="motor-solver", latency_ms=1.0, released=True, reason=reason)
+
+        class _MockWS:
+            async def send(self, raw: str) -> None:
+                sent.append(json.loads(raw))
+
+        actor = FastActor(seat)
+        actor._active_goal = "Place all artists according to the arrival notes and schedule grid."
+        actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
+        session = LiveOmniSession(
+            actor=actor,
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            motor=_MockMotor(),  # type: ignore[arg-type]
+        )
+        ws = _MockWS()
+        stop_ev = asyncio.Event()
+
+        ev_solve = _ToolCallEvent(call_id="s1", name="act", args={"steps": [{"kind": "solve_schedule_grid"}]})
+        await session._execute_tool(ws, ev_solve, stop_ev, stop_ev)
+        assert submitted == [["solve_schedule_grid"]]
+
+        ev_click = _ToolCallEvent(call_id="c1", name="act", args={"steps": [{"kind": "click", "target": "@xy:900,800"}]})
+        await session._execute_tool(ws, ev_click, stop_ev, stop_ev)
+        resp_c1 = sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp_c1["ok"] is True and resp_c1["status"] == "already_running"
+        assert submitted == [["solve_schedule_grid"]]
+
+        ev_dup = _ToolCallEvent(call_id="s2", name="act", args={"steps": [{"kind": "solve_schedule_grid"}]})
+        await session._execute_tool(ws, ev_dup, stop_ev, stop_ev)
+        resp_s2 = sent[-1]["toolResponse"]["functionResponses"][0]["response"]
+        assert resp_s2["ok"] is True and resp_s2["status"] == "already_running"
+        assert submitted == [["solve_schedule_grid"]]
+
+        # Once solver finishes (running=False), subsequent click proceeds immediately
+        running_flag["on"] = False
+        ev_click2 = _ToolCallEvent(call_id="c2", name="act", args={"steps": [{"kind": "click", "target": "@xy:900,800"}]})
+        await session._execute_tool(ws, ev_click2, stop_ev, stop_ev)
+        assert submitted == [["solve_schedule_grid"], ["click"]]
+
+    asyncio.run(_run())
+
+
 
 
 
