@@ -18,15 +18,15 @@ from typing import Any
 
 import pytest
 
-from skydive.seat_apps import find_chromium_binary
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.hypr_ipc import HyprIPC
-from skydive.input_guard import InputGuard
-from skydive.native_client import find_wl_binary
-from skydive.runtime import DesktopSessionOwner, build_runtime
-from skydive.seat import SeatConfig, SeatManager
-from skydive.session_registry import SessionRegistry
-from skydive.timing import monotonic_ms
+from seatbox.seat_apps import find_chromium_binary
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.hypr_ipc import HyprIPC
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import find_wl_binary
+from seatbox.runtime import DesktopSessionOwner, build_runtime
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.session_registry import SessionRegistry
+from seatbox.timing import monotonic_ms
 
 
 def _free_port() -> int:
@@ -177,7 +177,7 @@ def _run_seat_atspi_set_and_read(seat_env: dict[str, str], value: str) -> dict[s
 
     code = (
         "import dataclasses, json, sys; "
-        "from skydive.ax_tree import AXTreeDiffer; "
+        "from seatbox.ax_tree import AXTreeDiffer; "
         "val = sys.argv[1]; "
         "ax = AXTreeDiffer(); "
         "set_res = ax.set_editable_text(value=val, app_filter='zenity', require_focused=False); "
@@ -199,7 +199,7 @@ def _run_seat_atspi_set_and_read(seat_env: dict[str, str], value: str) -> dict[s
 @pytest.mark.asyncio
 async def test_phase2_lock_race_blocked_without_interference():
     if not shutil.which("sway") or not find_wl_binary()[0].exists():
-        pytest.skip("sway or skydive_wl unavailable")
+        pytest.skip("sway or seatbox_wl unavailable")
 
     mgr = SeatManager()
     created = mgr.create(SeatConfig(seat_id="p2-lock-race", width=1280, height=720))
@@ -236,7 +236,7 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
     zenity_bin = shutil.which("zenity")
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not zenity_bin or not wl_bin.exists():
-        pytest.skip("sway, chromium, zenity, or skydive_wl not installed")
+        pytest.skip("sway, chromium, zenity, or seatbox_wl not installed")
 
     # Record host desktop canary BEFORE soak (read-only; never mutated)
     host_env_before = {
@@ -250,13 +250,13 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
     oracle = _SoakWebOracle()
     url = oracle.start()
     registry = SessionRegistry(default_runtime=build_runtime())
-    profile_dir = Path(tempfile.mkdtemp(prefix="skydive-p2-chrome-"))
+    profile_dir = Path(tempfile.mkdtemp(prefix="seatbox-p2-chrome-"))
     tracked_pids: list[int] = []
     chrome: subprocess.Popen[Any] | None = None
     zenity: subprocess.Popen[Any] | None = None
 
     try:
-        # Boot 2 concurrent isolated seats via SessionRegistry (auto-acquires locks & starts skydive_wl)
+        # Boot 2 concurrent isolated seats via SessionRegistry (auto-acquires locks & starts seatbox_wl)
         res1, res2 = await asyncio.gather(
             registry.create_seat(SeatConfig(seat_id="p2-s1", width=1920, height=1080, scale=1.0)),
             registry.create_seat(SeatConfig(seat_id="p2-s2", width=1920, height=1080, scale=1.5)),
@@ -276,7 +276,7 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
         subprocess.run(["swaymsg", "default_border none"], env=seat1.env, check=True, timeout=5.0)
         subprocess.run(["swaymsg", "default_border none"], env=seat2.env, check=True, timeout=5.0)
 
-        from skydive.seat_apps import chromium_env_flags
+        from seatbox.seat_apps import chromium_env_flags
 
         # Seat 1 app: Chromium on 1920x1080@1
         chrome = subprocess.Popen(
@@ -517,7 +517,7 @@ async def test_phase2_parallel_isolated_seat_50_job_soak():
             f"Isolated seat window leaked onto host compositor: {host_clients_after}"
         )
 
-        ev_path = os.environ.get("SKYDIVE_T0016_EVIDENCE_PATH")
+        ev_path = os.environ.get("SEATBOX_T0016_EVIDENCE_PATH")
         if ev_path:
             out = Path(ev_path)
             out.parent.mkdir(parents=True, exist_ok=True)

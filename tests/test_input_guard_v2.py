@@ -5,11 +5,11 @@ import time
 
 import pytest
 
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.hypr_ipc import HyprIPC
-from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
-from skydive.runtime import build_runtime
-from skydive.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.hypr_ipc import HyprIPC
+from seatbox.input_guard import InputGuard, QuietPeriods, UserInputConflict
+from seatbox.runtime import build_runtime
+from seatbox.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
 
 
 class _ContentionDesktop:
@@ -128,7 +128,7 @@ async def test_keyboard_takeover_blocks_mutations_and_rejects_stale_observation_
     assert bad_res["ok"] is False and bad_res["status"] == "blocked"
     assert rt.guard.takeover_active is True
 
-    # Fresh observation clears lockout cleanly (recorded with current epoch & active window, as skydive_snapshot does)
+    # Fresh observation clears lockout cleanly (recorded with current epoch & active window, as seatbox_snapshot does)
     cur_win = rt.client.hypr.active_window() if rt.client.hypr.available else None
     fresh_frame = FrameMeta(2, rt.fence.generation, epoch_ms() + 10, monotonic_ms(), 1280, 720, 1920, 1080, 1.0, 1.0, "h2", b"\xff\xd8\xff\xd9")
     fresh_obs = rt.observations.record(fresh_frame, window=cur_win)

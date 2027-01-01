@@ -5,11 +5,11 @@ import time
 
 import pytest
 
-from skydive.audio_stream import SeatAudioTranscriber, audio_asr_available
-from skydive.speech_control import addressed_stop
+from seatbox.audio_stream import SeatAudioTranscriber, audio_asr_available
+from seatbox.speech_control import addressed_stop
 
 np = pytest.importorskip("numpy")
-from skydive.audio_dsp import AudioDSP, estimate_bpm, matches_phrase
+from seatbox.audio_dsp import AudioDSP, estimate_bpm, matches_phrase
 
 
 def test_dsp_irregular_packets_attack_not_release_and_timing():

@@ -8,15 +8,15 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.doctor import run_doctor
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard, UserInputConflict
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.native_client import DEFAULT_WL_BIN
-from skydive.server import create_app
-from skydive.streaming_parser import StreamingCommandParser
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
-from skydive.window_control import WindowControlError, plan_window_actions
+from seatbox.doctor import run_doctor
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard, UserInputConflict
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.native_client import DEFAULT_WL_BIN
+from seatbox.server import create_app
+from seatbox.streaming_parser import StreamingCommandParser
+from seatbox.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from seatbox.window_control import WindowControlError, plan_window_actions
 
 
 class _RecordingClient:
@@ -128,12 +128,12 @@ async def test_release_all_continues_on_error_and_reports_count():
 
 @pytest.mark.asyncio
 async def test_mcp_batch_does_not_mutate_default_settings():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.executor.execute = AsyncMock(return_value={"ok": True})
     assert server.executor.settings.coord_space == "normalized"
     assert server.executor.settings.cursor_speed == "fast"
-    await server._call_tool("skydive_batch", {
+    await server._call_tool("seatbox_batch", {
         "actions": [{"type": "click", "x": 10, "y": 10}],
         "coord_space": "screen",
         "cursor_speed": "deliberate",
@@ -147,10 +147,10 @@ async def test_mcp_batch_does_not_mutate_default_settings():
 
 @pytest.mark.asyncio
 async def test_mcp_batch_handles_user_input_conflict_cleanly():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.executor.execute = AsyncMock(side_effect=[{"ok": True}, UserInputConflict("pointer moved")])
-    res = await server._call_tool("skydive_batch", {
+    res = await server._call_tool("seatbox_batch", {
         "actions": [{"type": "move"}, {"type": "click"}, {"type": "press"}],
         "snapshot_after": False,
     })
@@ -171,27 +171,27 @@ async def test_mcp_batch_handles_user_input_conflict_cleanly():
     ([10, 10, 50], "normalized"),
 ])
 def test_mcp_resolve_crop_rejects_invalid_bounds(crop, space):
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     with pytest.raises(ValueError):
         server._resolve_crop(crop, space)
 
 
 @pytest.mark.asyncio
 async def test_mcp_last_hash_tracks_scale_and_quality():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.client.capture = AsyncMock(return_value=_frame(1, "h1"))
     server._settle_capture = AsyncMock(return_value=_frame(2, "h2"))
     server.executor.execute = AsyncMock(return_value={"ok": True})
 
     # Non-default quality invalidates settle comparison against default batch capture.
-    await server._call_tool("skydive_snapshot", {"scale": 0.6667, "quality": 50})
-    await server._call_tool("skydive_batch", {"actions": [{"type": "click"}]})
+    await server._call_tool("seatbox_snapshot", {"scale": 0.6667, "quality": 50})
+    await server._call_tool("seatbox_batch", {"actions": [{"type": "click"}]})
     assert server._settle_capture.await_args.args[0] == ""
 
     # Default scale+quality preserves settle comparison.
-    await server._call_tool("skydive_snapshot", {"scale": 0.6667, "quality": 82})
-    await server._call_tool("skydive_batch", {"actions": [{"type": "click"}]})
+    await server._call_tool("seatbox_snapshot", {"scale": 0.6667, "quality": 82})
+    await server._call_tool("seatbox_batch", {"actions": [{"type": "click"}]})
     assert server._settle_capture.await_args.args[0] == "h1"
 
 
@@ -284,8 +284,8 @@ async def test_agent_shared_runtime_does_not_restart_or_close_daemon():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from skydive.agent import SkydiveAgent
-    from skydive.runtime import SkydiveRuntime
+    from seatbox.agent import SeatboxAgent
+    from seatbox.runtime import SeatboxRuntime
 
     client = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
     executor = SimpleNamespace(release_all=AsyncMock())
@@ -300,8 +300,8 @@ async def test_agent_shared_runtime_does_not_restart_or_close_daemon():
         executor=executor,
         sync_cursor=sync_cursor,
     )
-    assert isinstance(rt, SimpleNamespace) and SkydiveRuntime is not None
-    agent = SkydiveAgent(runtime=rt)  # type: ignore[arg-type]
+    assert isinstance(rt, SimpleNamespace) and SeatboxRuntime is not None
+    agent = SeatboxAgent(runtime=rt)  # type: ignore[arg-type]
     info = await agent.start()
     assert info["shared_runtime"] is True
     client.start.assert_not_awaited()
@@ -315,9 +315,9 @@ async def test_agent_shared_runtime_does_not_restart_or_close_daemon():
 async def test_mcp_subtask_reuses_runtime_and_clears_last_hash(monkeypatch):
     from unittest.mock import AsyncMock
 
-    from skydive.mcp_server import SkydiveMCPServer
+    from seatbox.mcp_server import SeatboxMCPServer
 
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     srv._ensure_started = AsyncMock()
     srv._last_hash = "deadbeef"
     captured = {}
@@ -329,8 +329,8 @@ async def test_mcp_subtask_reuses_runtime_and_clears_last_hash(monkeypatch):
 
         run = AsyncMock(return_value={"ok": True, "finished": True, "reason": "done"})
 
-    monkeypatch.setattr("skydive.mcp_server.SkydiveAgent", FakeAgent)
-    out = await srv._call_tool("skydive_run_subtask", {"goal": "click ok", "api_key": "k"})
+    monkeypatch.setattr("seatbox.mcp_server.SeatboxAgent", FakeAgent)
+    out = await srv._call_tool("seatbox_run_subtask", {"goal": "click ok", "api_key": "k"})
     assert json.loads(out["content"][0]["text"])["ok"] is True
     assert captured["runtime"] is srv._rt
     assert captured["config"].api_key == "k"

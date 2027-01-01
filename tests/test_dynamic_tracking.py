@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from skydive.tracking import analyze_reveal_and_motion_burst
+from seatbox.tracking import analyze_reveal_and_motion_burst
 
 
 def texture_frames(seed, row, direction=1):
@@ -51,7 +51,7 @@ async def test_lost_feed_during_motion_never_clicks_last_known_location():
 
     from PIL import Image
 
-    from skydive.fast_actor import ActorStep, FastActor
+    from seatbox.fast_actor import ActorStep, FastActor
 
     class Stream:
         width, height, hypr = 640, 400, None

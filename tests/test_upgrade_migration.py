@@ -9,15 +9,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.migrations import (
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.migrations import (
     TARGET_PROCEDURES_SCHEMA_VERSION,
     migrate_procedures_store,
     rollback_procedures_store,
 )
-from skydive.procedures import ProcedureRunner, ProcedureStore
-from skydive.router import ActionContext, ActionRouter
-from skydive.timing import FrameMeta, epoch_ms, monotonic_ms
+from seatbox.procedures import ProcedureRunner, ProcedureStore
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.timing import FrameMeta, epoch_ms, monotonic_ms
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -73,22 +73,22 @@ def _fake_frame(fid: int, gen: int = 1) -> FrameMeta:
     return FrameMeta(fid, gen, epoch_ms() + fid, monotonic_ms(), 1280, 720, 1920, 1080, 1.0, 1.0, f"fh-{fid}", b"\xff\xd8\xff\xd9")
 
 
-async def _run_v2_mcp_client_sequence(srv: SkydiveMCPServer) -> dict[str, Any]:
+async def _run_v2_mcp_client_sequence(srv: SeatboxMCPServer) -> dict[str, Any]:
     """Synthetic a5dee90-era v2 MCP client script: snapshot -> batch -> set_value -> resume."""
-    r_snap = json.loads((await srv._call_tool("skydive_snapshot", {}))["content"][0]["text"])
+    r_snap = json.loads((await srv._call_tool("seatbox_snapshot", {}))["content"][0]["text"])
     obs_id = r_snap["observation_id"]
 
-    r_batch = json.loads((await srv._call_tool("skydive_batch", {
+    r_batch = json.loads((await srv._call_tool("seatbox_batch", {
         "actions": [{"type": "vfs", "op": "write", "path": "upgrade_check.txt", "content": "ok-v2"}],
         "snapshot_after": False,
     }))["content"][0]["text"])
 
-    r_set = json.loads((await srv._call_tool("skydive_set_value", {
+    r_set = json.loads((await srv._call_tool("seatbox_set_value", {
         "target": "Invoice Code",
         "value": "INV-2026-café",
     }))["content"][0]["text"])
 
-    r_resume = json.loads((await srv._call_tool("skydive_resume", {
+    r_resume = json.loads((await srv._call_tool("seatbox_resume", {
         "observation_id": obs_id,
     }))["content"][0]["text"])
 
@@ -103,10 +103,10 @@ async def _run_v2_mcp_client_sequence(srv: SkydiveMCPServer) -> dict[str, Any]:
     }
 
 
-def _make_stub_mcp_server() -> SkydiveMCPServer:
-    from skydive.ax_tree import ReadbackResult, SemanticActionResult
+def _make_stub_mcp_server() -> SeatboxMCPServer:
+    from seatbox.ax_tree import ReadbackResult, SemanticActionResult
 
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     srv._ensure_started = AsyncMock()
     srv.client.hypr = type("_H", (), {"available": False})()  # type: ignore[assignment]
     srv.client.capture = AsyncMock(return_value=_fake_frame(1, gen=1))  # type: ignore[method-assign]
@@ -140,11 +140,11 @@ async def test_upgrade_migration_idempotent_rollback_and_v2_client_parity(tmp_pa
     original_bytes = (json.dumps(original_payload, indent=2) + "\n").encode("utf-8")
     store_path.write_bytes(original_bytes)
 
-    # 1. Verify synthetic ~/.local/bin/skydive-style symlink -> repo bin/skydive
+    # 1. Verify synthetic ~/.local/bin/seatbox-style symlink -> repo bin/seatbox
     fake_bin_dir = tmp_path / "local_bin"
     fake_bin_dir.mkdir()
-    symlink_bin = fake_bin_dir / "skydive"
-    symlink_bin.symlink_to(REPO_ROOT / "bin" / "skydive")
+    symlink_bin = fake_bin_dir / "seatbox"
+    symlink_bin.symlink_to(REPO_ROOT / "bin" / "seatbox")
     sym_run = subprocess.run([str(symlink_bin), "--help"], capture_output=True, text=True, timeout=10)
     assert sym_run.returncode == 0 and "doctor" in sym_run.stdout and "proc" in sym_run.stdout
 

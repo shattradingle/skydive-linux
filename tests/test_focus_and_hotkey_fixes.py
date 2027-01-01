@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard, UserInputConflict
-from skydive.keymap import MOD_CTRL, MOD_SHIFT
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.runtime import build_runtime
-from skydive.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard, UserInputConflict
+from seatbox.keymap import MOD_CTRL, MOD_SHIFT
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.runtime import build_runtime
+from seatbox.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
 
 
 class _WarpHypr:
@@ -88,8 +88,8 @@ def _frame(fid: int = 1, h: str = "h1") -> FrameMeta:
 
 
 @pytest.mark.asyncio
-async def test_skydive_focus_syncs_cursor_and_window_preventing_false_input_guard_conflict():
-    server = SkydiveMCPServer()
+async def test_seatbox_focus_syncs_cursor_and_window_preventing_false_input_guard_conflict():
+    server = SeatboxMCPServer()
     client = _RecordingWarpClient()
     server._rt.client = client  # type: ignore[assignment]
     server.client = client  # type: ignore[assignment]
@@ -100,7 +100,7 @@ async def test_skydive_focus_syncs_cursor_and_window_preventing_false_input_guar
     await server._rt.sync_cursor()
     server.guard.mark_synthetic_window("0xT3CODE")
 
-    focus_res = await server._call_tool("skydive_focus", {"window_class": "discord"})
+    focus_res = await server._call_tool("seatbox_focus", {"window_class": "discord"})
     focus_payload = json.loads(focus_res["content"][0]["text"])
     assert focus_payload["ok"] is True
     assert focus_payload["cursor"] == [485, 788]
@@ -109,7 +109,7 @@ async def test_skydive_focus_syncs_cursor_and_window_preventing_false_input_guar
     assert server.guard.expected_cursor == (485, 788)
     assert server.guard.expected_window_addr == "0xDISCORD"
 
-    batch_res = await server._call_tool("skydive_batch", {
+    batch_res = await server._call_tool("seatbox_batch", {
         "actions": [{"type": "hotkey", "keys": ["ctrl", "k"]}],
         "snapshot_after": False,
     })
@@ -163,7 +163,7 @@ async def test_batch_switch_workspace_syncs_cursor_and_window():
 
 @pytest.mark.asyncio
 async def test_snapshot_reports_live_os_cursor_without_masking_human_drift():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     client = _RecordingWarpClient()
     server._rt.client = client  # type: ignore[assignment]
     server.client = client  # type: ignore[assignment]
@@ -176,7 +176,7 @@ async def test_snapshot_reports_live_os_cursor_without_masking_human_drift():
     server.guard.mark_synthetic_cursor(100, 100)
     server.executor._synced_cursor = True
 
-    snap = await server._call_tool("skydive_snapshot", {})
+    snap = await server._call_tool("seatbox_snapshot", {})
     meta = json.loads(snap["content"][0]["text"])
     assert meta["cursor"] == [1702, 920]
     # Snapshot must NOT silently clear human pointer drift from InputGuard

@@ -22,23 +22,23 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.adapters.electron_helper import ElectronHybridHelper
-from skydive.adapters.terminal_adapter import TerminalAdapter
-from skydive.ax_tree import AXTreeDiffer, ReadbackResult, SemanticActionResult
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.hub import SwarmSeatHub
-from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient
-from skydive.navigation import VirtualizedListMatcher, locate_in_toolbar_tiles, run_scroll_until
-from skydive.policy import SecurityPolicy
-from skydive.privacy_mask import mask_jpeg_regions
-from skydive.procedures import Procedure, ProcedureRunner, ProcedureStep
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
-from skydive.timing import FrameSubmissionFence, monotonic_ms
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.adapters.electron_helper import ElectronHybridHelper
+from seatbox.adapters.terminal_adapter import TerminalAdapter
+from seatbox.ax_tree import AXTreeDiffer, ReadbackResult, SemanticActionResult
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.hub import SwarmSeatHub
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import NativeWaylandClient
+from seatbox.navigation import VirtualizedListMatcher, locate_in_toolbar_tiles, run_scroll_until
+from seatbox.policy import SecurityPolicy
+from seatbox.privacy_mask import mask_jpeg_regions
+from seatbox.procedures import Procedure, ProcedureRunner, ProcedureStep
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.timing import FrameSubmissionFence, monotonic_ms
 from tests.fixtures_heldout20.gtk_apps import GTK_PREFS_APP_SRC
 from tests.fixtures_heldout20.web_pages import HeldOutWebServer
 
@@ -108,11 +108,11 @@ def _run_5_gtk_heldout_workflows(seat_env: dict[str, str], tmp_dir: Path) -> lis
         f"""import asyncio, json, subprocess, sys, time
 from pathlib import Path
 from types import SimpleNamespace
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.baton import BatonController
-from skydive.router import ActionContext, ActionRouter
-from skydive.timing import FrameSubmissionFence, monotonic_ms
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.baton import BatonController
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.timing import FrameSubmissionFence, monotonic_ms
 
 state_file = Path({str(state_file)!r})
 p = subprocess.Popen(
@@ -294,7 +294,7 @@ async def test_heldout20_real_world_benchmark(tmp_path: Path):
     ho10_doc = ws_dir / "ho10_export.csv"
     ho10_doc.write_text("ledger,total\nQ4,4200\n", encoding="utf-8")
     ho18_src = ws_dir / "ho18_artifact.bin"
-    ho18_src.write_bytes(b"Skydive held-out artifact payload 2026-12-25\n")
+    ho18_src.write_bytes(b"Seatbox held-out artifact payload 2026-12-25\n")
     expected_sha256 = hashlib.sha256(ho18_src.read_bytes()).hexdigest()
 
     web = HeldOutWebServer()

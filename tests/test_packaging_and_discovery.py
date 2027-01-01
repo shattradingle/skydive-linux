@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_find_wl_binary_precedence(monkeypatch, tmp_path):
-    from skydive.native_client import find_wl_binary
+    from seatbox.native_client import find_wl_binary
 
     explicit = tmp_path / "explicit_wl"
     explicit.write_text("#!/bin/sh\n")
@@ -24,17 +24,17 @@ def test_find_wl_binary_precedence(monkeypatch, tmp_path):
     env_bin = tmp_path / "env_wl"
     env_bin.write_text("#!/bin/sh\n")
     env_bin.chmod(0o755)
-    monkeypatch.setenv("SKYDIVE_WL_BIN", str(env_bin))
+    monkeypatch.setenv("SEATBOX_WL_BIN", str(env_bin))
     path, source = find_wl_binary()
     assert path == env_bin and source == "env"
 
-    monkeypatch.delenv("SKYDIVE_WL_BIN", raising=False)
+    monkeypatch.delenv("SEATBOX_WL_BIN", raising=False)
     path_dir = tmp_path / "bin"
     path_dir.mkdir()
-    path_bin = path_dir / "skydive_wl"
+    path_bin = path_dir / "seatbox_wl"
     path_bin.write_text("#!/bin/sh\n")
     path_bin.chmod(0o755)
-    monkeypatch.setattr("skydive.native_client.DEFAULT_WL_BIN", tmp_path / "missing_repo_bin")
+    monkeypatch.setattr("seatbox.native_client.DEFAULT_WL_BIN", tmp_path / "missing_repo_bin")
     monkeypatch.setenv("PATH", str(path_dir))
     path, source = find_wl_binary()
     assert path == path_bin and source == "path"
@@ -42,7 +42,7 @@ def test_find_wl_binary_precedence(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_doctor_reports_missing_compositor_diagnostic(monkeypatch):
-    from skydive.doctor import run_doctor
+    from seatbox.doctor import run_doctor
 
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
@@ -59,7 +59,7 @@ def test_native_makefile_builds_from_clean_archive_parallel(tmp_path):
     native_dst = tmp_path / "native"
     shutil.copytree(ROOT / "native" / "protocols", native_dst / "protocols")
     shutil.copy2(ROOT / "native" / "Makefile", native_dst / "Makefile")
-    shutil.copy2(ROOT / "native" / "skydive_wl.c", native_dst / "skydive_wl.c")
+    shutil.copy2(ROOT / "native" / "seatbox_wl.c", native_dst / "seatbox_wl.c")
     assert not (native_dst / "gen").exists()
 
     res = subprocess.run(
@@ -69,13 +69,13 @@ def test_native_makefile_builds_from_clean_archive_parallel(tmp_path):
         timeout=30,
     )
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-    assert (native_dst / "skydive_wl").is_file()
+    assert (native_dst / "seatbox_wl").is_file()
     assert (native_dst / "gen" / "wlr-screencopy-unstable-v1-protocol.c").is_file()
     assert (native_dst / "gen" / "wlr-screencopy-unstable-v1-client-protocol.h").is_file()
 
 
 def test_pyproject_setuptools_package_discovery_clean():
-    """Verify pyproject.toml package discovery selects only skydive.* in flat layout without needing setuptools at test runtime."""
+    """Verify pyproject.toml package discovery selects only seatbox.* in flat layout without needing setuptools at test runtime."""
     import fnmatch
     import tomllib
 
@@ -84,7 +84,7 @@ def test_pyproject_setuptools_package_discovery_clean():
     find_cfg = data.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {})
     includes = list(find_cfg.get("include", ["*"]))
     excludes = list(find_cfg.get("exclude", []))
-    assert "skydive*" in includes
+    assert "seatbox*" in includes
 
     # Pure-stdlib flat-layout package discovery matching setuptools.PackageFinder rules
     discovered: list[str] = []
@@ -100,8 +100,8 @@ def test_pyproject_setuptools_package_discovery_clean():
         ):
             discovered.append(pkg)
 
-    assert "skydive" in discovered
-    assert all(p == "skydive" or p.startswith("skydive.") for p in discovered), f"unexpected packages: {discovered}"
+    assert "seatbox" in discovered
+    assert all(p == "seatbox" or p.startswith("seatbox.") for p in discovered), f"unexpected packages: {discovered}"
 
     # Cross-check against setuptools.find_packages when setuptools is available
     try:
@@ -118,7 +118,7 @@ def test_cli_works_outside_checkout_with_pythonpath(tmp_path):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
     res = subprocess.run(
-        [sys.executable, "-m", "skydive.cli", "--help"],
+        [sys.executable, "-m", "seatbox.cli", "--help"],
         cwd=str(tmp_path),
         env=env,
         capture_output=True,
@@ -126,4 +126,4 @@ def test_cli_works_outside_checkout_with_pythonpath(tmp_path):
         timeout=10,
     )
     assert res.returncode == 0
-    assert "skydive" in res.stdout
+    assert "seatbox" in res.stdout

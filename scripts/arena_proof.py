@@ -1,4 +1,4 @@
-"""Offline verification of Skydive-Arena ladder exports. No model or browser."""
+"""Offline verification of Seatbox-Arena ladder exports. No model or browser."""
 from __future__ import annotations
 
 import argparse
@@ -65,7 +65,7 @@ def check_export(code: str, data: dict) -> dict:
 
 
 def reference(readme: Path) -> dict:
-    line = next(line for line in readme.read_text().splitlines() if line.startswith("| Skydive |"))
+    line = next(line for line in readme.read_text().splitlines() if line.startswith("| Seatbox |"))
     parts = [float(x) for x in line.strip("|").split("|")[1:]]
     vals = dict(zip(TASKS, parts[:-1], strict=True))
     require(round(statistics.mean(vals.values()), 1) == parts[-1], "reference mismatch")

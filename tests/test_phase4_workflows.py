@@ -31,14 +31,14 @@ from typing import Any
 
 import pytest
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.compiler import TraceCompiler
-from skydive.procedures import ProcedureRunner, ProcedureStore
-from skydive.router import ActionContext, ActionRouter
-from skydive.runtime import build_runtime
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher
-from skydive.telemetry import TaskTrace
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.compiler import TraceCompiler
+from seatbox.procedures import ProcedureRunner, ProcedureStore
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.runtime import build_runtime
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher
+from seatbox.telemetry import TaskTrace
 
 
 HAS_LIVE_DEPS = bool(shutil.which("sway") and shutil.which("dbus-run-session"))
@@ -162,7 +162,7 @@ save_label = sys.argv[2]
 
 class PrefsApp(Gtk.Application):
     def do_activate(self):
-        win = Gtk.ApplicationWindow(application=self, title="Skydive Prefs")
+        win = Gtk.ApplicationWindow(application=self, title="Seatbox Prefs")
         win.set_default_size(420, 260)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         win.set_child(box)
@@ -196,12 +196,12 @@ PrefsApp().run([])
     driver_script.write_text(
         f"""import asyncio, json, subprocess, sys, time
 from pathlib import Path
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.compiler import TraceCompiler
-from skydive.procedures import ProcedureRunner, ProcedureStore
-from skydive.router import ActionContext, ActionRouter
-from skydive.telemetry import TaskTrace
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.compiler import TraceCompiler
+from seatbox.procedures import ProcedureRunner, ProcedureStore
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.telemetry import TaskTrace
 
 state_file = Path({str(state_file)!r})
 store = ProcedureStore({str(store_path)!r})

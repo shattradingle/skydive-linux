@@ -14,13 +14,13 @@ from typing import Any
 
 import pytest
 
-from skydive.seat_apps import find_chromium_binary
-from skydive.executor import DesktopExecutor
-from skydive.input_guard import InputGuard
-from skydive.native_client import find_wl_binary
-from skydive.seat import SeatConfig, SeatManager
-from skydive.timing import FrameSubmissionFence
-from skydive.window_control import WindowControlError, WindowController
+from seatbox.seat_apps import find_chromium_binary
+from seatbox.executor import DesktopExecutor
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import find_wl_binary
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.timing import FrameSubmissionFence
+from seatbox.window_control import WindowControlError, WindowController
 
 
 def _free_port() -> int:
@@ -42,7 +42,7 @@ class _InputProbeServer:
     def start(self) -> str:
         probe = self
         html = b"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Skydive Input Watchdog Probe</title>
+<html><head><meta charset="utf-8"><title>Seatbox Input Watchdog Probe</title>
 <style>html, body { margin: 0; width: 100vw; height: 100vh; background: #111; color: #eee; }</style>
 </head>
 <body tabindex="0">
@@ -248,7 +248,7 @@ async def test_xwayland_window_control_focus_loss_after_warp_and_clipboard_settl
 def test_held_key_and_button_array_clamping_and_dedup():
     wl_bin, _ = find_wl_binary()
     if not shutil.which("sway") or not wl_bin.exists():
-        pytest.skip("sway or skydive_wl binary not available")
+        pytest.skip("sway or seatbox_wl binary not available")
 
     mgr = SeatManager()
     created = mgr.create(SeatConfig(seat_id="wd-clamp", width=1280, height=720))
@@ -311,7 +311,7 @@ def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
     chromium_bin = find_chromium_binary()
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not wl_bin.exists():
-        pytest.skip("sway, chromium, or skydive_wl not installed")
+        pytest.skip("sway, chromium, or seatbox_wl not installed")
 
     probe = _InputProbeServer()
     url = probe.start()
@@ -321,12 +321,12 @@ def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
     seat = mgr.attach("wd-eof")
     assert seat is not None
 
-    profile_dir = Path(tempfile.mkdtemp(prefix="skydive-wd-chrome-"))
+    profile_dir = Path(tempfile.mkdtemp(prefix="seatbox-wd-chrome-"))
     chrome: subprocess.Popen[Any] | None = None
 
     try:
         subprocess.run(["swaymsg", "default_border none"], env=seat.env, check=True, timeout=5.0)
-        from skydive.seat_apps import chromium_env_flags
+        from seatbox.seat_apps import chromium_env_flags
 
         chrome = subprocess.Popen(
             [
@@ -393,7 +393,7 @@ def test_live_sway_eof_watchdog_releases_held_modifiers_and_buttons():
         # Simulate parent Python SIGKILL: abruptly close stdin WITHOUT sending release or QUIT!
         p1.stdin.close()
         rc = p1.wait(timeout=2.0)
-        assert rc == 0, f"skydive_wl exited with {rc} on EOF"
+        assert rc == 0, f"seatbox_wl exited with {rc} on EOF"
 
         # Verify Chromium received release events from the EOF watchdog
         assert probe.wait_for(lambda e: e.get("type") == "pointerup", timeout_s=3.0) is not None

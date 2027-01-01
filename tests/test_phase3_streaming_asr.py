@@ -11,10 +11,10 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 
-import skydive.audio_stream as audio_stream_mod
-from skydive.audio_stream import SeatAudioTranscriber, SpeechEvent, WordSpan
-from skydive.timing import monotonic_ms, monotonic_s
-from skydive.vad import VoiceActivityDetector
+import seatbox.audio_stream as audio_stream_mod
+from seatbox.audio_stream import SeatAudioTranscriber, SpeechEvent, WordSpan
+from seatbox.timing import monotonic_ms, monotonic_s
+from seatbox.vad import VoiceActivityDetector
 
 
 def _make_voiced_pcm16(duration_s: float, *, rate: int = 16000, amp: float = 0.25) -> bytes:
@@ -317,7 +317,7 @@ def test_onnx_vad_20ms_framing_and_error_fallback(tmp_path, monkeypatch: pytest.
     # Explicit empty model_path forces spectral fallback even if env var is set
     fake_model_file = tmp_path / "silero_vad.onnx"
     fake_model_file.write_bytes(b"fake-onnx")
-    monkeypatch.setenv("SKYDIVE_VAD_ONNX", str(fake_model_file))
+    monkeypatch.setenv("SEATBOX_VAD_ONNX", str(fake_model_file))
     vad_forced_spectral = VoiceActivityDetector(model_path="")
     assert vad_forced_spectral.backend == "spectral"
 

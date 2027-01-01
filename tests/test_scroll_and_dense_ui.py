@@ -6,11 +6,11 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.navigation import VirtualizedListMatcher, locate_in_toolbar_tiles, split_toolbar_tiles
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.navigation import VirtualizedListMatcher, locate_in_toolbar_tiles, split_toolbar_tiles
+from seatbox.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
 
 
 class _Virtualized500RowHarness:

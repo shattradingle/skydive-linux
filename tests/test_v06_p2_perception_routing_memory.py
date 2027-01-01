@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.app_memory import AppMemoryStore
-from skydive.chunk_planner import TieredPlannerRouter
-from skydive.pointing import PointingResult, locate_target_consensus, parse_coordinate_contract, parse_point
-from skydive.som import build_som_index
-from skydive.ui_detector import detect_ui_elements
+from seatbox.app_memory import AppMemoryStore
+from seatbox.chunk_planner import TieredPlannerRouter
+from seatbox.pointing import PointingResult, locate_target_consensus, parse_coordinate_contract, parse_point
+from seatbox.som import build_som_index
+from seatbox.ui_detector import detect_ui_elements
 
 
 # ---------------------------------------------------------------------------

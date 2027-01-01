@@ -10,15 +10,15 @@ from typing import Any
 
 import pytest
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter, validate_cdp_url
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter, validate_cdp_url
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
 
 TESTBED_HTML = br"""<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>Skydive T0019 20-Flow Testbed</title>
+<head><meta charset="utf-8"><title>Seatbox T0019 20-Flow Testbed</title>
 <style>
   body { font-family: sans-serif; margin: 16px; }
   .row { margin: 8px 0; }
@@ -257,10 +257,10 @@ async def test_live_seat_browser_cdp_20_flows_and_negative_guards():
         assert "TOP_SECRET_PW_999" not in json.dumps(snap)
         assert "<protected>" in snap["text"]
 
-        # Verify MCP skydive_dom tool returns the same compact password-safe snapshot
-        mcp = SkydiveMCPServer()
+        # Verify MCP seatbox_dom tool returns the same compact password-safe snapshot
+        mcp = SeatboxMCPServer()
         try:
-            dom_res = await mcp._call_tool("skydive_dom", {"cdp_url": cdp_url, "max_elements": 60})
+            dom_res = await mcp._call_tool("seatbox_dom", {"cdp_url": cdp_url, "max_elements": 60})
             dom_payload = json.loads(dom_res["content"][0]["text"])
             assert dom_payload["ok"] is True and dom_payload["image_bytes"] == 0
             assert "TOP_SECRET_PW_999" not in json.dumps(dom_payload)

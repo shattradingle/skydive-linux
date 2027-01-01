@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.audio_stream import SeatAudioTranscriber
-from skydive.chunk_planner import _parse_steps_list
-from skydive.fast_actor import ActorStep, FastActor
+from seatbox.audio_stream import SeatAudioTranscriber
+from seatbox.chunk_planner import _parse_steps_list
+from seatbox.fast_actor import ActorStep, FastActor
 
 
 def frame(x=None):
@@ -147,7 +147,7 @@ async def test_audio_trigger_from_live_events():
 
 
 async def test_chrome_guard_blocks_sound_on_even_when_goal_mentions_sound():
-    from skydive.pointing import PointingResult
+    from seatbox.pointing import PointingResult
 
     seat = Seat()
     actor = FastActor(seat, guard_session_chrome=True)

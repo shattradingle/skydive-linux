@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from skydive.pip_cockpit import (
+from seatbox.pip_cockpit import (
     MIDNIGHT_TEAL_CSS,
     PipCockpitController,
     PipSeatState,

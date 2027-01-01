@@ -11,20 +11,20 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.contracts import validate_action
-from skydive.control_socket import HYPR_BINDS_SNIPPET
-from skydive.desktop_app import (
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.contracts import validate_action
+from seatbox.control_socket import HYPR_BINDS_SNIPPET
+from seatbox.desktop_app import (
     LocalWhisperPTT,
     format_receipt_status,
     probe_model_connections,
     render_desktop_cockpit_html,
     run_try_offline_demo,
 )
-from skydive.policy import SecurityPolicy
-from skydive.streaming_parser import GuardedStreamDispatcher, StepsFirstActionParser
-from skydive.timing import FrameMeta
-from skydive.visual_stream import SeatCaptureHub, compute_change_bbox, extract_dirty_crop, is_region_stable
+from seatbox.policy import SecurityPolicy
+from seatbox.streaming_parser import GuardedStreamDispatcher, StepsFirstActionParser
+from seatbox.timing import FrameMeta
+from seatbox.visual_stream import SeatCaptureHub, compute_change_bbox, extract_dirty_crop, is_region_stable
 
 
 def _rgb_jpeg(arr: np.ndarray) -> bytes:

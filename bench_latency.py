@@ -6,9 +6,9 @@ import math
 import statistics
 from itertools import count
 
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.native_client import NativeWaylandClient
-from skydive.timing import monotonic_ms
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.native_client import NativeWaylandClient
+from seatbox.timing import monotonic_ms
 
 
 def _stats(samples):
@@ -31,13 +31,13 @@ async def benchmark(n, *, include_diff=False, as_json=False):
     if n < 1:
         raise ValueError("sample count must be positive")
     out = {}
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     try:
         for name, args in [("snapshot", {}), ("batch", {"actions": []})]:
             times = []
             for _ in range(n + 1):
                 start = monotonic_ms()
-                result = await server._call_tool("skydive_" + name, args)
+                result = await server._call_tool("seatbox_" + name, args)
                 metadata, image = result["content"]
                 if not image.get("data") or (name == "batch" and not json.loads(metadata["text"])["ok"]):
                     raise RuntimeError(f"{name} did not return a successful capture")

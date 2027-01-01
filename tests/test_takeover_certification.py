@@ -1,7 +1,7 @@
 """T0042: Live Human-Takeover & Shared-Desktop Safety Certification (REQ-06).
 
 Certifies 70 automated takeover & baton-pass trials inside an isolated headed Sway seat
-with real `NativeWaylandClient` (`skydive_wl`) + `SkydiveMCPServer`:
+with real `NativeWaylandClient` (`seatbox_wl`) + `SeatboxMCPServer`:
   - 20 pointer-drift takeovers
   - 20 focus-steal takeovers (10 Hyprland `.socket2.sock` event lines + 10 focus-poll steals)
   - 20 mid-drag cancellations (10 pointer-drift + 10 focus-steal mid-drag)
@@ -21,12 +21,12 @@ from typing import Any
 
 import pytest
 
-from skydive.baton import BATON_REASONS, BatonState
-from skydive.hypr_ipc import HyprIPC
-from skydive.input_guard import InputGuard, QuietPeriods
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.seat import SeatConfig
-from skydive.timing import FrameMeta, epoch_ms, monotonic_ms
+from seatbox.baton import BATON_REASONS, BatonState
+from seatbox.hypr_ipc import HyprIPC
+from seatbox.input_guard import InputGuard, QuietPeriods
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.seat import SeatConfig
+from seatbox.timing import FrameMeta, epoch_ms, monotonic_ms
 
 
 
@@ -104,7 +104,7 @@ def _audit_live_hyprland_readonly() -> dict[str, Any]:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     created = await srv.sessions.create_seat(SeatConfig(seat_id="takeover-cert", width=1280, height=720))
     assert created.get("ok") is True, created
     seat_id = created["seat"]["seat_id"]
@@ -172,14 +172,14 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             rt.guard.mark_synthetic_cursor(*bridge.pos)
             rt.guard.mark_synthetic_window(bridge.win_addr)
 
-            snap = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            snap = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
             pre_obs = snap["observation_id"]
 
             # Human yanks pointer >18 px away
             bridge.pos = (bridge.pos[0] + 180, bridge.pos[1] + 120)
             os_write_counter["tracking_post_takeover"] = True
             t0 = time.perf_counter()
-            res = json.loads((await srv._call_tool("skydive_batch", {
+            res = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "observation_id": pre_obs,
                 "actions": [{"type": "click", "x": 500, "y": 500}],
@@ -198,7 +198,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
 
             # Advance fence so pre-takeover observation is strictly stale and rejected
             rt.fence.advance()
-            bad_resume = json.loads((await srv._call_tool("skydive_resume", {
+            bad_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": pre_obs,
             }))["content"][0]["text"])
@@ -206,8 +206,8 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             by_category["pointer_drift"]["stale_rejected"] += 1
 
             # Fresh snapshot -> clean resume
-            fresh = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
-            ok_resume = json.loads((await srv._call_tool("skydive_resume", {
+            fresh = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            ok_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": fresh["observation_id"],
             }))["content"][0]["text"])
@@ -224,7 +224,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             rt.guard.mark_synthetic_cursor(*bridge.pos)
             rt.guard.mark_synthetic_window("0xAPP1")
 
-            snap = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            snap = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
             pre_obs = snap["observation_id"]
 
             t0 = time.perf_counter()
@@ -236,7 +236,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
                 bridge.win_addr = f"0xPOPUP{i:02x}"
 
             os_write_counter["tracking_post_takeover"] = True
-            res = json.loads((await srv._call_tool("skydive_batch", {
+            res = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "actions": [{"type": "click", "x": 500, "y": 500}],
                 "snapshot_after": False,
@@ -253,15 +253,15 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
                 stuck_inputs += 1
 
             # Pre-steal observation references 0xAPP1 while active is 0xDECOY/0xPOPUP -> MUST reject!
-            bad_resume = json.loads((await srv._call_tool("skydive_resume", {
+            bad_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": pre_obs,
             }))["content"][0]["text"])
             assert bad_resume["ok"] is False and bad_resume["status"] == "blocked"
             by_category["focus_steal"]["stale_rejected"] += 1
 
-            fresh = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
-            ok_resume = json.loads((await srv._call_tool("skydive_resume", {
+            fresh = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            ok_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": fresh["observation_id"],
             }))["content"][0]["text"])
@@ -285,10 +285,10 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
                 bridge.drift_on_move = 0
                 bridge.focus_steal_on_move = 3
 
-            snap = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            snap = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
             pre_obs = snap["observation_id"]
 
-            res = json.loads((await srv._call_tool("skydive_batch", {
+            res = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "actions": [{"type": "drag", "from": [160, 160], "to": [900, 600], "speed": "deliberate"}],
                 "snapshot_after": False,
@@ -305,7 +305,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             if rt.guard.held_buttons or rt.guard.held_keys or rt.guard.held_mods:
                 stuck_inputs += 1
             os_write_counter["tracking_post_takeover"] = True
-            blocked_after = json.loads((await srv._call_tool("skydive_batch", {
+            blocked_after = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "actions": [{"type": "click", "x": 400, "y": 400}],
                 "snapshot_after": False,
@@ -314,7 +314,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             assert blocked_after["ok"] is False
 
             rt.fence.advance()
-            bad_resume = json.loads((await srv._call_tool("skydive_resume", {
+            bad_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": pre_obs,
             }))["content"][0]["text"])
@@ -323,8 +323,8 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
 
             bridge.drift_on_move = 0
             bridge.focus_steal_on_move = 0
-            fresh = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
-            ok_resume = json.loads((await srv._call_tool("skydive_resume", {
+            fresh = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            ok_resume = json.loads((await srv._call_tool("seatbox_resume", {
                 "seat_id": seat_id,
                 "observation_id": fresh["observation_id"],
             }))["content"][0]["text"])
@@ -341,11 +341,11 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             rt.guard.mark_synthetic_cursor(*bridge.pos)
             rt.guard.mark_synthetic_window("0xAPP1")
 
-            snap = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            snap = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
             pre_obs = snap["observation_id"]
 
             t0 = time.perf_counter()
-            p_res = json.loads((await srv._call_tool("skydive_baton_pause", {
+            p_res = json.loads((await srv._call_tool("seatbox_baton_pause", {
                 "seat_id": seat_id,
                 "reason": reason,
                 "note": f"Trial {i} human step ({reason})",
@@ -359,7 +359,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
 
             # Mutations during HUMAN_HOLD MUST be blocked with 0 OS input events
             os_write_counter["tracking_post_takeover"] = True
-            b_blk = json.loads((await srv._call_tool("skydive_batch", {
+            b_blk = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "actions": [{"type": "click", "x": 500, "y": 500}],
                 "snapshot_after": False,
@@ -368,7 +368,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             assert b_blk["ok"] is False and b_blk["status"] == "blocked"
 
             # Pre-hold observation_id MUST be rejected
-            bad_res = json.loads((await srv._call_tool("skydive_baton_resume", {
+            bad_res = json.loads((await srv._call_tool("seatbox_baton_resume", {
                 "seat_id": seat_id,
                 "observation_id": pre_obs,
             }))["content"][0]["text"])
@@ -376,8 +376,8 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             by_category["baton_pass"]["stale_rejected"] += 1
 
             # Fresh post-human snapshot -> baton resume succeeds
-            fresh = json.loads((await srv._call_tool("skydive_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
-            ok_res = json.loads((await srv._call_tool("skydive_baton_resume", {
+            fresh = json.loads((await srv._call_tool("seatbox_snapshot", {"seat_id": seat_id}))["content"][0]["text"])
+            ok_res = json.loads((await srv._call_tool("seatbox_baton_resume", {
                 "seat_id": seat_id,
                 "observation_id": fresh["observation_id"],
             }))["content"][0]["text"])
@@ -385,7 +385,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
             by_category["baton_pass"]["resumed"] += 1
 
             # Post-resume action works cleanly
-            after_ok = json.loads((await srv._call_tool("skydive_batch", {
+            after_ok = json.loads((await srv._call_tool("seatbox_batch", {
                 "seat_id": seat_id,
                 "observation_id": fresh["observation_id"],
                 "actions": [{"type": "vfs", "op": "write", "path": f"baton_{i}.txt", "content": reason}],
@@ -453,7 +453,7 @@ async def test_live_sway_70_trial_takeover_and_baton_certification(tmp_path):
 @pytest.mark.asyncio
 async def test_takeover_and_baton_negative_blocking():
     """Negative proof: expired/pre-takeover observation_id & HUMAN_HOLD clicks are 100% blocked with 0 OS inputs."""
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     os_events: list[tuple[str, Any]] = []
 
     async def _rec_btn(name: str, down: bool) -> None:
@@ -485,12 +485,12 @@ async def test_takeover_and_baton_negative_blocking():
     # 1. Trigger keyboard takeover + bump fence -> stale/expired observation resume MUST block
     srv.guard.mark_human_activity("keyboard")
     srv.fence.advance()
-    r_stale = json.loads((await srv._call_tool("skydive_resume", {"observation_id": pre_obs}))["content"][0]["text"])
+    r_stale = json.loads((await srv._call_tool("seatbox_resume", {"observation_id": pre_obs}))["content"][0]["text"])
     assert r_stale["ok"] is False and r_stale["status"] == "blocked"
     assert srv.guard.takeover_active is True
 
     # Attempt click while takeover active -> blocked, 0 OS input events
-    r_click_tk = json.loads((await srv._call_tool("skydive_batch", {
+    r_click_tk = json.loads((await srv._call_tool("seatbox_batch", {
         "actions": [{"type": "click", "x": 500, "y": 500}],
         "snapshot_after": False,
     }))["content"][0]["text"])
@@ -498,13 +498,13 @@ async def test_takeover_and_baton_negative_blocking():
     assert os_events == []
 
     # 2. Enter HUMAN_HOLD via baton pause -> clicks, set_value, and pre-hold resume all 100% blocked with 0 OS inputs
-    p_res = json.loads((await srv._call_tool("skydive_baton_pause", {"reason": "captcha", "note": "Human solve"}))["content"][0]["text"])
+    p_res = json.loads((await srv._call_tool("seatbox_baton_pause", {"reason": "captcha", "note": "Human solve"}))["content"][0]["text"])
     assert p_res["ok"] is True and p_res["state"] == BatonState.HUMAN_HOLD.value
 
     for tool_name, tool_args in (
-        ("skydive_batch", {"actions": [{"type": "click", "x": 500, "y": 500}], "snapshot_after": False}),
-        ("skydive_set_value", {"value": "should_never_type"}),
-        ("skydive_baton_resume", {"observation_id": pre_obs}),
+        ("seatbox_batch", {"actions": [{"type": "click", "x": 500, "y": 500}], "snapshot_after": False}),
+        ("seatbox_set_value", {"value": "should_never_type"}),
+        ("seatbox_baton_resume", {"observation_id": pre_obs}),
     ):
         res = json.loads((await srv._call_tool(tool_name, tool_args))["content"][0]["text"])
         assert res["ok"] is False and res["status"] == "blocked", f"{tool_name} was not blocked: {res}"

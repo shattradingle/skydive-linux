@@ -9,10 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer, ReadbackResult, SemanticActionResult
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.timing import FrameSubmissionFence
+from seatbox.ax_tree import AXTreeDiffer, ReadbackResult, SemanticActionResult
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.timing import FrameSubmissionFence
 from tests.harness_sway import HeadlessSwayHarness
 
 
@@ -189,7 +189,7 @@ async def test_direct_path_refuses_protected_disabled_and_ambiguous_with_zero_fa
         EditableText=SimpleNamespace(set_text_contents=lambda eti, v: eti.set_text_contents(v)),
         Action=SimpleNamespace(get_n_actions=lambda ai: ai.get_n_actions(), do_action=lambda ai, i: ai.do_action(i)),
     )
-    monkeypatch.setattr("skydive.ax_tree._load_atspi", lambda: (fake_atspi, ""))
+    monkeypatch.setattr("seatbox.ax_tree._load_atspi", lambda: (fake_atspi, ""))
 
     client = _CountingClient()
     ax = AXTreeDiffer()
@@ -264,10 +264,10 @@ async def test_live_sway_gtk_zenity_direct_atspi_set_value_and_action(monkeypatc
         # (PyGObject Atspi caches the D-Bus connection per process).
         probe = r'''
 import asyncio, json, time
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.timing import FrameSubmissionFence
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.timing import FrameSubmissionFence
 
 class ZeroIOClient:
     width = 1280

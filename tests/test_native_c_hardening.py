@@ -9,14 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from skydive.pointing import locate_target_ocr
+from seatbox.pointing import locate_target_ocr
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NATIVE_DIR = REPO_ROOT / "native"
 
 _C_UNIT_HARNESS = r"""
-#define main skydive_wl_main
-#include "skydive_wl.c"
+#define main seatbox_wl_main
+#include "seatbox_wl.c"
 #undef main
 
 #include <assert.h>
@@ -63,11 +63,11 @@ int main(void) {
 
 
 def test_native_c_asan_ubsan_odd_width_cap_diff_and_json_escape(tmp_path: Path):
-    """Compiles skydive_wl.c + unit harness with -fsanitize=address,undefined -fno-sanitize-recover=all and verifies odd-width CAP_DIFF & JSON escaping."""
+    """Compiles seatbox_wl.c + unit harness with -fsanitize=address,undefined -fno-sanitize-recover=all and verifies odd-width CAP_DIFF & JSON escaping."""
     # Ensure generated protocol headers exist and build official ASan target
     mk = subprocess.run(["make", "-C", str(NATIVE_DIR), "asan"], capture_output=True, text=True, timeout=60)
     assert mk.returncode == 0, f"make asan failed:\n{mk.stdout}\n{mk.stderr}"
-    assert (NATIVE_DIR / "skydive_wl_asan").exists()
+    assert (NATIVE_DIR / "seatbox_wl_asan").exists()
 
     harness_c = tmp_path / "test_wl_ubsan.c"
     harness_bin = tmp_path / "test_wl_ubsan"
@@ -107,16 +107,16 @@ def test_native_c_asan_ubsan_odd_width_cap_diff_and_json_escape(tmp_path: Path):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_live_asan_ubsan_skydive_wl_odd_width_cap_diff_under_sway():
-    """Runs the live ASan+UBSan skydive_wl_asan daemon inside an isolated headless Sway seat at odd width 1277x720."""
+async def test_live_asan_ubsan_seatbox_wl_odd_width_cap_diff_under_sway():
+    """Runs the live ASan+UBSan seatbox_wl_asan daemon inside an isolated headless Sway seat at odd width 1277x720."""
     if not shutil.which("sway"):
         pytest.skip("sway not installed")
-    asan_bin = NATIVE_DIR / "skydive_wl_asan"
+    asan_bin = NATIVE_DIR / "seatbox_wl_asan"
     if not asan_bin.exists():
         subprocess.run(["make", "-C", str(NATIVE_DIR), "asan"], check=True, timeout=60)
 
-    from skydive.native_client import NativeWaylandClient
-    from skydive.seat import SeatConfig, SeatManager
+    from seatbox.native_client import NativeWaylandClient
+    from seatbox.seat import SeatConfig, SeatManager
 
     mgr = SeatManager()
     sid = f"ubsan-odd-{os.getpid()}"
@@ -125,7 +125,7 @@ async def test_live_asan_ubsan_skydive_wl_odd_width_cap_diff_under_sway():
     seat = mgr.attach(sid)
     assert seat is not None
     client = NativeWaylandClient(
-        env={**seat.env, "SKYDIVE_WL_BIN": str(asan_bin), "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"},
+        env={**seat.env, "SEATBOX_WL_BIN": str(asan_bin), "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"},
     )
     try:
         info = await client.start()
@@ -144,10 +144,10 @@ def test_pointing_jargon_cleaned_and_mocked_job_suite_removed():
     doc = locate_target_ocr.__doc__ or ""
     assert "F3-winning" not in doc and "F3" not in doc
 
-    c_src = (NATIVE_DIR / "skydive_wl.c").read_text(encoding="utf-8")
+    c_src = (NATIVE_DIR / "seatbox_wl.c").read_text(encoding="utf-8")
     assert "Exact 3:2 SWAR area filter" not in c_src
     assert "(const uint64_t *)cur_row" not in c_src
     assert "(const uint64_t *)prev_row" not in c_src
 
-    assert not (REPO_ROOT / "skydive" / "job_suite.py").exists()
+    assert not (REPO_ROOT / "seatbox" / "job_suite.py").exists()
     assert not (REPO_ROOT / "bench_jobs.py").exists()

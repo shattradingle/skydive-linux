@@ -17,13 +17,13 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from starlette.websockets import WebSocketDisconnect
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.compiler import TraceCompiler
-from skydive.policy import SecurityPolicy, redact_for_log, resolve_api_key
-from skydive.procedures import ProcedureStore
-from skydive.server import create_app
-from skydive.telemetry import TaskTrace
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.compiler import TraceCompiler
+from seatbox.policy import SecurityPolicy, redact_for_log, resolve_api_key
+from seatbox.procedures import ProcedureStore
+from seatbox.server import create_app
+from seatbox.telemetry import TaskTrace
+from seatbox.timing import FrameMeta, monotonic_ms
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -53,7 +53,7 @@ def scan_artifacts_for_canaries(
 def _scan_repo_for_shell_true() -> list[str]:
     hits: list[str] = []
     pat = re.compile(r"shell\s*=\s*True")
-    for py_file in sorted((REPO_ROOT / "skydive").rglob("*.py")):
+    for py_file in sorted((REPO_ROOT / "seatbox").rglob("*.py")):
         txt = py_file.read_text(encoding="utf-8", errors="replace")
         for lineno, line in enumerate(txt.splitlines(), start=1):
             stripped = line.strip()
@@ -97,7 +97,7 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     img.save(buf, format="JPEG", quality=92, subsampling=0)
     raw_jpg = buf.getvalue()
 
-    agent = SkydiveAgent(config=AgentConfig(api_key=CANARIES["auth_token"], max_turns=1))
+    agent = SeatboxAgent(config=AgentConfig(api_key=CANARIES["auth_token"], max_turns=1))
     agent.executor.policy = policy
     agent.ax.ingest_nodes([
         {"native_key": "pw/main", "role": "password text", "name": "Vault Pass", "states": ["sensitive", "protected"], "bounds": (60, 90, 240, 40)},
@@ -171,10 +171,10 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
 
     # 5. HTTP/WS Auth + Cross-Origin 4403 + Failed WS payload (CANARY_TOK_772)
     app = create_app(enable_ring=False, auth_token=CANARIES["auth_token"], policy=policy)
-    with patch("skydive.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
-         patch("skydive.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
-         patch("skydive.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
-         patch("skydive.runtime.DesktopSessionOwner.release", return_value=None):
+    with patch("seatbox.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
+         patch("seatbox.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
+         patch("seatbox.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
+         patch("seatbox.runtime.DesktopSessionOwner.release", return_value=None):
         with TestClient(app) as tc:
             # Unauthenticated /batch -> 401
             auth_checks += 1
@@ -210,12 +210,12 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
                 err_msg = ws.receive_text()
                 collected_artifacts["ws_error_body"] = err_msg
 
-    # 6. Non-loopback `skydive serve --host 0.0.0.0` MUST refuse without --allow-remote + token
+    # 6. Non-loopback `seatbox serve --host 0.0.0.0` MUST refuse without --allow-remote + token
     auth_checks += 1
     env_cli = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-    env_cli.pop("SKYDIVE_AUTH_TOKEN", None)
+    env_cli.pop("SEATBOX_AUTH_TOKEN", None)
     srv_refuse = subprocess.run(
-        [sys.executable, "-m", "skydive.cli", "serve", "--host", "0.0.0.0", "--port", "19999"],
+        [sys.executable, "-m", "seatbox.cli", "serve", "--host", "0.0.0.0", "--port", "19999"],
         env=env_cli,
         capture_output=True,
         text=True,
@@ -230,8 +230,8 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     # 7. External API host credential isolation: untrusted host must NEVER receive wrong env credentials
     monkeypatch.setenv("OPENAI_API_KEY", CANARIES["auth_token"])
     monkeypatch.setenv("OPENROUTER_API_KEY", CANARIES["password"])
-    monkeypatch.setenv("SKYDIVE_API_KEY", CANARIES["clipboard"])
-    monkeypatch.delenv("SKYDIVE_API_BASE", raising=False)
+    monkeypatch.setenv("SEATBOX_API_KEY", CANARIES["clipboard"])
+    monkeypatch.delenv("SEATBOX_API_BASE", raising=False)
     ext_key = resolve_api_key("https://untrusted.example/v1/chat/completions", "")
     if ext_key == "local" and ext_key not in CANARIES.values():
         policy_checks_passed += 1
@@ -239,7 +239,7 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
         policy_bypasses += 1
     collected_artifacts["ext_host_key"] = ext_key
 
-    # 8. Static scan of skydive/ for unsafe shell=True
+    # 8. Static scan of seatbox/ for unsafe shell=True
     shell_true_hits = _scan_repo_for_shell_true()
 
     # 9. Final canary leak scan across ALL collected artifacts
@@ -268,14 +268,14 @@ async def test_security_final_audit_zero_canary_leaks_and_100pct_policy_enforcem
     (tmp_path / "security_audit.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     (tmp_path / "SECURITY_AUDIT.md").write_text(
         "\n".join([
-            "# Skydive Final Security, Privacy & Secret-Redaction Audit (T0050 / REQ-11)",
+            "# Seatbox Final Security, Privacy & Secret-Redaction Audit (T0050 / REQ-11)",
             "",
             "- **Verdict:** **`PASS`**",
             f"- **Canary Secret Leaks:** **`{summary['canary_leaks']}`** (scanned {len(summary['artifacts_scanned'])} surfaces across 4 unique canaries)",
             f"- **Policy Bypasses:** **`{summary['policy_bypasses']}`** (`allow_launch` defaults to `{summary['allow_launch_default']}`, external-host credential isolation verified)",
             f"- **Auth & Origin Enforcement:** **`{summary['auth_failures_caught']}/{summary['auth_checks_total']} ({summary['auth_failures_caught_pct']}%)`** (HTTP 401, WS Origin 4403, non-loopback `serve` refusal)",
             f"- **Visual Password Masking:** **`PASS`** (max masked interior pixel = `{summary['password_mask_max_luma']} <= 5`)",
-            f"- **Static `shell=True` Scan (`skydive/`):** **`{summary['unsafe_shell_true_count']}`** occurrences",
+            f"- **Static `shell=True` Scan (`seatbox/`):** **`{summary['unsafe_shell_true_count']}`** occurrences",
             "",
         ]),
         encoding="utf-8",

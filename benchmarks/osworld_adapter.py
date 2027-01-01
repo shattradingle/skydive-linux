@@ -1,7 +1,7 @@
-"""OSWorld / cua-speedrun compatible `mm_agents` adapter wrapping Skydive action steps.
+"""OSWorld / cua-speedrun compatible `mm_agents` adapter wrapping Seatbox action steps.
 
-Translates Skydive JSON step lists (`click`, `fill_many`, `type_text`, `hotkey`, `scroll`, `drag`)
-into pyautogui-compatible Python action strings expected by OSWorld's VM runner, so Skydive's
+Translates Seatbox JSON step lists (`click`, `fill_many`, `type_text`, `hotkey`, `scroll`, `drag`)
+into pyautogui-compatible Python action strings expected by OSWorld's VM runner, so Seatbox's
 `steps_first` prompts, `AppMemoryStore`, and `SessionStore` can be evaluated without modifying
 upstream OSWorld.
 """
@@ -11,8 +11,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from skydive.app_memory import AppMemoryStore
-from skydive.prompt_registry import build_desktop_system_prompt
+from seatbox.app_memory import AppMemoryStore
+from seatbox.prompt_registry import build_desktop_system_prompt
 
 _KEY_MAP = {
     "return": "enter",
@@ -24,7 +24,7 @@ _KEY_MAP = {
 
 
 def step_to_pyautogui(step: dict[str, Any], *, width: int = 1920, height: int = 1080) -> str | None:
-    """Convert one Skydive step dict into a single deterministic pyautogui statement."""
+    """Convert one Seatbox step dict into a single deterministic pyautogui statement."""
     kind = str(step.get("kind") or step.get("tool") or "").strip().lower()
 
     def _xy(raw: Any) -> tuple[int, int] | None:
@@ -89,7 +89,7 @@ def step_to_pyautogui(step: dict[str, Any], *, width: int = 1920, height: int = 
 
 
 @dataclass
-class OSWorldSkydiveAgent:
+class OSWorldSeatboxAgent:
     """Thin OSWorld `mm_agents` wrapper delegating planning to a callable `planner_fn(prompt, obs)`."""
 
     planner_fn: Callable[[str, dict[str, Any]], str]

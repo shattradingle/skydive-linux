@@ -6,13 +6,13 @@ from typing import Any
 
 import pytest
 
-from skydive.grounder_server import (
+from seatbox.grounder_server import (
     COORDINATE_GBNF_GRAMMAR,
     reap_idle_grounder,
     resolve_grounder_paths,
     touch_grounder_activity,
 )
-from skydive.thought_speculator import ThoughtSpeculator
+from seatbox.thought_speculator import ThoughtSpeculator
 
 
 def test_thought_speculator_tier_a_preglide_by_id_and_unique_label() -> None:
@@ -74,8 +74,8 @@ def test_thought_speculator_parses_digest_and_tier_b_rejects_hedges() -> None:
 
 def test_grounder_tier_resolution_gbnf_and_idle_reap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    monkeypatch.delenv("SKYDIVE_GROUNDER_MODEL_PATH", raising=False)
-    monkeypatch.delenv("SKYDIVE_GROUNDER_MMPROJ_PATH", raising=False)
+    monkeypatch.delenv("SEATBOX_GROUNDER_MODEL_PATH", raising=False)
+    monkeypatch.delenv("SEATBOX_GROUNDER_MMPROJ_PATH", raising=False)
 
     p2 = resolve_grounder_paths(model_tier="2b")
     p4 = resolve_grounder_paths(model_tier="4b")
@@ -89,7 +89,7 @@ def test_grounder_tier_resolution_gbnf_and_idle_reap(monkeypatch: pytest.MonkeyP
         stopped_ports.append(port)
         return {"ok": True, "stopped": True, "port": port}
 
-    import skydive.grounder_server as gs
+    import seatbox.grounder_server as gs
 
     monkeypatch.setattr(gs, "stop_grounder", _fake_stop)
     t0 = touch_grounder_activity(11480)

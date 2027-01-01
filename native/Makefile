@@ -22,10 +22,10 @@ OVERLAY_HDRS = $(patsubst %,gen/%-client-protocol.h,$(OVERLAY_PROTOS))
 OVERLAY_SRCS = $(patsubst %,gen/%-protocol.c,$(OVERLAY_PROTOS))
 
 HAS_CAIRO := $(shell pkg-config --exists cairo 2>/dev/null && echo 1 || echo 0)
-ALL_TARGETS = skydive_wl
-ifneq ($(wildcard skydive_overlay.c),)
+ALL_TARGETS = seatbox_wl
+ifneq ($(wildcard seatbox_overlay.c),)
 ifeq ($(HAS_CAIRO),1)
-ALL_TARGETS += skydive_overlay
+ALL_TARGETS += seatbox_overlay
 endif
 endif
 
@@ -33,9 +33,9 @@ endif
 
 all: $(ALL_TARGETS)
 
-overlay: skydive_overlay
+overlay: seatbox_overlay
 
-asan: skydive_wl_asan
+asan: seatbox_wl_asan
 
 gen:
 	mkdir -p gen
@@ -46,14 +46,14 @@ gen/%-client-protocol.h: protocols/%.xml | gen
 gen/%-protocol.c: protocols/%.xml | gen
 	$(WAYLAND_SCANNER) private-code $< $@.tmp && mv -f $@.tmp $@
 
-skydive_wl: skydive_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
-	$(CC) $(CFLAGS) skydive_wl.c $(PROTO_SRCS) -o $@.tmp $(LIBS) && mv -f $@.tmp $@
+seatbox_wl: seatbox_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
+	$(CC) $(CFLAGS) seatbox_wl.c $(PROTO_SRCS) -o $@.tmp $(LIBS) && mv -f $@.tmp $@
 
-skydive_wl_asan: skydive_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
-	$(CC) $(ASAN_CFLAGS) skydive_wl.c $(PROTO_SRCS) -o $@.tmp $(LIBS) && mv -f $@.tmp $@
+seatbox_wl_asan: seatbox_wl.c $(PROTO_HDRS) $(PROTO_SRCS)
+	$(CC) $(ASAN_CFLAGS) seatbox_wl.c $(PROTO_SRCS) -o $@.tmp $(LIBS) && mv -f $@.tmp $@
 
-skydive_overlay: skydive_overlay.c $(OVERLAY_HDRS) $(OVERLAY_SRCS)
-	$(CC) $(CFLAGS) skydive_overlay.c $(OVERLAY_SRCS) -o $@.tmp $(OVERLAY_LIBS) && mv -f $@.tmp $@
+seatbox_overlay: seatbox_overlay.c $(OVERLAY_HDRS) $(OVERLAY_SRCS)
+	$(CC) $(CFLAGS) seatbox_overlay.c $(OVERLAY_SRCS) -o $@.tmp $(OVERLAY_LIBS) && mv -f $@.tmp $@
 
 clean:
-	rm -rf skydive_wl skydive_wl.tmp skydive_wl_asan skydive_wl_asan.tmp skydive_overlay skydive_overlay.tmp gen
+	rm -rf seatbox_wl seatbox_wl.tmp seatbox_wl_asan seatbox_wl_asan.tmp seatbox_overlay seatbox_overlay.tmp gen

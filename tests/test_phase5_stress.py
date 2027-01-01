@@ -29,21 +29,21 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.adapters.electron_helper import ElectronHybridHelper
-from skydive.adapters.terminal_adapter import TerminalAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.hub import SwarmSeatHub
-from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient
-from skydive.policy import SecurityPolicy
-from skydive.privacy_mask import mask_jpeg_regions
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig
-from skydive.seat_apps import SeatAppLauncher
-from skydive.timing import FrameSubmissionFence, monotonic_ms
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.adapters.electron_helper import ElectronHybridHelper
+from seatbox.adapters.terminal_adapter import TerminalAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.hub import SwarmSeatHub
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import NativeWaylandClient
+from seatbox.policy import SecurityPolicy
+from seatbox.privacy_mask import mask_jpeg_regions
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig
+from seatbox.seat_apps import SeatAppLauncher
+from seatbox.timing import FrameSubmissionFence, monotonic_ms
 
 HAS_LIVE_DEPS = bool(
     shutil.which("sway")
@@ -183,9 +183,9 @@ StressApp().run([])
     drv_py.write_text(
         f"""import asyncio, json, subprocess, sys, time
 from pathlib import Path
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
 
 state_file = Path({str(state_file)!r})
 p = subprocess.Popen([sys.executable, {str(app_py)!r}, str(state_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

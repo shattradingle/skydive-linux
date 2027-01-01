@@ -12,9 +12,9 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
 
 
 class _StateSet:
@@ -241,7 +241,7 @@ def test_live_sway_chromium_active_window_scoped_snapshot():
 
     mgr = SeatManager()
     launcher = SeatAppLauncher()
-    tmp = Path(tempfile.mkdtemp(prefix="skydive-ax-scope-"))
+    tmp = Path(tempfile.mkdtemp(prefix="seatbox-ax-scope-"))
     probe_script = tmp / "probe_ax.py"
     try:
         created = mgr.create(SeatConfig(seat_id="ax-scope-chrome", width=1280, height=720))
@@ -262,7 +262,7 @@ def test_live_sway_chromium_active_window_scoped_snapshot():
 
         probe_script.write_text(
             f"""import json, time
-from skydive.ax_tree import AXTreeDiffer
+from seatbox.ax_tree import AXTreeDiffer
 
 ax = AXTreeDiffer(max_nodes=60)
 deadline = time.monotonic() + 8.0

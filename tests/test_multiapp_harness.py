@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient
-from skydive.timing import FrameSubmissionFence
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import NativeWaylandClient
+from seatbox.timing import FrameSubmissionFence
 from tests.harness_sway import HeadlessSwayHarness, LocalFormCollector
 
 

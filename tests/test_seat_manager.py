@@ -9,8 +9,8 @@ import sys
 
 import pytest
 
-from skydive.runtime import build_runtime
-from skydive.seat import SeatConfig, SeatManager
+from seatbox.runtime import build_runtime
+from seatbox.seat import SeatConfig, SeatManager
 
 
 def _host_clip_hash() -> str:

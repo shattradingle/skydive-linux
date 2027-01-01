@@ -17,8 +17,8 @@ import websockets
 from PIL import Image, ImageDraw
 
 from scripts import arena_proof, run_arena_all13
-from skydive import cli
-from skydive.mcp_server import SkydiveMCPServer, validate_tool_args
+from seatbox import cli
+from seatbox.mcp_server import SeatboxMCPServer, validate_tool_args
 
 
 def _ws_url(server: Any) -> str:
@@ -168,7 +168,7 @@ async def test_preflight_aborts_immediately_when_all_models_return_429(
 
         arena_dir = tmp_path / "arena"
         arena_dir.mkdir()
-        (arena_dir / "README.md").write_text("| Skydive | 900 | 900 |\n", encoding="utf-8")
+        (arena_dir / "README.md").write_text("| Seatbox | 900 | 900 |\n", encoding="utf-8")
         out_dir = tmp_path / "out"
 
         args = SimpleNamespace(
@@ -341,7 +341,7 @@ def test_arena_proof_accepts_live_session_result_manifest(tmp_path: Path) -> Non
     ref_text = (
         "# Reference\n"
         "| Agent | A1 | A2 | B1 | B2 | B3 | C1 | C2 | D1 | D2 | E1 | E2 | E3 | E4 | Mean |\n"
-        "| Skydive | 900 | 800 | 800 | 800 | 800 | 800 | 900 | 900 | 900 | 800 | 900 | 800 | 800 | 838.5 |\n"
+        "| Seatbox | 900 | 800 | 800 | 800 | 800 | 800 | 900 | 900 | 900 | 800 | 900 | 800 | 800 | 838.5 |\n"
     )
     (root / "reference.md").write_text(ref_text, encoding="utf-8")
 
@@ -447,8 +447,8 @@ def test_arena_proof_accepts_live_session_result_manifest(tmp_path: Path) -> Non
 
 @pytest.mark.asyncio
 async def test_cli_and_mcp_expose_live_transport_option() -> None:
-    """CLI arg parsing and MCP skydive_run_chunk / skydive_do accept live transport and reject invalid names."""
-    # 1. skydive CLI parser (`skydive do`)
+    """CLI arg parsing and MCP seatbox_run_chunk / seatbox_do accept live transport and reject invalid names."""
+    # 1. seatbox CLI parser (`seatbox do`)
     cli_parser = cli.build_parser()
     parsed_default = cli_parser.parse_args(["do", "click Submit"])
     assert parsed_default.transport == "http"
@@ -491,27 +491,27 @@ async def test_cli_and_mcp_expose_live_transport_option() -> None:
 
     # 3. MCP schema validation accepts valid transports and rejects invalid transport names
     ok_valid, _ = validate_tool_args(
-        "skydive_run_chunk",
+        "seatbox_run_chunk",
         {"steps": [{"kind": "wait_settle"}], "transport": "live-gemini", "live_url": "ws://127.0.0.1:9123"},
     )
     assert ok_valid is True
 
     ok_bad, err_bad = validate_tool_args(
-        "skydive_run_chunk",
+        "seatbox_run_chunk",
         {"steps": [{"kind": "wait_settle"}], "transport": "grpc-invalid"},
     )
     assert ok_bad is False
     assert "transport" in err_bad
 
     # 4. MCP server call rejects invalid transport cleanly and routes valid live-gemini through LiveOmniSession
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     srv._started = True
     dummy = _DummyMCPClient()
     srv._rt.client = dummy  # type: ignore[assignment]
     srv.client = dummy  # type: ignore[assignment]
 
     bad_res = await srv._call_tool(
-        "skydive_run_chunk",
+        "seatbox_run_chunk",
         {"steps": [{"kind": "wait_settle"}], "transport": "not-a-transport", "overlay": False},
     )
     bad_payload = json.loads(bad_res["content"][0]["text"])
@@ -520,7 +520,7 @@ async def test_cli_and_mcp_expose_live_transport_option() -> None:
 
     # Default http transport stays 100% backward compatible
     http_res = await srv._call_tool(
-        "skydive_run_chunk",
+        "seatbox_run_chunk",
         {"steps": [{"kind": "scroll", "scroll_dy": -40.0}], "overlay": False, "use_fast_ocr": False},
     )
     http_payload = json.loads(http_res["content"][0]["text"])
@@ -549,7 +549,7 @@ async def test_cli_and_mcp_expose_live_transport_option() -> None:
 
     async with websockets.serve(_gemini_done_server, "127.0.0.1", 0) as ws_srv:
         live_res = await srv._call_tool(
-            "skydive_run_chunk",
+            "seatbox_run_chunk",
             {
                 "steps": [{"kind": "wait_settle"}],
                 "transport": "live-gemini",
@@ -564,9 +564,9 @@ async def test_cli_and_mcp_expose_live_transport_option() -> None:
         assert live_payload["summary"] == "live ok"
         assert live_payload["tool_calls"] >= 1
 
-        # skydive_do also routes to LiveOmniSession when transport is live-gemini
+        # seatbox_do also routes to LiveOmniSession when transport is live-gemini
         do_live_res = await srv._call_tool(
-            "skydive_do",
+            "seatbox_do",
             {
                 "instruction": "finish cleanly",
                 "transport": "live-gemini",
@@ -579,9 +579,9 @@ async def test_cli_and_mcp_expose_live_transport_option() -> None:
         assert do_live_payload["transport"] == "live-gemini"
         assert do_live_payload["done"] is True
 
-    # skydive_do rejects invalid transport cleanly
+    # seatbox_do rejects invalid transport cleanly
     bad_do_res = await srv._call_tool(
-        "skydive_do",
+        "seatbox_do",
         {"instruction": "scroll down", "transport": "bad-transport", "overlay": False},
     )
     bad_do_payload = json.loads(bad_do_res["content"][0]["text"])
@@ -793,7 +793,7 @@ async def test_compete_exits_immediately_when_play_live_finishes_early_and_accum
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """compete() does not spin when play_live() exits early; timeout logs no failure; cumulative stats survive cancel."""
-    from skydive.live_session import LiveOmniSession, LiveSessionResult
+    from seatbox.live_session import LiveOmniSession, LiveSessionResult
 
     class _FakePage:
         def __init__(self, complete_after_s: float | None = None) -> None:
@@ -1071,7 +1071,7 @@ async def test_cli_cmd_do_refuses_non_live_mode_and_handles_missing_websockets(
         async def close(self) -> None:
             pass
 
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient", _ForbidWayland)
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient", _ForbidWayland)
 
     parser = cli.build_parser()
     for mode, transport in (("dry_run", "live-gemini"), ("guide", "live-openai")):
@@ -1110,9 +1110,9 @@ async def test_cli_cmd_do_refuses_non_live_mode_and_handles_missing_websockets(
     assert "invalid_max_duration" in out_dur["error"]
 
     # Missing websockets extra returns structured unavailable JSON and SystemExit(1)
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient", _DummyMCPClient)
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient", _DummyMCPClient)
     monkeypatch.setattr(
-        "skydive.live_session._import_websockets",
+        "seatbox.live_session._import_websockets",
         lambda: (_ for _ in ()).throw(ImportError("No module named 'websockets'")),
     )
     missing_args = parser.parse_args([
@@ -1132,14 +1132,14 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """MCP _run_live_session never leaks ambient env keys to untrusted hosts, rejects bad URLs, and handles ImportError."""
-    from skydive.live_session import LiveOmniConfig, LiveSessionResult
-    from skydive.policy import resolve_live_api_key
+    from seatbox.live_session import LiveOmniConfig, LiveSessionResult
+    from seatbox.policy import resolve_live_api_key
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-openai-secret")
     monkeypatch.setenv("GEMINI_API_KEY", "gm-ambient-gemini-secret")
     monkeypatch.setenv("GOOGLE_API_KEY", "gg-ambient-google-secret")
-    monkeypatch.setenv("SKYDIVE_API_KEY", "sd-ambient-skydive-secret")
-    monkeypatch.delenv("SKYDIVE_API_BASE", raising=False)
+    monkeypatch.setenv("SEATBOX_API_KEY", "sd-ambient-seatbox-secret")
+    monkeypatch.delenv("SEATBOX_API_BASE", raising=False)
 
     # Direct policy unit assertions
     assert resolve_live_api_key("live-openai", "wss://attacker.example/ws") == ""
@@ -1148,9 +1148,9 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
     assert resolve_live_api_key("live-openai", "wss://api.openai.com/v1/realtime") == "sk-ambient-openai-secret"
     assert resolve_live_api_key("live-gemini", "") == "gm-ambient-gemini-secret"
     assert resolve_live_api_key("live-gemini", "wss://generativelanguage.googleapis.com/ws/x") == "gm-ambient-gemini-secret"
-    assert resolve_live_api_key("live-gemini", "ws://127.0.0.1:9123") == "sd-ambient-skydive-secret"
+    assert resolve_live_api_key("live-gemini", "ws://127.0.0.1:9123") == "sd-ambient-seatbox-secret"
 
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     srv._started = True
     dummy = _DummyMCPClient()
     srv._rt.client = dummy  # type: ignore[assignment]
@@ -1184,11 +1184,11 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
         async def close(self) -> None:
             pass
 
-    # 1. Untrusted third-party live_url receives NO ambient OPENAI_API_KEY / GEMINI_API_KEY / SKYDIVE_API_KEY
-    monkeypatch.setattr("skydive.live_session.LiveOmniSession", _SpySession)
+    # 1. Untrusted third-party live_url receives NO ambient OPENAI_API_KEY / GEMINI_API_KEY / SEATBOX_API_KEY
+    monkeypatch.setattr("seatbox.live_session.LiveOmniSession", _SpySession)
     for transport in ("live-openai", "live-gemini"):
         res = await srv._call_tool(
-            "skydive_do",
+            "seatbox_do",
             {
                 "instruction": "test isolation",
                 "transport": transport,
@@ -1207,7 +1207,7 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
     # 2. Reject non-ws/wss schemes and malformed URLs
     for bad_url in ("http://127.0.0.1:8080/ws", "file:///etc/passwd", "ws://[::1", "wss://example.com:badport/ws"):
         res_bad = await srv._call_tool(
-            "skydive_run_chunk",
+            "seatbox_run_chunk",
             {
                 "steps": [{"kind": "wait_settle"}],
                 "transport": "live-gemini",
@@ -1224,7 +1224,7 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
     srv._rt.executor.policy.allowed_api_hosts = ("generativelanguage.googleapis.com",)
     try:
         res_blocked = await srv._call_tool(
-            "skydive_do",
+            "seatbox_do",
             {
                 "instruction": "test allowlist",
                 "transport": "live-gemini",
@@ -1241,7 +1241,7 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
 
     # 4. Schema validation for planner_model, planner_api_key, bounded max_duration_s, and mode != live
     ok_schema, _ = validate_tool_args(
-        "skydive_run_chunk",
+        "seatbox_run_chunk",
         {
             "steps": [{"kind": "wait_settle"}],
             "transport": "live-gemini",
@@ -1252,14 +1252,14 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
     )
     assert ok_schema is True
     ok_bad_dur, err_bad_dur = validate_tool_args(
-        "skydive_do",
+        "seatbox_do",
         {"instruction": "x", "transport": "live-gemini", "max_duration_s": 0},
     )
     assert ok_bad_dur is False
     assert "max_duration_s" in err_bad_dur
 
     res_dry = await srv._call_tool(
-        "skydive_do",
+        "seatbox_do",
         {"instruction": "click Submit", "mode": "dry_run", "transport": "live-gemini", "overlay": False},
     )
     dry_p = json.loads(res_dry["content"][0]["text"])
@@ -1277,9 +1277,9 @@ async def test_mcp_live_url_credential_binding_ssrf_guard_and_missing_websockets
         async def close(self) -> None:
             pass
 
-    monkeypatch.setattr("skydive.live_session.LiveOmniSession", _ImportErrorSession)
+    monkeypatch.setattr("seatbox.live_session.LiveOmniSession", _ImportErrorSession)
     res_unavail = await srv._call_tool(
-        "skydive_do",
+        "seatbox_do",
         {
             "instruction": "test missing dep",
             "transport": "live-gemini",

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from skydive.warm_providers import (
+from seatbox.warm_providers import (
     BaseWarmClient,
     TurnDelta,
     WarmAcpClient,
@@ -42,8 +42,8 @@ async def test_warm_acp_client_isolation_streaming_permission_reject_and_sidecar
         from pathlib import Path
 
         args = sys.argv[1:]
-        agent_md = Path.cwd() / ".agents" / "agents" / "skydive.md"
-        has_isolated_agent = agent_md.is_file() and "--agent" in args and "skydive" in args
+        agent_md = Path.cwd() / ".agents" / "agents" / "seatbox.md"
+        has_isolated_agent = agent_md.is_file() and "--agent" in args and "seatbox" in args
         sid_counter = 0
 
         for line in sys.stdin:

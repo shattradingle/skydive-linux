@@ -1,4 +1,4 @@
-# Skydive API contract
+# Seatbox API contract
 
 This reference describes the MCP, HTTP, WebSocket, and CLI interfaces. MCP batches retain v2 fields and include additional receipt fields. Router and job receipts use contract version 3.
 
@@ -20,7 +20,7 @@ This reference describes the MCP, HTTP, WebSocket, and CLI interfaces. MCP batch
 - `resumed` / `saved` / `ready` / `stopped` — lifecycle state transitions.
 
 ### Additive v3 Receipt Fields
-Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` receipt includes:
+Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` receipt includes:
 - `ok` (`bool`)
 - `status` (`string`)
 - `verified` (`bool`)
@@ -33,38 +33,38 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ### Backward-Compatible v2 Shims
 - Omitting `seat_id` routes to `"host"`.
-- Omitting `observation_id` remains accepted on `skydive_batch` and `skydive_set_value`.
-- Legacy MCP alias `skydive_ax_state` continues routing to `skydive_ax`.
-- `skydive_batch` preserves `contract_version: "2"`, `failed_step`, `completed_prefix`, `skipped_suffix`, `rolled_back: false` alongside additive v3 receipt keys.
+- Omitting `observation_id` remains accepted on `seatbox_batch` and `seatbox_set_value`.
+- Legacy MCP alias `seatbox_ax_state` continues routing to `seatbox_ax`.
+- `seatbox_batch` preserves `contract_version: "2"`, `failed_step`, `completed_prefix`, `skipped_suffix`, `rolled_back: false` alongside additive v3 receipt keys.
 
 ---
 
-## 2. MCP Tool Catalog (`skydive.mcp_server.TOOLS` — 22 Tools)
+## 2. MCP Tool Catalog (`seatbox.mcp_server.TOOLS` — 22 Tools)
 
 | Tool | Required Args | Properties & Defaults |
 |---|---|---|
-| `skydive_snapshot` | — | `scale` (`0.6667`), `quality` (`82`), `crop` (`[x,y,w,h]`), `coord_space` (`"normalized"`\|`"screen"`), `include_ax` (`false`), `disable_diff` (`false`), `seat_id` |
-| `skydive_batch` | `actions` | `actions` (`array<object>`), `observation_id`, `coord_space` (`"normalized"`), `cursor_speed` (`"fast"`), `settle_ms` (`50` visual / `0` quiet), `snapshot_after` (`true`), `include_ax` (`false`), `seat_id` |
-| `skydive_windows` | — | *(none)* |
-| `skydive_focus` | — | `window_class`, `title`, `address`, `workspace` |
-| `skydive_ax` | — | `app`, `disable_diff` (`false`), `seat_id` |
-| `skydive_run_subtask` | `goal` | `goal`, `model` (`""` -> `SKYDIVE_MODEL` or `gpt-4o-mini`), `api_base` (`""`), `api_key` (`""`), `include_ax` (`false`), `max_turns` (`15`) |
-| `skydive_set_value` | `value` | `value`, `target`, `element_id`, `app`, `observation_id`, `seat_id` |
-| `skydive_resume` | `observation_id` | `observation_id`, `seat_id` |
-| `skydive_baton_pause` | `reason` | `reason` (`login`\|`2fa`\|`captcha`\|`kyc`\|`approval`), `note` (`""`), `seat_id` |
-| `skydive_baton_resume` | `observation_id` | `observation_id`, `seat_id` |
-| `skydive_seat_create` | — | `width` (`1920`), `height` (`1080`), `scale` (`1.0`), `transform` (`"normal"`), `enable_atspi` (`true`), `seat_id` |
-| `skydive_seat_list` | — | *(none)* |
-| `skydive_seat_close` | `seat_id` | `seat_id` |
-| `skydive_dom` | — | `cdp_url`, `seat_id`, `max_elements` (`120`), `max_chars` (`4000`), `include_hidden` (`false`) |
-| `skydive_locate` | `description` | `description`, `window`, `crop` (`[x,y,w,h]`), `corroborate` (`false`), `provider` (`"auto"`\|`"local_ocr"`\|`"vlm"`), `observation_id`, `seat_id` |
-| `skydive_procedure_list` | — | `store_path` |
-| `skydive_procedure_save` | `procedure` | `procedure` (`object`), `store_path` |
-| `skydive_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `cdp_url`, `app`, `seat_id`, `store_path` |
-| `skydive_timing` | — | *(none)* |
-| `skydive_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `planner_model`, `planner_api_key`, `max_duration_s` (`240`), `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `seat_id` |
-| `skydive_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
-| `skydive_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
+| `seatbox_snapshot` | — | `scale` (`0.6667`), `quality` (`82`), `crop` (`[x,y,w,h]`), `coord_space` (`"normalized"`\|`"screen"`), `include_ax` (`false`), `disable_diff` (`false`), `seat_id` |
+| `seatbox_batch` | `actions` | `actions` (`array<object>`), `observation_id`, `coord_space` (`"normalized"`), `cursor_speed` (`"fast"`), `settle_ms` (`50` visual / `0` quiet), `snapshot_after` (`true`), `include_ax` (`false`), `seat_id` |
+| `seatbox_windows` | — | *(none)* |
+| `seatbox_focus` | — | `window_class`, `title`, `address`, `workspace` |
+| `seatbox_ax` | — | `app`, `disable_diff` (`false`), `seat_id` |
+| `seatbox_run_subtask` | `goal` | `goal`, `model` (`""` -> `SEATBOX_MODEL` or `gpt-4o-mini`), `api_base` (`""`), `api_key` (`""`), `include_ax` (`false`), `max_turns` (`15`) |
+| `seatbox_set_value` | `value` | `value`, `target`, `element_id`, `app`, `observation_id`, `seat_id` |
+| `seatbox_resume` | `observation_id` | `observation_id`, `seat_id` |
+| `seatbox_baton_pause` | `reason` | `reason` (`login`\|`2fa`\|`captcha`\|`kyc`\|`approval`), `note` (`""`), `seat_id` |
+| `seatbox_baton_resume` | `observation_id` | `observation_id`, `seat_id` |
+| `seatbox_seat_create` | — | `width` (`1920`), `height` (`1080`), `scale` (`1.0`), `transform` (`"normal"`), `enable_atspi` (`true`), `seat_id` |
+| `seatbox_seat_list` | — | *(none)* |
+| `seatbox_seat_close` | `seat_id` | `seat_id` |
+| `seatbox_dom` | — | `cdp_url`, `seat_id`, `max_elements` (`120`), `max_chars` (`4000`), `include_hidden` (`false`) |
+| `seatbox_locate` | `description` | `description`, `window`, `crop` (`[x,y,w,h]`), `corroborate` (`false`), `provider` (`"auto"`\|`"local_ocr"`\|`"vlm"`), `observation_id`, `seat_id` |
+| `seatbox_procedure_list` | — | `store_path` |
+| `seatbox_procedure_save` | `procedure` | `procedure` (`object`), `store_path` |
+| `seatbox_procedure_run` | `name`, `current_app_class`, `current_app_version` | `name`, `params` (`{}`), `current_app_class`, `current_app_version`, `cdp_url`, `app`, `seat_id`, `store_path` |
+| `seatbox_timing` | — | *(none)* |
+| `seatbox_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `planner_model`, `planner_api_key`, `max_duration_s` (`240`), `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `seat_id` |
+| `seatbox_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
+| `seatbox_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
@@ -75,7 +75,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 3. HTTP / WebSocket API (`skydive.server.create_app()`)
+## 3. HTTP / WebSocket API (`seatbox.server.create_app()`)
 
 | Route | Methods | Purpose |
 |---|---|---|
@@ -93,21 +93,21 @@ Every `ActionRouter`, `ProcedureRunner`, `SkydiveAgent`, and `skydive_batch` rec
 
 ---
 
-## 4. CLI Subcommands (`skydive --help`)
+## 4. CLI Subcommands (`seatbox --help`)
 
-- `skydive doctor [--json]` — Report capture, input, and optional capabilities. Exits `1` when full control is unavailable.
-- `skydive bench` — Steady-state Wayland capture, Hyprland IPC, and SSE parser benchmark.
-- `skydive cap <out>` — Single screenshot capture with cursor overlay.
-- `skydive ax [--app <name>]` — Active-window scoped AT-SPI2 dump.
-- `skydive run "<goal>"` — Streaming vision-action agent loop.
-- `skydive mcp` — Stdio JSON-RPC MCP server.
-- `skydive serve [--host 127.0.0.1] [--port 8799] [--ring] [--allow-remote --auth-token ...]` — HTTP/WS + `SwarmSeatHub` daemon.
-- `skydive win {cap,act,fit}` — Window-scoped capture, dry-run/guarded actions, and floating fit.
-- `skydive proc {list,run,compile}` — List, replay (`0` VLM calls), or compile parameterized procedures.
-- `skydive grounder {status,start,stop}` — Manage the local Vulkan `llama-server` GUI grounder (`:11480`).
-- `skydive chunk <steps_json>` — Run a `FastActor` micro-plan locally with optional `--window`, `--region`, and Glass HUD overlay.
-- `skydive abort` — Trigger an instant `$XDG_RUNTIME_DIR/skydive-abort` override (bindable to a Hyprland hotkey).
-- `skydive do "<instruction>" [--profile desktop|realtime] [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
-- `skydive bar [--profile desktop|realtime] [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
-- `skydive pip <wayland_display>` — Stream an isolated headless Sway seat in a floating PiP window.
-- `skydive desktop [--offline-demo] [--show-models] [--export-html PATH]` — Launch the unified Seatbox/Skydive Door 1 desktop overlay, offline demo, or model-tier setup.
+- `seatbox doctor [--json]` — Report capture, input, and optional capabilities. Exits `1` when full control is unavailable.
+- `seatbox bench` — Steady-state Wayland capture, Hyprland IPC, and SSE parser benchmark.
+- `seatbox cap <out>` — Single screenshot capture with cursor overlay.
+- `seatbox ax [--app <name>]` — Active-window scoped AT-SPI2 dump.
+- `seatbox run "<goal>"` — Streaming vision-action agent loop.
+- `seatbox mcp` — Stdio JSON-RPC MCP server.
+- `seatbox serve [--host 127.0.0.1] [--port 8799] [--ring] [--allow-remote --auth-token ...]` — HTTP/WS + `SwarmSeatHub` daemon.
+- `seatbox win {cap,act,fit}` — Window-scoped capture, dry-run/guarded actions, and floating fit.
+- `seatbox proc {list,run,compile}` — List, replay (`0` VLM calls), or compile parameterized procedures.
+- `seatbox grounder {status,start,stop}` — Manage the local Vulkan `llama-server` GUI grounder (`:11480`).
+- `seatbox chunk <steps_json>` — Run a `FastActor` micro-plan locally with optional `--window`, `--region`, and Glass HUD overlay.
+- `seatbox abort` — Trigger an instant `$XDG_RUNTIME_DIR/seatbox-abort` override (bindable to a Hyprland hotkey).
+- `seatbox do "<instruction>" [--profile desktop|realtime] [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
+- `seatbox bar [--profile desktop|realtime] [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
+- `seatbox pip <wayland_display>` — Stream an isolated headless Sway seat in a floating PiP window.
+- `seatbox desktop [--offline-demo] [--show-models] [--export-html PATH]` — Launch the unified Seatbox/Seatbox Door 1 desktop overlay, offline demo, or model-tier setup.

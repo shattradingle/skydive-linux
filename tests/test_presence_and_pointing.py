@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.pointing import (
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.pointing import (
     PRESENCE_BBOX_GRAMMAR,
     locate_target_checked,
     parse_pointing_response,
@@ -193,7 +193,7 @@ def test_tracked_target_invalidates_on_window_or_output_mismatch():
     pytest.importorskip("cv2")
     import cv2
     import numpy as np
-    from skydive.tracking import TrackedTarget
+    from seatbox.tracking import TrackedTarget
 
     img = np.zeros((270, 480, 3), np.uint8)
     img[64:87, 64:87] = (0, 0, 255)

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from skydive.control_socket import (
+from seatbox.control_socket import (
     HYPR_BINDS_SNIPPET,
     ControlSocketServer,
     hyprland_abort_bind_configured,
@@ -18,7 +18,7 @@ from skydive.control_socket import (
 @pytest.mark.asyncio
 async def test_control_socket_sub_25ms_abort_and_steer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-    sock_path = tmp_path / "skydive-control.sock"
+    sock_path = tmp_path / "seatbox-control.sock"
     aborted = False
     steers: list[str] = []
 
@@ -69,7 +69,7 @@ def test_abort_file_fallback_and_hypr_bind_detection(monkeypatch: pytest.MonkeyP
     res = send_control_command("abort", socket_path=missing_sock)
     assert res["ok"] is True
     assert res["via"] == "abort_file_fallback"
-    assert (tmp_path / "skydive-abort").is_file()
+    assert (tmp_path / "seatbox-abort").is_file()
 
     # Non-abort fails honestly when socket is missing
     res_st = send_control_command("status", socket_path=missing_sock)

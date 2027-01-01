@@ -42,7 +42,7 @@ def _first_num(*vals: Any) -> float | None:
 
 
 def extract_metrics(data: dict[str, Any]) -> dict[str, float | None]:
-    """Normalize heterogeneous Skydive benchmark/gate JSON files into a common metric dict."""
+    """Normalize heterogeneous Seatbox benchmark/gate JSON files into a common metric dict."""
     live = data.get("live_capture") if isinstance(data.get("live_capture"), dict) else {}
     suite = data.get("suite") if isinstance(data.get("suite"), dict) else {}
     s_metrics = suite.get("metrics") if isinstance(suite.get("metrics"), dict) else {}
@@ -251,7 +251,7 @@ def render_markdown(
     current_path: str = "",
 ) -> str:
     lines = [
-        "# Skydive benchmark comparison",
+        "# Seatbox benchmark comparison",
         "",
         f"- **Verdict:** **`{report['verdict']}`**",
         f"- **Baseline:** `{baseline_path}`",
@@ -278,7 +278,7 @@ def render_markdown(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Compare JSON reports from the same Skydive benchmark.")
+    ap = argparse.ArgumentParser(description="Compare JSON reports from the same Seatbox benchmark.")
     ap.add_argument("--baseline", required=True, help="Path to the baseline report JSON")
     ap.add_argument("--current", required=True, help="Path to current benchmark/stress JSON")
     ap.add_argument("--out", default="", help="Optional Markdown report output path")

@@ -9,10 +9,10 @@ import httpx
 import pytest
 from PIL import Image
 
-from skydive.chunk_planner import ChunkPlanner
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.speech_control import addressed_stop
-from skydive.visual_stream import VisualEventStream, compose_keyframe_strip
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.speech_control import addressed_stop
+from seatbox.visual_stream import VisualEventStream, compose_keyframe_strip
 
 
 def _solid_jpg(rgb: tuple[int, int, int]) -> bytes:
@@ -183,7 +183,7 @@ async def test_empty_200_body_fails_cleanly_without_raw_json_decode_error():
 
 
 def test_safety_guard_allows_canvas_erase_tool_but_blocks_destructive_erase():
-    from skydive.safety_guard import ActionSafetyGuard
+    from seatbox.safety_guard import ActionSafetyGuard
 
     guard = ActionSafetyGuard(review_mode="block")
     assert guard.inspect(target_label="Erase E", action_type="click").safe
@@ -214,7 +214,7 @@ async def test_visual_stream_stop_waits_for_inflight_capture_without_cancel():
 
 
 def test_parse_steps_aliases_type_to_type_text():
-    from skydive.chunk_planner import _parse_steps_list
+    from seatbox.chunk_planner import _parse_steps_list
 
     steps = _parse_steps_list([{"kind": "type", "text": "4200"}], None)
     assert len(steps) == 1 and steps[0].kind == "type_text" and steps[0].text == "4200"

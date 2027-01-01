@@ -10,13 +10,13 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.adapters.visual_tracker import VisualTrackerAdapter
-from skydive.doctor import run_doctor
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.router import ActionContext, ActionRouter
-from skydive.timing import FrameMeta, FrameSubmissionFence
-from skydive.tracking import TargetTemplate, TrackedTarget, tracking_backend
+from seatbox.adapters.visual_tracker import VisualTrackerAdapter
+from seatbox.doctor import run_doctor
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.timing import FrameMeta, FrameSubmissionFence
+from seatbox.tracking import TargetTemplate, TrackedTarget, tracking_backend
 
 
 def _encode_rgb(arr: np.ndarray, quality: int = 98) -> bytes:

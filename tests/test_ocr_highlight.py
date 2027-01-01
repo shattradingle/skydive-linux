@@ -2,7 +2,7 @@ import io
 
 import pytest
 
-from skydive.fast_ocr import FastOCR, OCRWord
+from seatbox.fast_ocr import FastOCR, OCRWord
 
 Image = pytest.importorskip("PIL.Image")
 
@@ -39,7 +39,7 @@ def test_bright_text_recovery_respects_existing_prose(monkeypatch, prose):
 
 def test_wave64_cursor_occluded_multiword_button_match():
     """Wave 64: leading/trailing 1-char cursor occlusion matches multi-word labels without relaxing single words."""
-    from skydive.fast_ocr import _match_phrase
+    from seatbox.fast_ocr import _match_phrase
 
     words = [
         OCRWord((1, 1, 1), "step", 954, 528, 1025, 567),

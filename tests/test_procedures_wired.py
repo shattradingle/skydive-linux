@@ -14,14 +14,14 @@ from typing import Any
 
 import pytest
 
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.procedures import Procedure, ProcedureRunner, ProcedureStep, ProcedureStore
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.procedures import Procedure, ProcedureRunner, ProcedureStep, ProcedureStore
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
 
 ROOT = Path(__file__).resolve().parent.parent
 
 PROC_WEB_HTML = br"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Skydive Proc Testbed</title></head><body>
+<html><head><meta charset="utf-8"><title>Seatbox Proc Testbed</title></head><body>
   <input id="f_name" aria-label="Customer Name" value="" />
   <select id="f_tier" aria-label="Plan Tier">
     <option value="free">Free</option>
@@ -140,7 +140,7 @@ async def test_procedure_negative_save_rejects_coords_images_literals_and_drift_
             mutated = True
             return {"ok": True, "status": "verified"}
 
-    from skydive.router import ActionRouter
+    from seatbox.router import ActionRouter
 
     runner = ProcedureRunner(router=ActionRouter([_CountingAdapter()]))
     res = await runner.run(good, params={"customer": "Alice"}, current_app_class="chromium", current_app_version="2.0")
@@ -152,8 +152,8 @@ async def test_procedure_negative_save_rejects_coords_images_literals_and_drift_
     assert mutated is False
 
     # MCP save also refuses forbidden payloads cleanly without writing to disk
-    mcp = SkydiveMCPServer()
-    bad_mcp = json.loads((await mcp._call_tool("skydive_procedure_save", {
+    mcp = SeatboxMCPServer()
+    bad_mcp = json.loads((await mcp._call_tool("seatbox_procedure_save", {
         "store_path": str(store_path),
         "procedure": {
             "name": "bad_mcp",
@@ -179,11 +179,11 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
     oracle = _ProcOracleServer()
     url = oracle.start()
     store_path = tmp_path / "procedures.json"
-    mcp = SkydiveMCPServer()
+    mcp = SeatboxMCPServer()
     launcher = SeatAppLauncher()
 
     try:
-        r_seat = json.loads((await mcp._call_tool("skydive_seat_create", {
+        r_seat = json.loads((await mcp._call_tool("seatbox_seat_create", {
             "seat_id": "proc-web", "width": 1280, "height": 720, "enable_atspi": False,
         }))["content"][0]["text"])
         assert r_seat["ok"] is True
@@ -193,7 +193,7 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
         assert launched["ok"], launched
         cdp_url = launched["cdp_url"]
 
-        # 1. Save a 4-step parameterized procedure via MCP skydive_procedure_save
+        # 1. Save a 4-step parameterized procedure via MCP seatbox_procedure_save
         proc_def = {
             "name": "submit_order_flow",
             "app_class": "chromium",
@@ -206,27 +206,27 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
                 {"action_type": "activate", "target": "Submit Order"},
             ],
         }
-        r_save = json.loads((await mcp._call_tool("skydive_procedure_save", {
+        r_save = json.loads((await mcp._call_tool("seatbox_procedure_save", {
             "procedure": proc_def, "store_path": str(store_path),
         }))["content"][0]["text"])
         assert r_save["ok"] is True and r_save["name"] == "submit_order_flow"
 
-        # 2. List via MCP and CLI `skydive proc list`
-        r_list = json.loads((await mcp._call_tool("skydive_procedure_list", {
+        # 2. List via MCP and CLI `seatbox proc list`
+        r_list = json.loads((await mcp._call_tool("seatbox_procedure_list", {
             "store_path": str(store_path),
         }))["content"][0]["text"])
         assert r_list["ok"] is True and [p["name"] for p in r_list["procedures"]] == ["submit_order_flow"]
 
-        cli_env = {**os.environ, "PYTHONPATH": str(ROOT), "SKYDIVE_PROCEDURES_PATH": str(store_path)}
+        cli_env = {**os.environ, "PYTHONPATH": str(ROOT), "SEATBOX_PROCEDURES_PATH": str(store_path)}
         cli_list = subprocess.run(
-            [sys.executable, "-m", "skydive.cli", "proc", "list"],
+            [sys.executable, "-m", "seatbox.cli", "proc", "list"],
             env=cli_env, capture_output=True, text=True, timeout=10.0,
         )
         assert cli_list.returncode == 0, cli_list.stderr
         assert "submit_order_flow" in cli_list.stdout
 
         # 3. Replay Parameter Set #1 via MCP at 0 planner calls!
-        r_run1 = json.loads((await mcp._call_tool("skydive_procedure_run", {
+        r_run1 = json.loads((await mcp._call_tool("seatbox_procedure_run", {
             "name": "submit_order_flow",
             "params": {"customer": "Alice-東京", "tier": "pro", "agree": True},
             "current_app_class": "chromium",
@@ -242,10 +242,10 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
             await asyncio.sleep(0.01)
         assert oracle.submissions[0] == {"name": "Alice-東京", "tier": "pro", "agree": True}
 
-        # 4. Replay Parameter Set #2 via CLI `skydive proc run` at 0 planner calls!
+        # 4. Replay Parameter Set #2 via CLI `seatbox proc run` at 0 planner calls!
         cli_run = subprocess.run(
             [
-                sys.executable, "-m", "skydive.cli", "proc", "run", "submit_order_flow",
+                sys.executable, "-m", "seatbox.cli", "proc", "run", "submit_order_flow",
                 "--app-class", "chromium", "--app-version", "1.0",
                 "--cdp-url", cdp_url,
                 "--params", json.dumps({"customer": "Bob-42", "tier": "max", "agree": True}),
@@ -262,7 +262,7 @@ async def test_live_mcp_and_cli_4_step_parameterized_procedure_replay_zero_vlm(t
         assert oracle.submissions[1] == {"name": "Bob-42", "tier": "max", "agree": True}
 
         # 5. Version drift replay via MCP -> drift_invalidated=True, fallback_to_planner=True, 0 new submissions!
-        r_drift = json.loads((await mcp._call_tool("skydive_procedure_run", {
+        r_drift = json.loads((await mcp._call_tool("seatbox_procedure_run", {
             "name": "submit_order_flow",
             "params": {"customer": "Drift", "tier": "free", "agree": False},
             "current_app_class": "chromium",

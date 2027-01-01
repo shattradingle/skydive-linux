@@ -20,18 +20,18 @@ import pytest
 import websockets
 from PIL import Image, ImageDraw
 
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.live_runtime import LiveMotorController
-from skydive.live_session import (
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.live_runtime import LiveMotorController
+from seatbox.live_session import (
     GeminiLiveAdapter,
     LiveOmniConfig,
     LiveOmniSession,
     LiveSessionResult,
     OpenAIRealtimeAdapter,
 )
-from skydive.native_client import RawFrame
-from skydive.overlay import OverlayClient
-from skydive.visual_memory import VisualMemoryBank
+from seatbox.native_client import RawFrame
+from seatbox.overlay import OverlayClient
+from seatbox.visual_memory import VisualMemoryBank
 
 
 def _make_rgb(width: int = 240, height: int = 160, cx: int = 120, cy: int = 80) -> np.ndarray:
@@ -1006,7 +1006,7 @@ async def test_live_session_go_away_reconnects_and_releases_hold():
 
 @pytest.mark.asyncio
 async def test_lazy_websockets_import_raises_helpful_error(monkeypatch: pytest.MonkeyPatch):
-    """Connecting without websockets installed raises a clear ImportError referencing skydive[live]."""
+    """Connecting without websockets installed raises a clear ImportError referencing seatbox[live]."""
     seat = _InstrumentedSeat(frame_delay_s=0.002)
     orig_import = builtins.__import__
 
@@ -1018,7 +1018,7 @@ async def test_lazy_websockets_import_raises_helpful_error(monkeypatch: pytest.M
     monkeypatch.setattr(builtins, "__import__", _blocked_import)
     cfg = LiveOmniConfig(protocol="gemini_live", url="ws://127.0.0.1:9")
     session = LiveOmniSession(FastActor(seat), cfg)
-    with pytest.raises(ImportError, match=r"skydive\[live\]"):
+    with pytest.raises(ImportError, match=r"seatbox\[live\]"):
         await session.run("Should fail with helpful ImportError")
 
 
@@ -1889,7 +1889,7 @@ class _NativeWaylandLiveSeat(_InstrumentedSeat):
 
     def _require_proc(self) -> None:
         if self.proc is None or getattr(self.proc, "returncode", None) is not None:
-            raise RuntimeError("skydive_wl process is not running")
+            raise RuntimeError("seatbox_wl process is not running")
 
     async def capture_raw(self, scale: float = 1.0) -> RawFrame:
         self._require_proc()
@@ -2174,7 +2174,7 @@ def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
     assert adapter.response_in_flight is False
 
     # press_key alias normalizes cleanly to hotkey with key/keys field
-    from skydive.chunk_planner import _parse_steps_list
+    from seatbox.chunk_planner import _parse_steps_list
 
     parsed = _parse_steps_list([{"kind": "press_key", "key": "space"}], None)
     assert len(parsed) == 1 and parsed[0].kind == "hotkey" and parsed[0].keys == "space"
@@ -2182,7 +2182,7 @@ def test_gemini_adapter_silent_screen_nudges_and_motor_feedback():
 
 def test_wave41_reorder_and_tip_unsilent_and_fullres_splash() -> None:
     """Wave 41: reorder [autonomous, click] on Turn 1, send tips non-SILENT, probe full-res splash."""
-    from skydive.live_session import _ToolCallEvent
+    from seatbox.live_session import _ToolCallEvent
 
     async def _run() -> None:
         seat = _InstrumentedSeat()
@@ -2277,7 +2277,7 @@ def test_wave52_watch_hijack_shield_and_faster_stalled_cc():
 
     # 2) watch_and_track blocked from hijacking running select_by_speech, while specific controller can replace watch_and_track
     async def _run() -> None:
-        from skydive.live_session import _ToolCallEvent
+        from seatbox.live_session import _ToolCallEvent
 
         submitted: list[list[str]] = []
         running_state = {"running": True, "job_id": "job-1", "completed_count": 0, "interrupt_count": 0}
@@ -2330,7 +2330,7 @@ def test_wave52_watch_hijack_shield_and_faster_stalled_cc():
 
 def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
     """Wave 59: hotkey tip leads with speech_loop; match_color_row fallback detects dim/specular/dead-zone bulbs."""
-    from skydive.live_session import _ToolCallEvent
+    from seatbox.live_session import _ToolCallEvent
 
     async def _run() -> None:
         import numpy as np
@@ -2409,7 +2409,7 @@ def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
 
 def test_wave61_goal_controller_mismatch_guard() -> None:
     """Wave 61: reject watch_and_track / watch_cue_bars when goal text clearly describes another task."""
-    from skydive.live_session import _ToolCallEvent, _controller_goal_mismatch
+    from seatbox.live_session import _ToolCallEvent, _controller_goal_mismatch
 
     melody_goal = (
         "Listen to the sample melody without pressing. Press Space on the final note of each matching phrase "
@@ -2481,7 +2481,7 @@ def test_wave61_goal_controller_mismatch_guard() -> None:
 
 def test_wave62_full_controller_goal_mismatch_and_hotkey_guard() -> None:
     """Wave 62: reject audio_trigger on rhythm tasks and manual hotkey before speech_loop on stop-order loops."""
-    from skydive.live_session import _ToolCallEvent, _controller_goal_mismatch
+    from seatbox.live_session import _ToolCallEvent, _controller_goal_mismatch
 
     rhythm_goal = (
         "Start after the countdown. When a note reaches the keys, press its letter or click the key. "
@@ -2552,8 +2552,8 @@ def test_wave62_full_controller_goal_mismatch_and_hotkey_guard() -> None:
 
 def test_wave63_fill_cells_not_found_feedback_mentions_a1_refs() -> None:
     """Wave 63: fill_cells not_found feedback guides Gemini to A1 Name Box cell refs instead of 'visible button'."""
-    from skydive.fast_actor import ActorRunResult, StepOutcome
-    from skydive.live_session import _motor_feedback
+    from seatbox.fast_actor import ActorRunResult, StepOutcome
+    from seatbox.live_session import _motor_feedback
 
     res = ActorRunResult(
         ok=False,
@@ -2567,7 +2567,7 @@ def test_wave63_fill_cells_not_found_feedback_mentions_a1_refs() -> None:
 
 def test_wave65_finite_solver_not_preempted_by_click_or_duplicate() -> None:
     """Wave 65: manual click or duplicate solver call must not preempt an in-flight solve_schedule_grid within 15s."""
-    from skydive.live_session import _ToolCallEvent
+    from seatbox.live_session import _ToolCallEvent
 
     async def _run() -> None:
         seat = _InstrumentedSeat()
@@ -2630,8 +2630,8 @@ def test_wave65_finite_solver_not_preempted_by_click_or_duplicate() -> None:
 
 def test_wave69_hold_and_track_missing_voice_targets_rejected() -> None:
     """Wave 69: hold_and_track without voice_targets or target fails fast pre-submit with missing_voice_targets."""
-    from skydive.live_session import _ToolCallEvent, _motor_feedback
-    from skydive.fast_actor import ActorRunResult, StepOutcome
+    from seatbox.live_session import _ToolCallEvent, _motor_feedback
+    from seatbox.fast_actor import ActorRunResult, StepOutcome
 
     async def _run() -> None:
         seat = _InstrumentedSeat()

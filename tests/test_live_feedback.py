@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from skydive.fast_actor import ActorRunResult, ActorStep, FastActor, StepOutcome
-from skydive.fast_ocr import get_fast_ocr
-from skydive.live_session import LiveOmniSession, _motor_feedback, _validated_live_steps
+from seatbox.fast_actor import ActorRunResult, ActorStep, FastActor, StepOutcome
+from seatbox.fast_ocr import get_fast_ocr
+from seatbox.live_session import LiveOmniSession, _motor_feedback, _validated_live_steps
 
 
 class Modal:

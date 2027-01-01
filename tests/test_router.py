@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-from skydive.contracts import CONTRACT_V3_VERSION
-from skydive.router import LADDER_ORDER, ActionContext, ActionRouter
+from seatbox.contracts import CONTRACT_V3_VERSION
+from seatbox.router import LADDER_ORDER, ActionContext, ActionRouter
 
 
 class _StubAdapter:
@@ -118,14 +118,14 @@ async def test_router_modes_env_override_and_invalid_intent(monkeypatch):
     router = ActionRouter([atspi, vlm])
 
     # semantic_only mode: NEVER invokes vlm_fallback even when AT-SPI returns unsupported
-    monkeypatch.setenv("SKYDIVE_ROUTER_MODE", "semantic_only")
+    monkeypatch.setenv("SEATBOX_ROUTER_MODE", "semantic_only")
     r_sem = await router.execute({"type": "activate", "target": "CanvasBtn"})
     assert r_sem["ok"] is False and r_sem["status"] == "unsupported"
     assert r_sem["route"] == "none"
     assert len(atspi.calls) == 1 and len(vlm.calls) == 0
 
     # vlm_only mode: skips semantic adapters completely for rollback / shadow A/B
-    monkeypatch.setenv("SKYDIVE_ROUTER_MODE", "vlm_only")
+    monkeypatch.setenv("SEATBOX_ROUTER_MODE", "vlm_only")
     r_vlm = await router.execute({"type": "activate", "target": "CanvasBtn"})
     assert r_vlm["ok"] is True and r_vlm["route"] == "vlm_fallback"
     assert len(atspi.calls) == 1 and len(vlm.calls) == 1

@@ -5,9 +5,9 @@ dist/
 build/
 .venv/
 .pytest_cache/
-native/skydive_wl
-native/skydive_wl_asan
-native/skydive_overlay
+native/seatbox_wl
+native/seatbox_wl_asan
+native/seatbox_overlay
 native/gen/
 *.orig
 *.swp

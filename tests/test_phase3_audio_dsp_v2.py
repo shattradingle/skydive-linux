@@ -9,15 +9,15 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from skydive.audio_dsp import (
+from seatbox.audio_dsp import (
     AudioDSP,
     BeatEstimate,
     PitchFrame,
     detect_reference_change,
     matches_phrase,
 )
-from skydive.chunk_planner import _parse_steps_list
-from skydive.fast_actor import ActorStep, FastActor
+from seatbox.chunk_planner import _parse_steps_list
+from seatbox.fast_actor import ActorStep, FastActor
 
 
 def _midi_to_hz(midi: int) -> float:
@@ -503,8 +503,8 @@ async def test_audio_trigger_on_beat_batched_events_do_not_cascade():
 
 @pytest.mark.asyncio
 async def test_audio_trigger_bails_not_found_without_melody(monkeypatch):
-    import skydive.reactive as reactive_mod
-    from skydive.live_session import _motor_feedback
+    import seatbox.reactive as reactive_mod
+    from seatbox.live_session import _motor_feedback
 
     now = [100.0]
     monkeypatch.setattr(reactive_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))

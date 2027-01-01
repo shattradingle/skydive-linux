@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from skydive.policy import SecurityPolicy
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.policy import SecurityPolicy
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
 
 
 def test_seat_app_launcher_blocks_unlisted_shells_and_personal_browser_profiles(tmp_path):
@@ -54,7 +54,7 @@ async def test_seat_chromium_warm_profile_persists_localstorage_and_reaps_cleanl
     if not shutil.which("sway") or not find_chromium_binary():
         pytest.skip("sway or chromium unavailable")
 
-    html = b"<!doctype html><html><body><h1>Skydive Warm Profile</h1></body></html>"
+    html = b"<!doctype html><html><body><h1>Seatbox Warm Profile</h1></body></html>"
 
     class _H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -90,8 +90,8 @@ async def test_seat_chromium_warm_profile_persists_localstorage_and_reaps_cleanl
                 b1 = await pw.chromium.connect_over_cdp(c1["cdp_url"])
                 p1 = b1.contexts[0].pages[0]
                 await p1.wait_for_selector("h1", timeout=5000)
-                await p1.evaluate("() => { localStorage.setItem('skydive_warm', 'persisted_42'); document.cookie = 'skydive_ck=ok_77; path=/; max-age=3600'; }")
-                assert await p1.evaluate("() => localStorage.getItem('skydive_warm')") == "persisted_42"
+                await p1.evaluate("() => { localStorage.setItem('seatbox_warm', 'persisted_42'); document.cookie = 'seatbox_ck=ok_77; path=/; max-age=3600'; }")
+                assert await p1.evaluate("() => localStorage.getItem('seatbox_warm')") == "persisted_42"
                 await b1.close()
         finally:
             stop1 = mgr.stop(h1.seat_id)
@@ -108,11 +108,11 @@ async def test_seat_chromium_warm_profile_persists_localstorage_and_reaps_cleanl
                 b2 = await pw.chromium.connect_over_cdp(c2["cdp_url"])
                 p2 = b2.contexts[0].pages[0]
                 await p2.wait_for_selector("h1", timeout=5000)
-                val = await p2.evaluate("() => localStorage.getItem('skydive_warm')")
+                val = await p2.evaluate("() => localStorage.getItem('seatbox_warm')")
                 ck = await p2.evaluate("() => document.cookie")
                 await b2.close()
             assert val == "persisted_42"
-            assert "skydive_ck=ok_77" in ck
+            assert "seatbox_ck=ok_77" in ck
         finally:
             stop2 = mgr.stop(h2.seat_id)
         assert stop2["ok"] is True and stop2["orphans_alive"] is False

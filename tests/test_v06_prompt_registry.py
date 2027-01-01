@@ -6,18 +6,18 @@ from typing import Any
 
 import pytest
 
-from skydive.planner_transport import (
+from seatbox.planner_transport import (
     OpenAIResponsesWSClient,
     ThinkingStallError,
     ThinkingStallGuard,
     build_anthropic_nothink_payload,
 )
-from skydive.prompt_registry import (
+from seatbox.prompt_registry import (
     CORE_DESKTOP_KERNEL,
     build_desktop_system_prompt,
     estimate_tokens,
 )
-from skydive.streaming_parser import StepsFirstActionParser
+from seatbox.streaming_parser import StepsFirstActionParser
 
 
 def test_core_desktop_kernel_is_compact_and_lazy_addenda_route_cleanly() -> None:

@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from skydive.seat_apps import find_chromium_binary
+from seatbox.seat_apps import find_chromium_binary
 
 TERMINAL_CANDIDATES = (
     shutil.which("alacritty") or "",
@@ -74,7 +74,7 @@ class LocalFormCollector:
     def start(self) -> str:
         collector = self
         html = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Skydive Form Oracle</title></head>
+<html><head><meta charset="utf-8"><title>Seatbox Form Oracle</title></head>
 <body style="font-family:sans-serif;padding:40px">
   <form id="f" method="POST" action="/submit">
     <label for="q">Query</label>
@@ -240,7 +240,7 @@ class HeadlessSwayHarness:
             raise RuntimeError("sway binary not found")
 
         t0 = time.perf_counter()
-        self.runtime_dir = Path(tempfile.mkdtemp(prefix="skydive-sway-"))
+        self.runtime_dir = Path(tempfile.mkdtemp(prefix="seatbox-sway-"))
         os.chmod(self.runtime_dir, 0o700)
         self.env = self._base_env(self.runtime_dir)
 
@@ -310,7 +310,7 @@ class HeadlessSwayHarness:
             self.close()
             raise
 
-    def launch_zenity_entry(self, *, entry_text: str = "", title: str = "Skydive Entry") -> subprocess.Popen[str]:
+    def launch_zenity_entry(self, *, entry_text: str = "", title: str = "Seatbox Entry") -> subprocess.Popen[str]:
         zenity = shutil.which("zenity")
         if not zenity:
             raise RuntimeError("zenity not found")
@@ -340,7 +340,7 @@ class HeadlessSwayHarness:
         prof = profile_dir or (self.runtime_dir / "chromium-profile")
         prof.mkdir(parents=True, exist_ok=True)
         port = cdp_port if cdp_port is not None else _free_loopback_port()
-        from skydive.seat_apps import chromium_env_flags
+        from seatbox.seat_apps import chromium_env_flags
 
         argv = [
             chrome,

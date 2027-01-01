@@ -6,13 +6,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.frame_stream import FrameRingBuffer
-from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.runtime import DesktopSessionOwner, build_runtime
-from skydive.timing import FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
-from skydive.window_control import WindowControlError, WindowController, plan_window_actions
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.frame_stream import FrameRingBuffer
+from seatbox.input_guard import InputGuard, QuietPeriods, UserInputConflict
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.runtime import DesktopSessionOwner, build_runtime
+from seatbox.timing import FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
+from seatbox.window_control import WindowControlError, WindowController, plan_window_actions
 
 
 def _frame(
@@ -53,7 +53,7 @@ def test_geometry_change_advances_fence_and_updates_client_dimensions():
     assert rt.fence.generation == 1
     assert (rt.client.width, rt.client.height) == (1920, 1080)
 
-    # Simulate header received from skydive_wl after live resize 1920x1080 -> 1280x720
+    # Simulate header received from seatbox_wl after live resize 1920x1080 -> 1280x720
     changed = rt.client._apply_geometry_header({"out_w": 1280, "out_h": 720, "scale": 1, "transform": 0, "geom_seq": 2})
     assert changed is True
     assert (rt.client.width, rt.client.height) == (1280, 720)
@@ -251,7 +251,7 @@ def test_ring_buffer_matches_scale_quality_generation_and_age():
 
 
 def test_desktop_session_owner_blocks_competing_client(tmp_path):
-    lock_path = tmp_path / "skydive.lock"
+    lock_path = tmp_path / "seatbox.lock"
     o1 = DesktopSessionOwner(lock_path=lock_path)
     o2 = DesktopSessionOwner(lock_path=lock_path)
     assert o1.try_acquire("session-1") is True
@@ -279,17 +279,17 @@ def test_takeover_stays_blocked_until_explicit_resume_with_fresh_observation():
 
 @pytest.mark.asyncio
 async def test_mcp_snapshot_emits_observation_id_and_batch_rejects_stale_observation():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.client.capture = AsyncMock(return_value=_frame(1, gen=1))
-    snap = await server._call_tool("skydive_snapshot", {})
+    snap = await server._call_tool("seatbox_snapshot", {})
     meta = json.loads(snap["content"][0]["text"])
     obs_id = meta["observation_id"]
     assert isinstance(obs_id, str) and obs_id
 
     # Advance fence (simulating display resize / takeover) -> batch referencing old observation_id must fail!
     server.fence.advance()
-    res = await server._call_tool("skydive_batch", {
+    res = await server._call_tool("seatbox_batch", {
         "observation_id": obs_id,
         "actions": [{"type": "vfs", "op": "write", "path": "a.txt", "content": "x"}],
         "snapshot_after": False,

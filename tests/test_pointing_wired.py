@@ -1,4 +1,4 @@
-"""T0022: Presence-First Visual Pointing wired into ActionRouter, DesktopExecutor, and MCP (skydive_locate)."""
+"""T0022: Presence-First Visual Pointing wired into ActionRouter, DesktopExecutor, and MCP (seatbox_locate)."""
 from __future__ import annotations
 
 import asyncio
@@ -14,14 +14,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.adapters.vision_pointing import VisionPointingAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
-from skydive.timing import FrameMeta, FrameSubmissionFence
+from seatbox.adapters.vision_pointing import VisionPointingAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.timing import FrameMeta, FrameSubmissionFence
 
 
 class _MockCropClient:
@@ -216,10 +216,10 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
 </body></html>"""
     url = "data:text/html;charset=utf-8," + urllib.parse.quote(html_body)
 
-    mcp = SkydiveMCPServer()
+    mcp = SeatboxMCPServer()
     launcher = SeatAppLauncher()
     try:
-        res_c = await mcp._call_tool("skydive_seat_create", {"seat_id": "point-canvas", "width": 1280, "height": 720, "enable_atspi": False})
+        res_c = await mcp._call_tool("seatbox_seat_create", {"seat_id": "point-canvas", "width": 1280, "height": 720, "enable_atspi": False})
         assert json.loads(res_c["content"][0]["text"])["ok"] is True
         seat = mcp.sessions.seat_manager.attach("point-canvas")
         assert seat is not None
@@ -235,8 +235,8 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
                 break
             await asyncio.sleep(0.05)
 
-        # 1. MCP skydive_locate with zoomed corroboration -> found, corroborated=True, ZERO clicks!
-        loc_raw = await mcp._call_tool("skydive_locate", {
+        # 1. MCP seatbox_locate with zoomed corroboration -> found, corroborated=True, ZERO clicks!
+        loc_raw = await mcp._call_tool("seatbox_locate", {
             "description": "Launch",
             "crop": [0, 0, 520, 260],
             "corroborate": True,
@@ -248,13 +248,13 @@ async def test_live_sway_canvas_locate_and_corroborated_click():
         sx, sy = loc["screen_point"]
         assert 80 <= sx <= 240 and 80 <= sy <= 128, loc
 
-        # 2. MCP skydive_locate on Duplicate & Missing -> ambiguous / absent
-        dup_loc = json.loads((await mcp._call_tool("skydive_locate", {
+        # 2. MCP seatbox_locate on Duplicate & Missing -> ambiguous / absent
+        dup_loc = json.loads((await mcp._call_tool("seatbox_locate", {
             "description": "Duplicate", "crop": [0, 0, 520, 260], "provider": "local_ocr", "seat_id": "point-canvas",
         }))["content"][0]["text"])
         assert dup_loc["ok"] is False and dup_loc["status"] == "ambiguous", dup_loc
 
-        abs_loc = json.loads((await mcp._call_tool("skydive_locate", {
+        abs_loc = json.loads((await mcp._call_tool("seatbox_locate", {
             "description": "GhostTarget", "crop": [0, 0, 520, 260], "provider": "local_ocr", "seat_id": "point-canvas",
         }))["content"][0]["text"])
         assert abs_loc["ok"] is False and abs_loc["status"] == "absent", abs_loc

@@ -20,10 +20,10 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from skydive.seat_apps import find_chromium_binary
-from skydive.native_client import NativeWaylandClient, find_wl_binary
-from skydive.seat import SeatConfig, SeatManager
-from skydive.timing import FrameSubmissionFence, monotonic_ms
+from seatbox.seat_apps import find_chromium_binary
+from seatbox.native_client import NativeWaylandClient, find_wl_binary
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.timing import FrameSubmissionFence, monotonic_ms
 
 
 def _free_port() -> int:
@@ -46,7 +46,7 @@ class _DiffTestServer:
     def start(self) -> str:
         srv_ref = self
         html = b"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Skydive CAP_DIFF Oracle</title>
+<html><head><meta charset="utf-8"><title>Seatbox CAP_DIFF Oracle</title>
 <style>
   html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #1e2430; }
   canvas { display: block; width: 100vw; height: 100vh; }
@@ -71,7 +71,7 @@ class _DiffTestServer:
       ctx.font = '14px monospace';
       for (let r = 0; r < 34; r++) {
         ctx.fillStyle = (r % 2 === 0) ? '#8aa4c8' : '#72b896';
-        ctx.fillText('Skydive desktop line #' + r + ' :: 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ', 30 + (r % 5) * 40, 28 + r * 31);
+        ctx.fillText('Seatbox desktop line #' + r + ' :: 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ', 30 + (r % 5) * 40, 28 + r * 31);
         ctx.fillText('col2:' + (r * 37) + ' status=OK lat=3.2ms mem=114MB', 1050, 28 + r * 31);
       }
     }
@@ -170,7 +170,7 @@ async def test_cap_diff_static_and_moving_patch_benchmark():
     chromium_bin = find_chromium_binary()
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not chromium_bin or not wl_bin.exists():
-        pytest.skip("sway, chromium, or skydive_wl not installed")
+        pytest.skip("sway, chromium, or seatbox_wl not installed")
 
     srv = _DiffTestServer()
     url = srv.start()
@@ -180,14 +180,14 @@ async def test_cap_diff_static_and_moving_patch_benchmark():
     seat = mgr.attach("cap-diff")
     assert seat is not None
 
-    profile_dir = Path(tempfile.mkdtemp(prefix="skydive-capdiff-chrome-"))
+    profile_dir = Path(tempfile.mkdtemp(prefix="seatbox-capdiff-chrome-"))
     chrome: subprocess.Popen[Any] | None = None
     client = NativeWaylandClient(env=seat.env)
     fence = FrameSubmissionFence()
 
     try:
         subprocess.run(["swaymsg", "default_border none"], env=seat.env, check=True, timeout=5.0)
-        from skydive.seat_apps import chromium_env_flags
+        from seatbox.seat_apps import chromium_env_flags
 
         chrome = subprocess.Popen(
             [
@@ -292,7 +292,7 @@ async def test_cap_diff_static_and_moving_patch_benchmark():
         assert p50_diff <= 5.0, f"CAP_DIFF p50 {p50_diff:.2f}ms > 5.0ms"
         assert byte_ratio < 0.20, f"CAP_DIFF bytes ratio {byte_ratio:.3f} >= 0.20 ({avg_diff_bytes} vs {full_cap_bytes})"
 
-        ev_path = os.environ.get("SKYDIVE_T0014_EVIDENCE_PATH")
+        ev_path = os.environ.get("SEATBOX_T0014_EVIDENCE_PATH")
         if ev_path:
             out = Path(ev_path)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +327,7 @@ async def test_cap_diff_mismatched_hash_and_live_resize_force_full_frame():
     sway_bin = shutil.which("sway")
     wl_bin, _ = find_wl_binary()
     if not sway_bin or not wl_bin.exists():
-        pytest.skip("sway or skydive_wl not installed")
+        pytest.skip("sway or seatbox_wl not installed")
 
     mgr = SeatManager()
     created = mgr.create(SeatConfig(seat_id="cap-diff-neg", width=1920, height=1080, scale=1.0))

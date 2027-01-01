@@ -11,8 +11,8 @@ import httpx
 import pytest
 from PIL import Image
 
-from skydive.chunk_planner import ChunkPlanner
-from skydive.planner_transport import VisionTransport
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.planner_transport import VisionTransport
 
 
 class Screen:
@@ -238,7 +238,7 @@ async def test_gemini_minimal_thinking_400_retries_once_at_low():
 
 
 def test_gemini_robotics_gets_thinking_level_and_token_headroom():
-    from skydive.planner_transport import _openai_to_gemini_request
+    from seatbox.planner_transport import _openai_to_gemini_request
 
     _, _, body = _openai_to_gemini_request(
         "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
@@ -256,7 +256,7 @@ def test_gemini_robotics_gets_thinking_level_and_token_headroom():
 
 
 def test_chunk_planner_default_repeat_for_continuous_controllers():
-    from skydive.chunk_planner import _parse_steps_list
+    from seatbox.chunk_planner import _parse_steps_list
 
     steps = _parse_steps_list(
         [

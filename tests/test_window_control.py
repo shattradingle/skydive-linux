@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from skydive.native_client import HyprIPC
-from skydive.window_control import (
+from seatbox.native_client import HyprIPC
+from seatbox.window_control import (
     WindowControlError,
     check_send_shortcut_safety,
     guard_window_xy,

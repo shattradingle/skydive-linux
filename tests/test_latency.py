@@ -4,10 +4,10 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.input_guard import UserInputConflict
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.input_guard import UserInputConflict
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.timing import FrameMeta, monotonic_ms
 
 
 def frame(i=1, age=0):
@@ -17,13 +17,13 @@ def frame(i=1, age=0):
 
 @pytest.mark.asyncio
 async def test_settle():
-    agent = SkydiveAgent(AgentConfig(settle_poll_ms=0))
+    agent = SeatboxAgent(AgentConfig(settle_poll_ms=0))
     agent.capture_frame = AsyncMock(return_value=frame(2))
     assert (await agent.settle_after_action("1", frame())).frame_id == 2
     agent.capture_frame.assert_awaited_once()
     agent.config.settle_max_ms = 0
     assert (await agent.settle_after_action("2")).frame_id == 2
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._capture = AsyncMock(return_value=frame())
     await server._settle_capture("", 500)
     server._capture.assert_awaited_once()
@@ -31,13 +31,13 @@ async def test_settle():
 
 @pytest.mark.asyncio
 async def test_optional_ax():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server._capture = AsyncMock(return_value=frame())
     server.ax.snapshot_atspi = Mock(return_value={"count": 3})
-    await server._call_tool("skydive_snapshot", {})
+    await server._call_tool("seatbox_snapshot", {})
     server.ax.snapshot_atspi.assert_not_called()
-    result = await server._call_tool("skydive_snapshot", {"include_ax": True})
+    result = await server._call_tool("seatbox_snapshot", {"include_ax": True})
     assert json.loads(result["content"][0]["text"])["ax"]["count"] == 3
 
 
@@ -45,14 +45,14 @@ async def test_optional_ax():
 @pytest.mark.parametrize("action_type", ["wait", "sleep", "clipboard_read", "vfs"])
 @pytest.mark.parametrize("changed", [False, True])
 async def test_nonvisual_batch_skips_default_settle_but_captures_fresh_frame(action_type, changed):
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     original = frame(1)
     fresh = frame(2) if changed else frame(1)
     server._last_hash = original.frame_hash
     server._capture = AsyncMock(return_value=fresh)
     server.executor.execute = AsyncMock(return_value={"ok": True})
-    result = await server._call_tool("skydive_batch", {"actions": [{"type": action_type}]})
+    result = await server._call_tool("seatbox_batch", {"actions": [{"type": action_type}]})
     payload = json.loads(result["content"][0]["text"])
     assert server._capture.await_count == 1
     assert payload["frame"]["hash"] == fresh.frame_hash
@@ -61,13 +61,13 @@ async def test_nonvisual_batch_skips_default_settle_but_captures_fresh_frame(act
 
 @pytest.mark.asyncio
 async def test_nonvisual_batch_respects_explicit_settle_ms():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server._last_hash = frame(1).frame_hash
     fresh = frame(2)
     server._settle_capture = AsyncMock(return_value=fresh)
     server.executor.execute = AsyncMock(return_value={"ok": True})
-    await server._call_tool("skydive_batch", {
+    await server._call_tool("seatbox_batch", {
         "actions": [{"type": "sleep"}], "settle_ms": 17,
     })
     server._settle_capture.assert_awaited_once_with(frame(1).frame_hash, 17.0)
@@ -75,13 +75,13 @@ async def test_nonvisual_batch_respects_explicit_settle_ms():
 
 @pytest.mark.asyncio
 async def test_mixed_batch_keeps_default_settle_behavior():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server._last_hash = frame(1).frame_hash
     fresh = frame(2)
     server._settle_capture = AsyncMock(return_value=fresh)
     server.executor.execute = AsyncMock(return_value={"ok": True})
-    await server._call_tool("skydive_batch", {
+    await server._call_tool("seatbox_batch", {
         "actions": [{"type": "sleep"}, {"type": "click"}],
     })
     server._settle_capture.assert_awaited_once_with(frame(1).frame_hash, 50.0)
@@ -89,11 +89,11 @@ async def test_mixed_batch_keeps_default_settle_behavior():
 
 @pytest.mark.asyncio
 async def test_nonvisual_batch_without_snapshot_does_not_capture():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server._capture = AsyncMock(return_value=frame())
     server.executor.execute = AsyncMock(return_value={"ok": True})
-    await server._call_tool("skydive_batch", {
+    await server._call_tool("seatbox_batch", {
         "actions": [{"type": "clipboard_read"}], "snapshot_after": False,
     })
     server._capture.assert_not_awaited()
@@ -112,7 +112,7 @@ async def run(agent, responses):
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     agent.start = AsyncMock()
     agent.close = AsyncMock()
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         result = await agent.run("test")
     agent.close.assert_awaited_once()
     assert all(sum(m["role"] == "system" for m in turn) == 1 for turn in messages)
@@ -121,7 +121,7 @@ async def run(agent, responses):
 
 @pytest.mark.asyncio
 async def test_inspect_once():
-    agent = SkydiveAgent()
+    agent = SeatboxAgent()
     agent.capture_frame = AsyncMock(return_value=frame())
     agent.client.capture_region = AsyncMock(return_value=frame(2))
     agent.ax.snapshot_atspi = Mock(return_value={"text": "example"})
@@ -140,7 +140,7 @@ async def test_inspect_once():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale", [False, True])
 async def test_batch_freshness(stale):
-    agent = SkydiveAgent()
+    agent = SeatboxAgent()
     agent.capture_frame = AsyncMock(side_effect=[frame(), frame(2, 1000 if stale else 0), frame(3)])
     agent.executor.execute = AsyncMock(return_value={"ok": True})
     result, messages = await run(agent, [
@@ -153,7 +153,7 @@ async def test_batch_freshness(stale):
 
 @pytest.mark.asyncio
 async def test_conflict_stops_stream():
-    agent = SkydiveAgent()
+    agent = SeatboxAgent()
     agent.capture_frame = AsyncMock(return_value=frame())
     agent.executor.execute = AsyncMock(side_effect=UserInputConflict("user"))
     result, _ = await run(agent, [[{"type": "click"}, {"type": "press"}]])
@@ -163,7 +163,7 @@ async def test_conflict_stops_stream():
 
 @pytest.mark.asyncio
 async def test_no_ax_disables_model_request():
-    agent = SkydiveAgent(AgentConfig(allow_ax_inspect=False))
+    agent = SeatboxAgent(AgentConfig(allow_ax_inspect=False))
     agent.capture_frame = AsyncMock(return_value=frame())
     agent.ax.snapshot_atspi = Mock()
     result, _ = await run(agent, [[{"type": "inspect", "ax": True}], [{"type": "finish"}]])

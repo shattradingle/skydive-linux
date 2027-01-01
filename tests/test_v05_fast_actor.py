@@ -10,11 +10,11 @@ from typing import Any
 
 import httpx
 
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.pointing import locate_targets_kv_cached
-from skydive.safety_guard import ActionSafetyGuard
-from skydive.settle import wait_for_settle
-from skydive.timing import FrameMeta
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.pointing import locate_targets_kv_cached
+from seatbox.safety_guard import ActionSafetyGuard
+from seatbox.settle import wait_for_settle
+from seatbox.timing import FrameMeta
 
 
 def _fake_frame(frame_id: int, generation: int, *, jpeg_bytes: bytes, frame_hash: str, changed: bool = True) -> FrameMeta:
@@ -214,7 +214,7 @@ def test_fast_actor_self_masks_executes_burst_and_halts_on_review_pause(tmp_path
 
 
 def test_fast_actor_external_abort_file_and_live_steering(tmp_path: Path) -> None:
-    abort_path = tmp_path / "skydive-abort"
+    abort_path = tmp_path / "seatbox-abort"
     abort_path.write_text("1", encoding="utf-8")
     client = FakeWaylandClient()
     http, _ = _make_mock_http([[100, 100, 200, 200]])
@@ -237,7 +237,7 @@ def test_fast_actor_external_abort_file_and_live_steering(tmp_path: Path) -> Non
 def test_fast_ocr_inprocess_finds_dark_and_light_ui_labels() -> None:
     import io
     from PIL import Image, ImageDraw, ImageFont
-    from skydive.fast_ocr import get_fast_ocr
+    from seatbox.fast_ocr import get_fast_ocr
 
     ocr = get_fast_ocr()
     if not ocr.available:
@@ -258,7 +258,7 @@ def test_fast_ocr_inprocess_finds_dark_and_light_ui_labels() -> None:
 
 
 def test_pointing_url_normalization_accepts_base_and_full_paths() -> None:
-    from skydive.pointing import normalize_pointing_url
+    from seatbox.pointing import normalize_pointing_url
 
     assert normalize_pointing_url("http://127.0.0.1:11480") == "http://127.0.0.1:11480/v1/chat/completions"
     assert normalize_pointing_url("http://127.0.0.1:11480/") == "http://127.0.0.1:11480/v1/chat/completions"
@@ -276,7 +276,7 @@ def test_safety_guard_allows_ui_drop_zone_but_blocks_sql_drop_table() -> None:
 
 
 def test_fast_ocr_homoglyph_and_isolated_control_disambiguation() -> None:
-    from skydive.fast_ocr import OCRWord, _match_phrase
+    from seatbox.fast_ocr import OCRWord, _match_phrase
 
     words = [
         # Topbar isolated tab misread by Tesseract as "anaiytics"
@@ -339,10 +339,10 @@ def test_fast_actor_fill_many_drag_hotkey_and_scroll(tmp_path: Path) -> None:
     assert ("overlay_box", ("green", "Drop Progress")) in client.events
 
 
-def test_mcp_skydive_run_chunk_and_annotate_wired() -> None:
-    from skydive.mcp_server import SkydiveMCPServer
+def test_mcp_seatbox_run_chunk_and_annotate_wired() -> None:
+    from seatbox.mcp_server import SeatboxMCPServer
 
-    srv = SkydiveMCPServer()
+    srv = SeatboxMCPServer()
     srv._started = True
     fake_client = FakeWaylandClient()
     fake_ov = FakeOverlay(fake_client.events)
@@ -352,7 +352,7 @@ def test_mcp_skydive_run_chunk_and_annotate_wired() -> None:
 
     res_ann = asyncio.run(
         srv._call_tool(
-            "skydive_annotate",
+            "seatbox_annotate",
             {"action": "card", "rect": [100, 120, 320, 90], "text": "Hello Glass HUD"},
         )
     )
@@ -362,7 +362,7 @@ def test_mcp_skydive_run_chunk_and_annotate_wired() -> None:
 
     res_chunk = asyncio.run(
         srv._call_tool(
-            "skydive_run_chunk",
+            "seatbox_run_chunk",
             {
                 "steps": [
                     {"kind": "hotkey", "keys": "ctrl+a"},
@@ -380,10 +380,10 @@ def test_mcp_skydive_run_chunk_and_annotate_wired() -> None:
 
 
 def test_cli_abort_and_grounder_help(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
-    from skydive.cli import main
+    from seatbox.cli import main
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     main(["abort"])
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
-    assert (tmp_path / "skydive-abort").is_file()
+    assert (tmp_path / "seatbox-abort").is_file()

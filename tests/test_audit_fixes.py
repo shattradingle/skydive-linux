@@ -10,16 +10,16 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard, UserInputConflict
-from skydive.mcp_server import TOOLS, SkydiveMCPServer
-from skydive.native_client import NativeWaylandClient
-from skydive.pointing import locate_target_checked
-from skydive.runtime import DesktopSessionOwner, build_runtime
-from skydive.server import create_app
-from skydive.timing import FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard, UserInputConflict
+from seatbox.mcp_server import TOOLS, SeatboxMCPServer
+from seatbox.native_client import NativeWaylandClient
+from seatbox.pointing import locate_target_checked
+from seatbox.runtime import DesktopSessionOwner, build_runtime
+from seatbox.server import create_app
+from seatbox.timing import FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
 
 
 def _frame(fid: int = 1, gen: int = 1, src_w: int = 1920, src_h: int = 1080) -> FrameMeta:
@@ -62,7 +62,7 @@ async def test_agent_require_verified_and_redacted_events():
             return True
 
     events: list[dict] = []
-    agent = SkydiveAgent(
+    agent = SeatboxAgent(
         config=AgentConfig(max_turns=1, require_verified=True),
         exec_settings=ExecutorSettings(press_ms=0, text_event_ms=0, clipboard_restore_delay_ms=0),
     )
@@ -73,7 +73,7 @@ async def test_agent_require_verified_and_redacted_events():
     agent.capture_frame = AsyncMock(return_value=_frame())  # type: ignore[method-assign]
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("type secret", on_event=events.append)
 
     assert res["ok"] is False
@@ -85,9 +85,9 @@ async def test_agent_require_verified_and_redacted_events():
 @pytest.mark.asyncio
 async def test_mcp_resume_tool_and_batch_emits_fresh_observation_id():
     tool_names = {t["name"] for t in TOOLS}
-    assert "skydive_resume" in tool_names
+    assert "seatbox_resume" in tool_names
 
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.client.capture = AsyncMock(return_value=_frame(1, gen=1))
     server.client.hypr = SimpleNamespace(available=True, cursor_pos=lambda: (400, 400), active_window=lambda: {"address": "0x1", "class": "app", "title": "t", "at": [0, 0], "size": [100, 100]})  # type: ignore[assignment]
@@ -99,21 +99,21 @@ async def test_mcp_resume_tool_and_batch_emits_fresh_observation_id():
     assert server.guard.takeover_active is True
 
     # Unknown observation rejected
-    bad = await server._call_tool("skydive_resume", {"observation_id": "obs_missing"})
+    bad = await server._call_tool("seatbox_resume", {"observation_id": "obs_missing"})
     assert json.loads(bad["content"][0]["text"])["ok"] is False
     assert server.guard.takeover_active is True
 
-    # Fresh snapshot -> skydive_resume clears takeover
-    snap = await server._call_tool("skydive_snapshot", {})
+    # Fresh snapshot -> seatbox_resume clears takeover
+    snap = await server._call_tool("seatbox_snapshot", {})
     obs_id = json.loads(snap["content"][0]["text"])["observation_id"]
-    ok_res = await server._call_tool("skydive_resume", {"observation_id": obs_id})
+    ok_res = await server._call_tool("seatbox_resume", {"observation_id": obs_id})
     ok_payload = json.loads(ok_res["content"][0]["text"])
     assert ok_payload["ok"] is True
     assert ok_payload["takeover_active"] is False
 
-    # skydive_batch with snapshot_after=True returns a fresh observation_id
+    # seatbox_batch with snapshot_after=True returns a fresh observation_id
     server.client.capture = AsyncMock(return_value=_frame(2, gen=1))
-    b_res = await server._call_tool("skydive_batch", {
+    b_res = await server._call_tool("seatbox_batch", {
         "actions": [{"type": "vfs", "op": "list"}],
         "snapshot_after": True,
     })
@@ -123,12 +123,12 @@ async def test_mcp_resume_tool_and_batch_emits_fresh_observation_id():
 
 @pytest.mark.asyncio
 async def test_mcp_and_agent_acquire_and_release_desktop_owner_lock(tmp_path):
-    lock_path = tmp_path / "skydive.lock"
+    lock_path = tmp_path / "seatbox.lock"
     blocker = DesktopSessionOwner(lock_path=lock_path)
     assert blocker.try_acquire("other-proc") is True
 
     rt = build_runtime(lock_path=lock_path)
-    agent = SkydiveAgent(config=AgentConfig(max_turns=1), runtime=None)
+    agent = SeatboxAgent(config=AgentConfig(max_turns=1), runtime=None)
     agent._rt.owner = DesktopSessionOwner(lock_path=lock_path)
     with pytest.raises(RuntimeError, match="desktop_owner_busy"):
         await agent.start()
@@ -299,7 +299,7 @@ def test_ax_tree_truncation_flag_and_exact_match_priority_with_element_id(monkey
         CoordType=SimpleNamespace(SCREEN=0),
         Text=SimpleNamespace(get_text=lambda ti, s, e: ti.get_text(s, e)),
     )
-    monkeypatch.setattr("skydive.ax_tree._load_atspi", lambda: (fake_atspi, ""))
+    monkeypatch.setattr("seatbox.ax_tree._load_atspi", lambda: (fake_atspi, ""))
 
     ax2 = AXTreeDiffer()
     snap = ax2.snapshot_atspi(disable_diff=True)
@@ -315,9 +315,9 @@ def test_ax_tree_truncation_flag_and_exact_match_priority_with_element_id(monkey
 
 
 def test_http_resume_and_ws_vfs_isolation_without_global_swap(monkeypatch):
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.close", AsyncMock())
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.capture", AsyncMock(return_value=_frame(1, gen=1)))
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.close", AsyncMock())
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.capture", AsyncMock(return_value=_frame(1, gen=1)))
 
     app = create_app(enable_ring=False)
     with TestClient(app) as tc:
@@ -339,7 +339,7 @@ def test_http_resume_and_ws_vfs_isolation_without_global_swap(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cli_win_act_exits_nonzero_on_failure(monkeypatch):
-    from skydive.cli import cmd_win
+    from seatbox.cli import cmd_win
 
     class _FakeWC:
         async def act(self, *_a, **_kw):
@@ -348,7 +348,7 @@ async def test_cli_win_act_exits_nonzero_on_failure(monkeypatch):
         async def close(self):
             pass
 
-    monkeypatch.setattr("skydive.cli.WindowController", _FakeWC)
+    monkeypatch.setattr("seatbox.cli.WindowController", _FakeWC)
     args = argparse.Namespace(
         win_cmd="act", target="win", actions='[{"type":"click","x":500,"y":500}]',
         coord_space="normalized", dry_run=False, no_guard=False, no_fit=False,
@@ -361,10 +361,10 @@ async def test_cli_win_act_exits_nonzero_on_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_mcp_subtask_handles_unreachable_endpoint_cleanly():
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
-    with patch("skydive.mcp_server.SkydiveAgent.run", AsyncMock(side_effect=httpx.ConnectError("refused"))):
-        res = await server._call_tool("skydive_run_subtask", {"goal": "test"})
+    with patch("seatbox.mcp_server.SeatboxAgent.run", AsyncMock(side_effect=httpx.ConnectError("refused"))):
+        res = await server._call_tool("seatbox_run_subtask", {"goal": "test"})
     payload = json.loads(res["content"][0]["text"])
     assert payload["ok"] is False
     assert payload["status"] == "unavailable"

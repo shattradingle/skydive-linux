@@ -28,10 +28,10 @@ from urllib.parse import urlsplit
 import httpx
 from playwright.async_api import async_playwright
 
-from skydive.audio_stream import SeatAudioTranscriber
-from skydive.chunk_planner import ChunkPlanner
-from skydive.fast_actor import FastActor
-from skydive.live_session import (
+from seatbox.audio_stream import SeatAudioTranscriber
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.fast_actor import FastActor
+from seatbox.live_session import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OPENAI_MODEL,
     LiveOmniConfig,
@@ -48,12 +48,12 @@ from skydive.live_session import (
     _ws_connect_params,
     scrub_secrets,
 )
-from skydive.native_client import NativeWaylandClient, find_wl_binary
-from skydive.pointing import normalize_pointing_url
-from skydive.safety_guard import ActionSafetyGuard
-from skydive.seat import SeatConfig, SeatManager, detect_drm_render_node
-from skydive.seat_apps import SeatAppLauncher
-from skydive.timing import monotonic_ms
+from seatbox.native_client import NativeWaylandClient, find_wl_binary
+from seatbox.pointing import normalize_pointing_url
+from seatbox.safety_guard import ActionSafetyGuard
+from seatbox.seat import SeatConfig, SeatManager, detect_drm_render_node
+from seatbox.seat_apps import SeatAppLauncher
+from seatbox.timing import monotonic_ms
 
 if __package__:
     from .arena_proof import TASKS, atomic, check_export, digest, summarize, verify_task
@@ -945,7 +945,7 @@ def initialize(args, *, preflight: PreflightResult | None = None):
     folder, arena = args.out_dir, args.arena_dir
     folder.mkdir(parents=True, exist_ok=True)
     scripts = [Path(__file__), Path(__file__).with_name("arena_proof.py")]
-    sources = [*sorted((PROJECT / "skydive").rglob("*.py")), *scripts]
+    sources = [*sorted((PROJECT / "seatbox").rglob("*.py")), *scripts]
     sources = {str(p.relative_to(PROJECT)): digest(p) for p in sources}
     transport = str(getattr(args, "transport", "http") or "http")
     use_gpu = _resolve_use_gpu(getattr(args, "use_gpu", None))
@@ -1011,7 +1011,7 @@ def _record_preflight_failure(args: Any, preflight: PreflightResult) -> None:
 
 
 async def main_async(args):
-    os.environ["SKYDIVE_CHROMIUM_BIN"] = args.chromium
+    os.environ["SEATBOX_CHROMIUM_BIN"] = args.chromium
     transport = str(getattr(args, "transport", "http") or "http")
     preflight: PreflightResult | None = None
     if getattr(args, "preflight_check", True):
@@ -1066,7 +1066,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--planner-url", default="", help="OpenAI-compatible vision API (or WS URL for live transports)")
     ap.add_argument("--planner-model", default="")
     ap.add_argument("--planner-fallbacks", default="", help="comma-separated fallback vision models on 429/502")
-    ap.add_argument("--planner-key-env", default="SKYDIVE_API_KEY")
+    ap.add_argument("--planner-key-env", default="SEATBOX_API_KEY")
     ap.add_argument("--pointing-url", default="http://127.0.0.1:11480")
     ap.add_argument("--chromium", default=shutil.which("chromium"))
     ap.add_argument("--width", type=int, default=1280)

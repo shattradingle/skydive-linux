@@ -7,13 +7,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.agent import AgentConfig
-from skydive.executor import DesktopExecutor
-from skydive.input_guard import InputGuard
-from skydive.policy import SecurityPolicy, is_loopback_host, redact_for_log, validate_serve_binding
-from skydive.runtime import build_runtime
-from skydive.server import create_app
-from skydive.timing import AVASTiming, FrameSubmissionFence
+from seatbox.agent import AgentConfig
+from seatbox.executor import DesktopExecutor
+from seatbox.input_guard import InputGuard
+from seatbox.policy import SecurityPolicy, is_loopback_host, redact_for_log, validate_serve_binding
+from seatbox.runtime import build_runtime
+from seatbox.server import create_app
+from seatbox.timing import AVASTiming, FrameSubmissionFence
 
 
 class _FakeClient:
@@ -80,8 +80,8 @@ async def test_policy_blocks_launch_and_clipboard_when_disallowed():
 def test_agent_config_binds_env_credentials_only_to_matching_endpoint(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret-123")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-oa-secret-456")
-    monkeypatch.delenv("SKYDIVE_API_KEY", raising=False)
-    monkeypatch.delenv("SKYDIVE_API_BASE", raising=False)
+    monkeypatch.delenv("SEATBOX_API_KEY", raising=False)
+    monkeypatch.delenv("SEATBOX_API_BASE", raising=False)
 
     # Custom untrusted endpoint must NOT receive OPENROUTER_API_KEY or OPENAI_API_KEY!
     cfg_evil = AgentConfig(api_base="https://evil.example.com/v1")
@@ -111,10 +111,10 @@ def test_serve_binding_requires_auth_for_non_loopback():
 
 
 def test_http_and_ws_enforce_auth_token_origin_and_session_isolation(monkeypatch):
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.close", AsyncMock())
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.close", AsyncMock())
     release_spy = AsyncMock(return_value={"buttons_released": 0, "keys_released": 0, "errors": 0})
-    monkeypatch.setattr("skydive.executor.DesktopExecutor.release_all", release_spy)
+    monkeypatch.setattr("seatbox.executor.DesktopExecutor.release_all", release_spy)
 
     app = create_app(enable_ring=False, auth_token="tok123")
     with TestClient(app) as tc:

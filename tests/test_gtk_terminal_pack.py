@@ -14,15 +14,15 @@ from typing import Any
 
 import pytest
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.adapters.terminal_adapter import TerminalAdapter, is_terminal_window
-from skydive.ax_tree import AXTreeDiffer, SemanticActionResult
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig, SeatManager
-from skydive.timing import FrameSubmissionFence
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.adapters.terminal_adapter import TerminalAdapter, is_terminal_window
+from seatbox.ax_tree import AXTreeDiffer, SemanticActionResult
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import NativeWaylandClient
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.timing import FrameSubmissionFence
 
 HAS_SWAY_GTK = bool(shutil.which("sway") and shutil.which("dbus-run-session"))
 HAS_TERMINAL = bool(shutil.which("alacritty") or shutil.which("foot") or shutil.which("kitty"))
@@ -88,9 +88,9 @@ PackApp().run([])
         driver_py.write_text(
             f"""import asyncio, json, subprocess, sys, time
 from pathlib import Path
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
 
 state_file = Path({str(state_file)!r})
 app_proc = subprocess.Popen([sys.executable, {str(app_py)!r}, str(state_file)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

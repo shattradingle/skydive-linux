@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from skydive.agenda import AgendaEvent, SteeringHub
+from seatbox.agenda import AgendaEvent, SteeringHub
 
 
 @pytest.mark.asyncio

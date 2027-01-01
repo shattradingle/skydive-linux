@@ -10,12 +10,12 @@ import httpx
 import pytest
 from PIL import Image
 
-from skydive.audio_stream import SeatAudioTranscriber
-from skydive.chunk_planner import ChunkPlanner
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.pointing import PointingResult
-from skydive.safety_guard import ActionSafetyGuard
-from skydive.visual_stream import (
+from seatbox.audio_stream import SeatAudioTranscriber
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.pointing import PointingResult
+from seatbox.safety_guard import ActionSafetyGuard
+from seatbox.visual_stream import (
     VisualEventStream,
     compose_keyframe_strip,
     decode_gray_thumb,
@@ -215,7 +215,7 @@ def test_streaming_asr_partial_and_recent_events() -> None:
 
 
 def test_fast_ocr_ignores_checkbox_glyph_neighbor_for_isolation() -> None:
-    from skydive.fast_ocr import OCRWord, _is_isolated_span
+    from seatbox.fast_ocr import OCRWord, _is_isolated_span
 
     # Checkbox glyph '7' directly left of 'welding' should not mark 'welding' as prose
     words = [

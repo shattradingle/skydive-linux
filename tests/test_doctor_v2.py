@@ -1,4 +1,4 @@
-"""T0044: Tests for skydive doctor v2 (all 9 capability groups), packaging extras, wheel & clean-venv install."""
+"""T0044: Tests for seatbox doctor v2 (all 9 capability groups), packaging extras, wheel & clean-venv install."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from skydive.doctor import run_doctor
+from seatbox.doctor import run_doctor
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -47,12 +47,12 @@ async def test_doctor_v2_reports_all_9_capability_groups():
 
 def test_doctor_v2_negative_missing_binary_and_display_exits_1_no_traceback():
     env = dict(os.environ)
-    env["SKYDIVE_WL_BIN"] = "/nonexistent/skydive_wl"
+    env["SEATBOX_WL_BIN"] = "/nonexistent/seatbox_wl"
     env["WAYLAND_DISPLAY"] = ""
     env["PYTHONPATH"] = str(REPO_ROOT)
 
     res = subprocess.run(
-        [sys.executable, "-m", "skydive.cli", "doctor", "--json"],
+        [sys.executable, "-m", "seatbox.cli", "doctor", "--json"],
         cwd="/tmp",
         env=env,
         capture_output=True,
@@ -89,15 +89,15 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         whl_name = build_meta.build_wheel(str(wheel_dir))
     finally:
         os.chdir(orig_cwd)
-    assert whl_name.startswith("skydive_linux-") and whl_name.endswith(".whl")
+    assert whl_name.startswith("seatbox_linux-") and whl_name.endswith(".whl")
     assert (wheel_dir / whl_name).is_file()
 
     # 2. Editable install in a truly clean isolated venv (no --system-site-packages)
-    # and verify `import skydive` + `skydive --help` from /tmp with zero PYTHONPATH
+    # and verify `import seatbox` + `seatbox --help` from /tmp with zero PYTHONPATH
     venv_dir = tmp_path / "venv"
     uv_bin = shutil.which("uv")
     # Pass current environment's site-packages on PYTHONPATH only during --no-build-isolation install
-    # so setuptools is reachable without leaking any pre-installed skydive wheel into runtime imports.
+    # so setuptools is reachable without leaking any pre-installed seatbox wheel into runtime imports.
     import setuptools
     build_env = dict(os.environ)
     st_root = str(Path(setuptools.__file__).resolve().parent.parent)
@@ -112,7 +112,7 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
             timeout=30,
         )
         vpy = venv_dir / "bin" / "python"
-        vcli = venv_dir / "bin" / "skydive"
+        vcli = venv_dir / "bin" / "seatbox"
         ires = subprocess.run(
             [
                 uv_bin, "pip", "install", "--python", str(vpy),
@@ -133,7 +133,7 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
             timeout=30,
         )
         vpy = venv_dir / "bin" / "python"
-        vcli = venv_dir / "bin" / "skydive"
+        vcli = venv_dir / "bin" / "seatbox"
         ires = subprocess.run(
             [
                 str(vpy), "-m", "pip", "install",
@@ -149,19 +149,19 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
 
     clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     imp = subprocess.run(
-        [str(vpy), "-c", "import skydive, pathlib; print(pathlib.Path(skydive.__file__).resolve())"],
+        [str(vpy), "-c", "import seatbox, pathlib; print(pathlib.Path(seatbox.__file__).resolve())"],
         cwd="/tmp",
         env=clean_env,
         capture_output=True,
         text=True,
         timeout=10,
     )
-    assert imp.returncode == 0, f"import skydive failed from /tmp:\n{imp.stderr}"
-    assert str(REPO_ROOT / "skydive") in imp.stdout
+    assert imp.returncode == 0, f"import seatbox failed from /tmp:\n{imp.stderr}"
+    assert str(REPO_ROOT / "seatbox") in imp.stdout
     assert vcli.is_file() and os.access(vcli, os.X_OK), f"console script missing: {vcli}"
 
-    installed_cli = shutil.which("skydive")
-    cli_cmd = [installed_cli, "--help"] if installed_cli else [sys.executable, "-m", "skydive.cli", "--help"]
+    installed_cli = shutil.which("seatbox")
+    cli_cmd = [installed_cli, "--help"] if installed_cli else [sys.executable, "-m", "seatbox.cli", "--help"]
     cli_env = clean_env if installed_cli else {**clean_env, "PYTHONPATH": str(REPO_ROOT)}
     cli = subprocess.run(
         cli_cmd,
@@ -171,5 +171,5 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         text=True,
         timeout=10,
     )
-    assert cli.returncode == 0, f"skydive --help failed from /tmp:\n{cli.stderr}"
+    assert cli.returncode == 0, f"seatbox --help failed from /tmp:\n{cli.stderr}"
     assert "doctor" in cli.stdout

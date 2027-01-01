@@ -35,13 +35,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir /tmp/dist
-          python -m pip install /tmp/dist/skydive_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
+          python -m pip install /tmp/dist/seatbox_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
 
       - name: Lint with Ruff
-        run: ruff check skydive tests bench_models.py bench_screenspot.py benchmarks
+        run: ruff check seatbox tests bench_models.py bench_screenspot.py benchmarks
 
       - name: Verify CLI outside checkout
-        run: (cd /tmp && skydive --help >/dev/null)
+        run: (cd /tmp && seatbox --help >/dev/null)
 
       - name: Run display-free unit test suite
         run: pytest -q -m "not integration"
@@ -74,8 +74,8 @@ jobs:
           with sync_playwright() as playwright:
               print(playwright.chromium.executable_path)')
           test -x "$browser"
-          printf 'SKYDIVE_CHROMIUM_BIN=%s\n' "$browser" >> "$GITHUB_ENV"
-          printf 'SKYDIVE_CHROMIUM_NO_SANDBOX=1\n' >> "$GITHUB_ENV"
+          printf 'SEATBOX_CHROMIUM_BIN=%s\n' "$browser" >> "$GITHUB_ENV"
+          printf 'SEATBOX_CHROMIUM_NO_SANDBOX=1\n' >> "$GITHUB_ENV"
 
       - name: Test two resolutions on private headless Sway
         run: |

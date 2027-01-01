@@ -3,7 +3,7 @@ import pytest
 cv2 = pytest.importorskip("cv2")
 import numpy as np
 
-from skydive.tracking import TargetTemplate
+from seatbox.tracking import TargetTemplate
 
 
 def encode(image):
@@ -67,7 +67,7 @@ def test_geometry_change_rejected():
 
 def test_coarse_match_and_frame_guards():
     from types import SimpleNamespace
-    from skydive.tracking import TrackedTarget
+    from seatbox.tracking import TrackedTarget
 
     image = np.zeros((270, 480, 3), np.uint8)
     image[64:87, 64:87] = (0, 0, 255)

@@ -9,13 +9,13 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.ax_tree import AXTreeDiffer
-from skydive.contracts import CONTRACT_V3_VERSION, make_job_receipt
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import ClickPacing, InputGuard
-from skydive.router import ActionContext, ActionRouter
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.contracts import CONTRACT_V3_VERSION, make_job_receipt
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import ClickPacing, InputGuard
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
 
 V3_RECEIPT_KEYS = {
     "contract_version",
@@ -188,7 +188,7 @@ async def test_guarded_stale_set_value_recovers_once_and_irreversible_gates_thro
     assert len(reviewed_actions) == 2
     assert h.click_count == 1  # ZERO extra click!
 
-    # 4. Uniform receipt fields across make_job_receipt, execute_batch, ActionRouter, and SkydiveAgent
+    # 4. Uniform receipt fields across make_job_receipt, execute_batch, ActionRouter, and SeatboxAgent
     r_batch = await ex.execute_batch([{"type": "set_value", "target": "Customer", "value": "Alice"}])
     assert V3_RECEIPT_KEYS.issubset(r_batch.keys())
     assert r_batch["contract_version"] == "2"  # v2 backward-compat preserved!
@@ -202,13 +202,13 @@ async def test_guarded_stale_set_value_recovers_once_and_irreversible_gates_thro
     assert V3_RECEIPT_KEYS.issubset(r_router.keys())
 
     f1 = FrameMeta(1, 1, 1000, monotonic_ms(), 640, 360, 1280, 720, 1.0, 1.0, "h1", b"\xff\xd8\xff\xd9")
-    ag = SkydiveAgent(config=AgentConfig(max_turns=2, settle_max_ms=0))
+    ag = SeatboxAgent(config=AgentConfig(max_turns=2, settle_max_ms=0))
     ag.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     ag.close = AsyncMock()  # type: ignore[method-assign]
     ag.capture_frame = AsyncMock(return_value=f1)  # type: ignore[method-assign]
     ev = json.dumps({"choices": [{"delta": {"content": '{"type":"finish","reason":"done"}\n'}}]})
     http_c = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=http_c):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=http_c):
         r_agent = await ag.run("check v3 receipt keys")
     assert V3_RECEIPT_KEYS.issubset(r_agent.keys())
 

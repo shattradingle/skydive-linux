@@ -15,13 +15,13 @@ from typing import Any
 
 import pytest
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.adapters.electron_helper import ElectronHybridHelper
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.adapters.electron_helper import ElectronHybridHelper
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher
 
 HAS_LIVE_DEPS = bool(shutil.which("sway") and shutil.which("dbus-run-session"))
 

@@ -1,11 +1,11 @@
 """T0041: 1,000-Trial Perturbation & Chaos Soak Harness (REQ-02).
 
-Stress-tests Skydive across 1,000 seeded deterministic perturbation trials spanning
-8 fault classes plus a live isolated headless-Sway native `skydive_wl` crash/EOF/resize subset:
+Stress-tests Seatbox across 1,000 seeded deterministic perturbation trials spanning
+8 fault classes plus a live isolated headless-Sway native `seatbox_wl` crash/EOF/resize subset:
   1. output_resize
   2. same_size_window_swap
   3. focus_steal_popup
-  4. skydive_wl_sigkill_midframe
+  4. seatbox_wl_sigkill_midframe
   5. mid_drag_cancellation
   6. concurrent_clipboard_race
   7. delayed_atspi_update
@@ -36,23 +36,23 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer, ReadbackResult
-from skydive.contracts import validate_action
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard, QuietPeriods, UserInputConflict
-from skydive.native_client import find_wl_binary
-from skydive.runtime import build_runtime
-from skydive.seat import SeatConfig, SeatManager
-from skydive.streaming_parser import StreamingCommandParser
-from skydive.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
-from skydive.window_control import WindowController
+from seatbox.ax_tree import AXTreeDiffer, ReadbackResult
+from seatbox.contracts import validate_action
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard, QuietPeriods, UserInputConflict
+from seatbox.native_client import find_wl_binary
+from seatbox.runtime import build_runtime
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.streaming_parser import StreamingCommandParser
+from seatbox.timing import FrameMeta, FrameSubmissionFence, epoch_ms, monotonic_ms
+from seatbox.window_control import WindowController
 
 
 FAULT_CLASSES: tuple[str, ...] = (
     "output_resize",
     "same_size_window_swap",
     "focus_steal_popup",
-    "skydive_wl_sigkill_midframe",
+    "seatbox_wl_sigkill_midframe",
     "mid_drag_cancellation",
     "concurrent_clipboard_race",
     "delayed_atspi_update",
@@ -154,7 +154,7 @@ class _ChaosDesktop:
         if self.crash_on_move and self.move_count == self.crash_on_move:
             if callable(self.on_restart):
                 self.on_restart()
-            raise BrokenPipeError("skydive_wl SIGKILL mid-frame")
+            raise BrokenPipeError("seatbox_wl SIGKILL mid-frame")
 
     async def move_rel(self, dx: float, dy: float) -> None:
         self.events.append(("move_rel", dx, dy))
@@ -483,7 +483,7 @@ async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest, tmp_path):
                 r = await _run_trial_same_size_window_swap(rng, inject_bug=inject_bug)
             elif cls == "focus_steal_popup":
                 r = await _run_trial_focus_steal_popup(rng)
-            elif cls == "skydive_wl_sigkill_midframe":
+            elif cls == "seatbox_wl_sigkill_midframe":
                 r = await _run_trial_sigkill_midframe(rng)
             elif cls == "mid_drag_cancellation":
                 r = await _run_trial_mid_drag_cancellation(rng)
@@ -532,7 +532,7 @@ async def test_chaos_soak_1000_trials(request: pytest.FixtureRequest, tmp_path):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureRequest, tmp_path):
-    """Real native `skydive_wl` EOF, SIGKILL, and live output resize subset inside isolated headless Sway."""
+    """Real native `seatbox_wl` EOF, SIGKILL, and live output resize subset inside isolated headless Sway."""
     if request.config.getoption("--inject-unguarded-bug"):
         pytest.skip("Negative control runs fast 1000-trial check only")
 
@@ -565,7 +565,7 @@ async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureReques
         proc.stdin.write(b"PING\n")
         proc.stdin.flush()
         ready_line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-        assert json.loads(ready_line).get("ok") is True, f"unexpected skydive_wl banner: {ready_line!r}"
+        assert json.loads(ready_line).get("ok") is True, f"unexpected seatbox_wl banner: {ready_line!r}"
         proc.stdin.write(b"BTN left 1\nKEY 29 1\nMODS 4\n")
         proc.stdin.flush()
         # Close stdin abruptly without releasing -> native EOF watchdog MUST release and exit cleanly
@@ -575,7 +575,7 @@ async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureReques
         if proc.stderr:
             proc.stderr.close()
         results["eof_clean_exit"] = (rc == 0)
-        assert rc == 0, f"skydive_wl EOF exit code {rc}"
+        assert rc == 0, f"seatbox_wl EOF exit code {rc}"
 
         # 2. SIGKILL live NativeWaylandClient mid-session -> restart + fence advance + recapture
         rt = build_runtime(seat=seat)
@@ -594,7 +594,7 @@ async def test_chaos_soak_native_sway_crash_subset(request: pytest.FixtureReques
             with pytest.raises(RuntimeError, match="not running"):
                 await rt.client.capture(frame_id=rt.fence.next_frame_id(), generation=rt.fence.generation)
 
-            # Explicit restart() brings skydive_wl back and bumps fence via on_restart
+            # Explicit restart() brings seatbox_wl back and bumps fence via on_restart
             await rt.client.restart()
             f1 = await rt.client.capture(frame_id=rt.fence.next_frame_id(), generation=rt.fence.generation)
             results["sigkill_fence_bumped"] = rt.fence.generation > gen_before

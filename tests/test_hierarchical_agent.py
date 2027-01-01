@@ -1,4 +1,4 @@
-"""T0027 tests: HierarchicalPlanner + bounded visual-motor micro-loop split in SkydiveAgent."""
+"""T0027 tests: HierarchicalPlanner + bounded visual-motor micro-loop split in SeatboxAgent."""
 from __future__ import annotations
 
 import json
@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.procedures import Procedure, ProcedureStep, ProcedureStore
-from skydive.router import ActionContext, ActionRouter
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.procedures import Procedure, ProcedureStep, ProcedureStore
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.timing import FrameMeta, monotonic_ms
 
 
 class _StatefulSemanticAdapter:
@@ -111,8 +111,8 @@ async def test_hierarchical_3run_compile_replay_and_drift_recovery(tmp_path: Pat
             '{"type":"finish","reason":"recovered_drift"}\n'
         )
 
-    def make_agent() -> SkydiveAgent:
-        ag = SkydiveAgent(
+    def make_agent() -> SeatboxAgent:
+        ag = SeatboxAgent(
             config=AgentConfig(max_turns=10, micro_max_turns=6, settle_max_ms=0, stall_limit=3, max_replans=1),
             procedure_store=store,
             router=router,
@@ -131,7 +131,7 @@ async def test_hierarchical_3run_compile_replay_and_drift_recovery(tmp_path: Pat
 
     # --- RUN 1: Cold run via micro-loop + ActionRouter -> verifies & auto-compiles ---
     client1 = httpx.AsyncClient(transport=httpx.MockTransport(mock_vlm))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client1):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client1):
         r1 = await make_agent().run(
             "Submit customer ticket",
             procedure_name="submit_ticket",
@@ -153,7 +153,7 @@ async def test_hierarchical_3run_compile_replay_and_drift_recovery(tmp_path: Pat
     # --- RUN 2: Compiled procedure replay with new parameter 'Bob' -> 0 VLM calls! ---
     vlm_before_r2 = vlm_calls
     client2 = httpx.AsyncClient(transport=httpx.MockTransport(mock_vlm))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client2):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client2):
         r2 = await make_agent().run(
             "Submit customer ticket",
             procedure_name="submit_ticket",
@@ -172,7 +172,7 @@ async def test_hierarchical_3run_compile_replay_and_drift_recovery(tmp_path: Pat
     adapter.submit_label = "Confirm Order"
     vlm_before_r3 = vlm_calls
     client3 = httpx.AsyncClient(transport=httpx.MockTransport(mock_vlm))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client3):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client3):
         r3 = await make_agent().run(
             "Submit customer ticket",
             procedure_name="submit_ticket",
@@ -213,7 +213,7 @@ async def test_hierarchical_intents_route_semantically_at_zero_vlm(tmp_path: Pat
     adapter = _StatefulSemanticAdapter()
     router = ActionRouter([adapter])
 
-    ag = SkydiveAgent(
+    ag = SeatboxAgent(
         config=AgentConfig(max_turns=10, micro_max_turns=6, settle_max_ms=0),
         procedure_store=store,
         router=router,
@@ -266,7 +266,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
         vlm_called += 1
         return _sse_response('{"type":"finish","reason":"should_not_run"}\n')
 
-    ag1 = SkydiveAgent(
+    ag1 = SeatboxAgent(
         config=AgentConfig(max_turns=10, micro_max_turns=4, settle_max_ms=0, max_replans=1),
         procedure_store=store,
         router=router,
@@ -276,7 +276,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
     ag1.capture_frame = AsyncMock(return_value=_make_dummy_frame(1, "h1"))  # type: ignore[method-assign]
 
     client1 = httpx.AsyncClient(transport=httpx.MockTransport(fail_if_called))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client1):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client1):
         res_irrev = await ag1.run("Delete DB", procedure_name="danger_delete", app_class="admin", app_version="1.0")
     assert res_irrev["ok"] is False
     assert res_irrev["replan_count"] == 0
@@ -300,7 +300,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
         return _sse_response('{"type":"sleep","ms":1}\n')
 
     same_frame = _make_dummy_frame(1, "static_hash")
-    ag2 = SkydiveAgent(
+    ag2 = SeatboxAgent(
         config=AgentConfig(max_turns=20, micro_max_turns=6, settle_max_ms=0, stall_limit=3, max_replans=1),
         procedure_store=store,
         router=router,
@@ -310,7 +310,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
     ag2.capture_frame = AsyncMock(return_value=same_frame)  # type: ignore[method-assign]
 
     client2 = httpx.AsyncClient(transport=httpx.MockTransport(respond_stall))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client2):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client2):
         res_stall = await ag2.run("Unfamiliar stalled UI")
     assert res_stall["ok"] is False
     assert res_stall["status"] == "blocked"
@@ -326,7 +326,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
         steps=[ProcedureStep(action_type="activate", target="Submit")],
     )
     store.save(ok_proc)
-    ag3 = SkydiveAgent(
+    ag3 = SeatboxAgent(
         config=AgentConfig(enable_hierarchy=False, max_turns=2, settle_max_ms=0),
         procedure_store=store,
         router=router,
@@ -342,7 +342,7 @@ async def test_hierarchical_negative_drift_replans_but_irreversible_never_retrie
         return _sse_response('{"type":"finish","reason":"direct_vlm"}\n')
 
     client3 = httpx.AsyncClient(transport=httpx.MockTransport(respond_finish))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client3):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client3):
         res_bypass = await ag3.run("Direct VLM", procedure_name="simple_ok")
     assert res_bypass["ok"] is True
     assert bypass_calls == 1

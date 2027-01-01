@@ -1,4 +1,4 @@
-"""Unit tests for 1ms InstantCommandRouter, Split-Brain ChunkPlanner (live/dry_run/guide), and MCP skydive_do."""
+"""Unit tests for 1ms InstantCommandRouter, Split-Brain ChunkPlanner (live/dry_run/guide), and MCP seatbox_do."""
 from __future__ import annotations
 
 import asyncio
@@ -8,10 +8,10 @@ from typing import Any
 
 import httpx
 
-from skydive.chunk_planner import ChunkPlanner
-from skydive.instant_commands import InstantCommandRouter
-from skydive.mcp_server import SkydiveMCPServer
-from skydive.safety_guard import ActionSafetyGuard
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.instant_commands import InstantCommandRouter
+from seatbox.mcp_server import SeatboxMCPServer
+from seatbox.safety_guard import ActionSafetyGuard
 from tests.test_v05_fast_actor import FakeOverlay, FakeWaylandClient
 
 
@@ -149,8 +149,8 @@ def test_chunk_planner_live_executes_multi_step_chunk_and_respects_safety() -> N
     assert ("overlay_box", ("red", "REVIEW PAUSE: send")) in client.events
 
 
-def test_mcp_skydive_do_instant_zero_llm_and_dry_run() -> None:
-    srv = SkydiveMCPServer()
+def test_mcp_seatbox_do_instant_zero_llm_and_dry_run() -> None:
+    srv = SeatboxMCPServer()
     srv._started = True
     fake_client = FakeWaylandClient()
     fake_ov = FakeOverlay(fake_client.events)
@@ -158,7 +158,7 @@ def test_mcp_skydive_do_instant_zero_llm_and_dry_run() -> None:
     srv.client = fake_client  # type: ignore[assignment]
     srv._overlays["host"] = fake_ov  # type: ignore[assignment]
 
-    res = asyncio.run(srv._call_tool("skydive_do", {"instruction": "scroll down 4", "mode": "live"}))
+    res = asyncio.run(srv._call_tool("seatbox_do", {"instruction": "scroll down 4", "mode": "live"}))
     payload = json.loads(res["content"][0]["text"])
     assert payload["ok"] is True
     assert payload["route"] == "instant_local"
@@ -168,14 +168,14 @@ def test_mcp_skydive_do_instant_zero_llm_and_dry_run() -> None:
     # Dry-run even works while baton hold is active because it posts 0 OS inputs
     assert srv._rt.baton is not None
     asyncio.run(srv._rt.baton.request_human("approval", "testing"))
-    res_dry = asyncio.run(srv._call_tool("skydive_do", {"instruction": "next tab", "mode": "dry_run"}))
+    res_dry = asyncio.run(srv._call_tool("seatbox_do", {"instruction": "next tab", "mode": "dry_run"}))
     dry_payload = json.loads(res_dry["content"][0]["text"])
     assert dry_payload["ok"] is True
     assert dry_payload["status"] == "dry_run"
     assert dry_payload["clicks_executed"] == 0
 
     # Live mode is blocked during baton hold
-    res_blk = asyncio.run(srv._call_tool("skydive_do", {"instruction": "next tab", "mode": "live"}))
+    res_blk = asyncio.run(srv._call_tool("seatbox_do", {"instruction": "next tab", "mode": "live"}))
     blk_payload = json.loads(res_blk["content"][0]["text"])
     assert blk_payload["ok"] is False
     assert blk_payload["status"] == "blocked"

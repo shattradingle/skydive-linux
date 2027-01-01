@@ -12,9 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from skydive.rl_env import FAILURE_TAXONOMY, RLTaskSpec, SkydiveRLEnv
-from skydive.rl_tasks import build_default_task_catalog
-from skydive.timing import monotonic_ms
+from seatbox.rl_env import FAILURE_TAXONOMY, RLTaskSpec, SeatboxRLEnv
+from seatbox.rl_tasks import build_default_task_catalog
+from seatbox.timing import monotonic_ms
 
 
 def _p95(vals: list[float]) -> float:
@@ -34,7 +34,7 @@ def _sway_pids() -> set[int]:
 
 
 async def _run_policy_episode(
-    env: SkydiveRLEnv,
+    env: SeatboxRLEnv,
     task: RLTaskSpec,
     policy_name: str,
 ) -> dict[str, Any]:
@@ -46,7 +46,7 @@ async def _run_policy_episode(
     total_step_times: list[float] = []
     steps_taken = 0
 
-    replay = policy_name == "skydive-semantic-v3" or (
+    replay = policy_name == "seatbox-semantic-v3" or (
         policy_name == "atspi-terminal-ablation" and not (task.needs_browser or task.needs_office)
     )
     if replay:
@@ -108,7 +108,7 @@ async def run_scorecard(
     all_episodes: list[dict[str, Any]] = []
 
     for policy in policies:
-        env = SkydiveRLEnv(tasks=catalog, capture_on_step=capture_on_step)
+        env = SeatboxRLEnv(tasks=catalog, capture_on_step=capture_on_step)
         episodes: list[dict[str, Any]] = []
         try:
             for tid in selected_ids:
@@ -161,7 +161,7 @@ async def run_scorecard(
                 by_cat[c]["passed"] += 1
 
         kind_map = {
-            "skydive-semantic-v3": "scripted_oracle_replay",
+            "seatbox-semantic-v3": "scripted_oracle_replay",
             "atspi-terminal-ablation": "terminal_gtk_subset_replay",
             "blind-pixel-unverified": "blind_click_negative_control",
         }
@@ -188,7 +188,7 @@ async def run_scorecard(
     return {
         "schema_version": "3",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "environment": "SkydiveRLEnv (headless Sway + real Linux apps + out-of-band verifiers)",
+        "environment": "SeatboxRLEnv (headless Sway + real Linux apps + out-of-band verifiers)",
         "evaluation_type": "scripted_oracle_replay_sanity_check",
         "live_vlm_evaluated": False,
         "capture_on_step": capture_on_step,
@@ -204,7 +204,7 @@ async def run_scorecard(
 def render_scorecard_markdown(data: dict[str, Any]) -> str:
     cap_mode = "enabled (real Wayland screencopy + hash per step)" if data.get("capture_on_step") else "disabled (dispatch overhead only)"
     lines = [
-        "# Skydive desktop task replay",
+        "# Seatbox desktop task replay",
         "",
         f"- **Generated (UTC):** `{data['generated_at_utc']}`",
         f"- **Environment:** `{data['environment']}`",
@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Run reproducible RL harness oracle-replay sanity check over real headless Sway Linux tasks.")
     ap.add_argument(
         "--policies",
-        default="skydive-semantic-v3,atspi-terminal-ablation,blind-pixel-unverified",
+        default="seatbox-semantic-v3,atspi-terminal-ablation,blind-pixel-unverified",
         help="Comma-separated list of scripted harness checks to evaluate.",
     )
     ap.add_argument("--tasks", default="", help="Optional comma-separated subset of task IDs (default: all 24).")
@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     if any(ep["failure_category"] == "timeout" for ep in data["episodes"]):
         return 1
     for check in data["checks"]:
-        if check["check"] == "skydive-semantic-v3" and check["passed"] != check["total_tasks"]:
+        if check["check"] == "seatbox-semantic-v3" and check["passed"] != check["total_tasks"]:
             return 1
         if check["check"] == "blind-pixel-unverified" and check["false_completions"] != check["total_tasks"]:
             return 1

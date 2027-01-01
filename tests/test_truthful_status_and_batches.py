@@ -8,10 +8,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.mcp_server import TOOLS, SkydiveMCPServer
-from skydive.server import create_app
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.mcp_server import TOOLS, SeatboxMCPServer
+from seatbox.server import create_app
+from seatbox.timing import FrameMeta, monotonic_ms
 
 
 class _DummyClient:
@@ -58,9 +58,9 @@ def _frame(fid: int = 1, gen: int = 1) -> FrameMeta:
 @pytest.mark.asyncio
 async def test_mcp_batch_preflight_blocks_unsupported_before_vfs_write():
     """Unsupported action followed by VFS write must fail preflight with zero side effects."""
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
-    res = await server._call_tool("skydive_batch", {
+    res = await server._call_tool("seatbox_batch", {
         "actions": [
             {"type": "totally_unsupported_action"},
             {"type": "vfs", "op": "write", "path": "should_not_exist.txt", "content": "bad"},
@@ -80,10 +80,10 @@ async def test_mcp_batch_preflight_blocks_unsupported_before_vfs_write():
 @pytest.mark.asyncio
 async def test_mcp_batch_runtime_failure_stops_dependent_action_and_reports_prefix_suffix():
     """Step 0 succeeds, step 1 fails at runtime -> step 2 must NOT run, rolled_back=False."""
-    server = SkydiveMCPServer()
+    server = SeatboxMCPServer()
     server._ensure_started = AsyncMock()
     server.executor.client = _DummyClient()  # type: ignore[assignment]
-    res = await server._call_tool("skydive_batch", {
+    res = await server._call_tool("seatbox_batch", {
         "actions": [
             {"type": "vfs", "op": "write", "path": "step0.txt", "content": "ok"},
             {"type": "text", "text": "café 東京"},  # fails because DummyClient has no clipboard
@@ -105,8 +105,8 @@ async def test_mcp_batch_runtime_failure_stops_dependent_action_and_reports_pref
 def test_http_batch_preflight_and_fail_fast(monkeypatch):
     """HTTP /batch must return ok=False and skip dependent wait after unsupported action."""
     app = create_app(enable_ring=False)
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
-    monkeypatch.setattr("skydive.native_client.NativeWaylandClient.close", AsyncMock())
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.start", AsyncMock(return_value={"ok": True, "w": 1920, "h": 1080}))
+    monkeypatch.setattr("seatbox.native_client.NativeWaylandClient.close", AsyncMock())
     with TestClient(app) as tc:
         r = tc.post("/batch", json={
             "actions": [
@@ -135,12 +135,12 @@ async def test_agent_unsupported_action_followed_by_finish_fails_truthfully():
         ev = json.dumps({"choices": [{"delta": {"content": content}}]})
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
-    agent = SkydiveAgent(config=AgentConfig(max_turns=2))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=2))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     agent.capture_frame = AsyncMock(return_value=_frame())  # type: ignore[method-assign]
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("do something")
 
     assert res["ok"] is False
@@ -155,12 +155,12 @@ async def test_agent_wait_exhausting_turn_budget_returns_timed_out():
         ev = json.dumps({"choices": [{"delta": {"content": '{"type":"sleep","ms":1}\n'}}]})
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
-    agent = SkydiveAgent(config=AgentConfig(max_turns=2, settle_max_ms=0))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=2, settle_max_ms=0))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     agent.capture_frame = AsyncMock(return_value=_frame())  # type: ignore[method-assign]
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("wait forever")
 
     assert res["ok"] is False
@@ -175,12 +175,12 @@ async def test_agent_finish_without_independent_predicate_is_executed_unverified
         ev = json.dumps({"choices": [{"delta": {"content": '{"type":"finish","reason":"done"}\n'}}]})
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
-    agent = SkydiveAgent(config=AgentConfig(max_turns=2))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=2))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     agent.capture_frame = AsyncMock(return_value=_frame())  # type: ignore[method-assign]
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("say done")
 
     assert res["ok"] is True
@@ -197,14 +197,14 @@ async def test_agent_stale_frame_result_halts_turn_and_reports_status():
         ev = json.dumps({"choices": [{"delta": {"content": content}}]})
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
-    agent = SkydiveAgent(config=AgentConfig(max_turns=1))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=1))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     # Frame has generation 1, but fence is already at generation 2 -> stale!
     agent.fence.advance()
     agent.capture_frame = AsyncMock(return_value=_frame(1, gen=1))  # type: ignore[method-assign]
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("click")
 
     assert res["ok"] is False
@@ -215,7 +215,7 @@ async def test_agent_stale_frame_result_halts_turn_and_reports_status():
 @pytest.mark.asyncio
 async def test_cli_run_exits_nonzero_on_failed_agent_status(monkeypatch):
     import argparse
-    from skydive.cli import cmd_run
+    from seatbox.cli import cmd_run
 
     class _FailAgent:
         def __init__(self, **_kwargs):
@@ -224,7 +224,7 @@ async def test_cli_run_exits_nonzero_on_failed_agent_status(monkeypatch):
         async def run(self, _goal, on_event=None):
             return {"ok": False, "finished": False, "status": "timed_out", "reason": "max_turns_reached"}
 
-    monkeypatch.setattr("skydive.cli.SkydiveAgent", _FailAgent)
+    monkeypatch.setattr("seatbox.cli.SeatboxAgent", _FailAgent)
     args = argparse.Namespace(
         goal="x", model="m", api_base="", api_key="", scale=0.6667, quality=82,
         max_turns=1, ax=False, no_ax=True,
@@ -235,5 +235,5 @@ async def test_cli_run_exits_nonzero_on_failed_agent_status(monkeypatch):
 
 
 def test_mcp_schema_exposes_contract_and_fail_fast():
-    batch_tool = next(t for t in TOOLS if t["name"] == "skydive_batch")
+    batch_tool = next(t for t in TOOLS if t["name"] == "seatbox_batch")
     assert "fail-fast" in batch_tool["description"].lower() or "preflight" in batch_tool["description"].lower()

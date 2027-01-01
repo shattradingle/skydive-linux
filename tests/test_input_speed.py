@@ -10,9 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.timing import FrameSubmissionFence
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.timing import FrameSubmissionFence
 
 
 class FakeClient:
@@ -99,7 +99,7 @@ async def test_text_deadline_absorbs_late_wakeups(monkeypatch):
     clock.time.side_effect = [0, 0, .007, .016]
     clock.sleep = AsyncMock()
     clock.get_running_loop.return_value = clock
-    monkeypatch.setattr("skydive.executor.asyncio", clock)
+    monkeypatch.setattr("seatbox.executor.asyncio", clock)
     await executor.type_text("abc", instant_paste=False)
     assert len([e for e in client.events if e[0] == "key"]) == 6
     assert [args.args[0] for args in clock.sleep.await_args_list] == pytest.approx([.005, .003])

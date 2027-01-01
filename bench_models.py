@@ -1,4 +1,4 @@
-"""Warm vs cold multi-provider shootout for skydive-linux.
+"""Warm vs cold multi-provider shootout for seatbox.
 
 Measures the same standardized 4-control planning task across every installed/configured
 BYOS CLI (`codex`, `claude`, `agy`, `opencode`, ...) and OpenAI-compatible HTTP endpoint
@@ -17,9 +17,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from skydive.prompt_registry import CORE_DESKTOP_KERNEL
-from skydive.timing import monotonic_ms
-from skydive.warm_providers import WarmProviderPool, WarmTurnRequest
+from seatbox.prompt_registry import CORE_DESKTOP_KERNEL
+from seatbox.timing import monotonic_ms
+from seatbox.warm_providers import WarmProviderPool, WarmTurnRequest
 
 DEFAULT_PROMPT = (
     "Controls visible:\n"

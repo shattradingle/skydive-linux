@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.streaming_parser import StreamingCommandParser
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.streaming_parser import StreamingCommandParser
+from seatbox.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
 
 
 SECTION1_FIXTURES = [
@@ -146,7 +146,7 @@ async def test_truncated_or_malformed_stream_produces_zero_input():
         return httpx.Response(200, text=body)
 
     mc = OracleDesktopClient()
-    agent = SkydiveAgent(
+    agent = SeatboxAgent(
         config=AgentConfig(max_turns=1),
         exec_settings=ExecutorSettings(press_ms=0, text_event_ms=0),
     )
@@ -158,7 +158,7 @@ async def test_truncated_or_malformed_stream_produces_zero_input():
 
     progress_events = []
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         await agent.run("type text", on_event=progress_events.append)
 
     assert mc.total_input_events == 0
@@ -180,7 +180,7 @@ async def test_agent_split_unicode_text_delivers_exact_value_via_clipboard():
         return httpx.Response(200, text=body)
 
     mc = OracleDesktopClient(initial_clipboard="keep_me")
-    agent = SkydiveAgent(
+    agent = SeatboxAgent(
         config=AgentConfig(max_turns=1),
         exec_settings=ExecutorSettings(press_ms=0, text_event_ms=0),
     )
@@ -191,7 +191,7 @@ async def test_agent_split_unicode_text_delivers_exact_value_via_clipboard():
     agent.capture_frame = AsyncMock(return_value=_frame())  # type: ignore[method-assign]
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("type café 東京")
 
     assert res["ok"] is True
@@ -244,7 +244,7 @@ async def test_clipboard_restored_safely_on_cancelled_paste():
 
 def test_clipboard_set_detaches_stdio_for_wl_copy_daemon(monkeypatch):
     import subprocess
-    from skydive.native_client import NativeWaylandClient
+    from seatbox.native_client import NativeWaylandClient
 
     seen = {}
 

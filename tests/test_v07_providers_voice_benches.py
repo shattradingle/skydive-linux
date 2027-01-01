@@ -10,19 +10,19 @@ import httpx
 
 from bench_models import ProviderBenchRow, render_markdown, score_plan_json
 from bench_screenspot import evaluate_point_in_bbox, normalize_bbox, summarize_results, GroundingSampleResult
-from benchmarks.osworld_adapter import OSWorldSkydiveAgent, step_to_pyautogui
-from skydive.app_memory import AppMemoryStore
-from skydive.grounder_server import parse_grounder_point, resolve_grounder_paths
-from skydive.keyring_store import delete_secret, get_secret, set_secret
-from skydive.planner_transport import _anthropic_to_openai_response, _is_anthropic_url, _openai_to_anthropic_request
-from skydive.provider_profiles import (
+from benchmarks.osworld_adapter import OSWorldSeatboxAgent, step_to_pyautogui
+from seatbox.app_memory import AppMemoryStore
+from seatbox.grounder_server import parse_grounder_point, resolve_grounder_paths
+from seatbox.keyring_store import delete_secret, get_secret, set_secret
+from seatbox.planner_transport import _anthropic_to_openai_response, _is_anthropic_url, _openai_to_anthropic_request
+from seatbox.provider_profiles import (
     ProfileStore,
     ProviderProfile,
     detect_available_providers,
     fetch_openai_compatible_models,
     filter_chat_models,
 )
-from skydive.voice_engine import LocalVoiceEngine, VoiceEngineConfig, match_instant_voice_command, probe_voice_capabilities
+from seatbox.voice_engine import LocalVoiceEngine, VoiceEngineConfig, match_instant_voice_command, probe_voice_capabilities
 
 
 def test_keyring_passes_secret_on_stdin_not_argv(monkeypatch):
@@ -153,7 +153,7 @@ def test_grounder_profiles_and_benchmark_helpers(tmp_path: Path):
     assert step_to_pyautogui({"kind": "hotkey", "keys": "ctrl+shift+e"}) == "pyautogui.hotkey('ctrl', 'shift', 'e')"
     mem = AppMemoryStore(tmp_path / "m.sqlite3")
     mem.put_verified(app_class="calc", kind="shortcut", key="export pdf", value="Ctrl+Shift+E")
-    agent = OSWorldSkydiveAgent(
+    agent = OSWorldSeatboxAgent(
         planner_fn=lambda p, o: '{"steps":[{"kind":"click","target":"@xy:100,200"}],"done":false}',
         width=1000,
         height=1000,

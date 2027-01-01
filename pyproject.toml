@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "skydive-linux"
+name = "seatbox"
 dynamic = ["version"]
 readme = "README.md"
 description = "Low-latency Wayland/wlroots computer-use engine and MCP server"
@@ -12,14 +12,14 @@ requires-python = ">=3.11"
 dependencies = ["httpx", "fastapi", "pydantic", "uvicorn"]
 
 [project.scripts]
-skydive = "skydive.cli:main"
+seatbox = "seatbox.cli:main"
 
 [tool.setuptools.dynamic]
-version = {attr = "skydive.__version__"}
+version = {attr = "seatbox.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["skydive*"]
+include = ["seatbox*"]
 exclude = ["native*", "tests*"]
 
 [tool.pytest.ini_options]

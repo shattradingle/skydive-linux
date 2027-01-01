@@ -19,13 +19,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.seat_apps import find_chromium_binary
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.native_client import NativeWaylandClient
-from skydive.runtime import build_runtime
-from skydive.seat import SeatConfig, SeatManager
-from skydive.timing import FrameSubmissionFence
+from seatbox.seat_apps import find_chromium_binary
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.native_client import NativeWaylandClient
+from seatbox.runtime import build_runtime
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.timing import FrameSubmissionFence
 
 
 def _free_port() -> int:
@@ -47,7 +47,7 @@ class _HitboxOracleServer:
     def start(self) -> str:
         oracle = self
         html = b"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Skydive Geometry Oracle</title>
+<html><head><meta charset="utf-8"><title>Seatbox Geometry Oracle</title>
 <style>
   html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #000; }
   #target {
@@ -219,7 +219,7 @@ async def test_live_sway_geometry_matrix():
     seat = mgr.attach("geom-matrix")
     assert seat is not None
 
-    profile_dir = Path(tempfile.mkdtemp(prefix="skydive-geom-chrome-"))
+    profile_dir = Path(tempfile.mkdtemp(prefix="seatbox-geom-chrome-"))
     chrome: subprocess.Popen[Any] | None = None
     client = NativeWaylandClient(env=seat.env)
     fence = FrameSubmissionFence()
@@ -235,7 +235,7 @@ async def test_live_sway_geometry_matrix():
         _swaymsg(seat.env, "default_border none")
         _swaymsg(seat.env, "default_floating_border none")
 
-        from skydive.seat_apps import chromium_env_flags
+        from seatbox.seat_apps import chromium_env_flags
 
         chrome = subprocess.Popen(
             [
@@ -387,7 +387,7 @@ async def test_live_sway_geometry_matrix():
                 "region_check": region_ok,
             })
 
-        ev_path = os.environ.get("SKYDIVE_T0013_EVIDENCE_PATH")
+        ev_path = os.environ.get("SEATBOX_T0013_EVIDENCE_PATH")
         if ev_path:
             out_file = Path(ev_path)
             out_file.parent.mkdir(parents=True, exist_ok=True)

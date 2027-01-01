@@ -16,10 +16,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.native_client import NativeWaylandClient, RawFrame
-from skydive.seat import SeatConfig, SeatManager, _build_seat_env, detect_drm_render_node
-from skydive.seat_apps import SeatAppLauncher
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.native_client import NativeWaylandClient, RawFrame
+from seatbox.seat import SeatConfig, SeatManager, _build_seat_env, detect_drm_render_node
+from seatbox.seat_apps import SeatAppLauncher
+from seatbox.timing import FrameMeta, monotonic_ms
 
 
 def _make_jpeg_bytes(width: int, height: int, color: tuple[int, int, int] = (20, 140, 220)) -> bytes:
@@ -132,7 +132,7 @@ async def test_capture_raw_reads_shm_rgb_and_returns_owned_array():
     """CAP_RAW maps POSIX /dev/shm segment into an owned (H, W, 3) uint8 numpy array unaffected by later SHM mutation/unlink."""
     w, h = 32, 24
     expected = np.arange(h * w * 3, dtype=np.uint8).reshape((h, w, 3))
-    shm_name = f"skydive-raw-test-{os.getpid()}-read"
+    shm_name = f"seatbox-raw-test-{os.getpid()}-read"
     shm_path = Path("/dev/shm") / shm_name
 
     try:
@@ -171,12 +171,12 @@ async def test_capture_raw_reads_shm_rgb_and_returns_owned_array():
 
 @pytest.mark.asyncio
 async def test_capture_raw_cancel_aborts_without_desync_or_shm_leak():
-    """Cancelling mid-CAP_RAW or receiving malformed JSON aborts proc and unlinks any /dev/shm/skydive-raw-* segment."""
+    """Cancelling mid-CAP_RAW or receiving malformed JSON aborts proc and unlinks any /dev/shm/seatbox-raw-* segment."""
     base_pid = 800000 + (os.getpid() % 100000)
     fake_pid = base_pid
     bad_pid = base_pid + 1
-    shm_path = Path("/dev/shm") / f"skydive-raw-{fake_pid}"
-    bad_shm = Path("/dev/shm") / f"skydive-raw-{bad_pid}"
+    shm_path = Path("/dev/shm") / f"seatbox-raw-{fake_pid}"
+    bad_shm = Path("/dev/shm") / f"seatbox-raw-{bad_pid}"
     shm_path.write_bytes(b"\x01\x02\x03" * 16)
 
     client = NativeWaylandClient()
@@ -225,7 +225,7 @@ async def test_capture_raw_cancel_aborts_without_desync_or_shm_leak():
 async def test_capture_raw_rejects_truncated_and_foreign_shm_and_aborts():
     """Truncated SHM or foreign/non-prefixed SHM names trigger _abort_proc() and raise without unlinking foreign files."""
     pid_tag = os.getpid()
-    trunc_name = f"skydive-raw-trunc-{pid_tag}"
+    trunc_name = f"seatbox-raw-trunc-{pid_tag}"
     trunc_path = Path("/dev/shm") / trunc_name
     foreign_name = f"foreign-unrelated-{pid_tag}"
     foreign_path = Path("/dev/shm") / foreign_name
@@ -243,7 +243,7 @@ async def test_capture_raw_rejects_truncated_and_foreign_shm_and_aborts():
         assert client.proc is None
         assert not trunc_path.exists()
 
-        # 2. Foreign SHM name (not skydive-raw-*) must be rejected, abort proc, and NEVER unlink foreign file
+        # 2. Foreign SHM name (not seatbox-raw-*) must be rejected, abort proc, and NEVER unlink foreign file
         foreign_path.write_bytes(b"\x01" * 768)
         foreign_hdr = {"ok": True, "shm": f"/{foreign_name}", "w": 16, "h": 16, "bytes": 768, "ts_ms": 1}
         proc2 = _FakeProc([json.dumps(foreign_hdr).encode("utf-8") + b"\n"], pid=910001 + (pid_tag % 50000))
@@ -330,7 +330,7 @@ def test_gpu_flags_use_render_node_when_present_and_fallback_to_swiftshader(tmp_
     os.chmod(fake_sway, 0o755)
 
     mgr = SeatManager()
-    with patch("skydive.seat.subprocess.Popen", side_effect=_fake_popen), patch("skydive.seat.shutil.which", return_value=None):
+    with patch("seatbox.seat.subprocess.Popen", side_effect=_fake_popen), patch("seatbox.seat.shutil.which", return_value=None):
         mgr.create(SeatConfig(sway_bin=str(fake_sway), use_gpu=True, drm_render_node=str(fake_node), enable_atspi=False))
         assert captured_envs and captured_envs[-1].get("WLR_RENDER_DRM_DEVICE") == str(fake_node)
 
@@ -345,7 +345,7 @@ def test_gpu_flags_use_render_node_when_present_and_fallback_to_swiftshader(tmp_
 
 def test_launch_chromium_wires_gpu_flags_and_respects_disable_gpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """launch_chromium includes GPU flags with render node, SwiftShader without, and omits GPU flags when --disable-gpu is active."""
-    from skydive.seat import SeatHandle
+    from seatbox.seat import SeatHandle
 
     runtime_dir = tmp_path / "rt"
     runtime_dir.mkdir()
@@ -381,11 +381,11 @@ def test_launch_chromium_wires_gpu_flags_and_respects_disable_gpu(tmp_path: Path
 
     launcher = SeatAppLauncher()
     with (
-        patch("skydive.seat_apps.find_chromium_binary", return_value="/usr/bin/chromium"),
-        patch("skydive.seat_apps.subprocess.Popen", side_effect=_fake_popen),
-        patch("skydive.seat_apps._wait_cdp_version", return_value={"Browser": "Chromium/test"}),
+        patch("seatbox.seat_apps.find_chromium_binary", return_value="/usr/bin/chromium"),
+        patch("seatbox.seat_apps.subprocess.Popen", side_effect=_fake_popen),
+        patch("seatbox.seat_apps._wait_cdp_version", return_value={"Browser": "Chromium/test"}),
     ):
-        monkeypatch.delenv("SKYDIVE_CHROMIUM_NO_SANDBOX", raising=False)
+        monkeypatch.delenv("SEATBOX_CHROMIUM_NO_SANDBOX", raising=False)
 
         # 1. With render node -> Vulkan GPU flags, no SwiftShader
         r_gpu = launcher.launch_chromium(_make_seat("/dev/dri/renderD128"), profile_dir=tmp_path / "p1")
@@ -399,8 +399,8 @@ def test_launch_chromium_wires_gpu_flags_and_respects_disable_gpu(tmp_path: Path
         assert "--use-angle=swiftshader" in launched_argvs[-1]
         assert "--use-angle=vulkan" not in launched_argvs[-1]
 
-        # 3. SKYDIVE_CHROMIUM_NO_SANDBOX=1 injects --disable-gpu -> suppress GPU flags
-        monkeypatch.setenv("SKYDIVE_CHROMIUM_NO_SANDBOX", "1")
+        # 3. SEATBOX_CHROMIUM_NO_SANDBOX=1 injects --disable-gpu -> suppress GPU flags
+        monkeypatch.setenv("SEATBOX_CHROMIUM_NO_SANDBOX", "1")
         r_ci = launcher.launch_chromium(_make_seat("/dev/dri/renderD128"), profile_dir=tmp_path / "p3")
         assert r_ci["ok"] is True
         assert "--disable-gpu" in launched_argvs[-1]
@@ -426,7 +426,7 @@ async def test_live_cap_raw_and_shm_unlink_under_sway():
         assert info["ok"] is True
         assert client.proc is not None
         pid1 = client.proc.pid
-        shm_path = Path("/dev/shm") / f"skydive-raw-{pid1}"
+        shm_path = Path("/dev/shm") / f"seatbox-raw-{pid1}"
 
         f1 = await client.capture_raw(scale=1.0)
         assert isinstance(f1, RawFrame)
@@ -447,7 +447,7 @@ async def test_live_cap_raw_and_shm_unlink_under_sway():
         await client.start()
         assert client.proc is not None
         pid2 = client.proc.pid
-        shm_path2 = Path("/dev/shm") / f"skydive-raw-{pid2}"
+        shm_path2 = Path("/dev/shm") / f"seatbox-raw-{pid2}"
         _ = await client.capture_raw(scale=1.0)
         assert shm_path2.exists()
         os.kill(pid2, signal.SIGTERM)

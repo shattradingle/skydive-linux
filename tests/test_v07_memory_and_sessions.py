@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from skydive.app_memory import AppMemoryStore
-from skydive.session_store import SessionStore
-from skydive.warm_providers import BaseWarmClient, WarmProviderPool, WarmTurnRequest, WarmTurnResult
+from seatbox.app_memory import AppMemoryStore
+from seatbox.session_store import SessionStore
+from seatbox.warm_providers import BaseWarmClient, WarmProviderPool, WarmTurnRequest, WarmTurnResult
 
 
 def test_app_memory_bm25_ranking_and_operator_safety(tmp_path: Path):

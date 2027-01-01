@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.hub import SwarmSeatHub
-from skydive.seat import SeatConfig
-from skydive.server import create_app
+from seatbox.hub import SwarmSeatHub
+from seatbox.seat import SeatConfig
+from seatbox.server import create_app
 
 HAS_SWAY = bool(shutil.which("sway"))
 
@@ -77,10 +77,10 @@ async def test_swarm_hub_enforces_max_seats_reaps_sigkilled_seat_and_reallocates
     # 4. Authenticated /seats REST endpoints in server.py
     rest_hub = SwarmSeatHub(max_seats=1, min_free_mb=128.0, reap_interval_s=0.2)
     app = create_app(enable_ring=False, auth_token="HUB_TEST_SECRET", hub=rest_hub)
-    with patch("skydive.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
-         patch("skydive.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
-         patch("skydive.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
-         patch("skydive.runtime.DesktopSessionOwner.release", return_value=None):
+    with patch("seatbox.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
+         patch("seatbox.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
+         patch("seatbox.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
+         patch("seatbox.runtime.DesktopSessionOwner.release", return_value=None):
         with TestClient(app) as tc:
             # Unauthenticated -> 401
             assert tc.get("/seats").status_code == 401

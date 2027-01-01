@@ -11,12 +11,12 @@ import sys
 import tempfile
 
 from bench_latency import report
-from skydive.agent import SkydiveAgent
-from skydive.timing import monotonic_ms
+from seatbox.agent import SeatboxAgent
+from seatbox.timing import monotonic_ms
 
 
 def target():
-    if not os.environ.get("SKYDIVE_TEST_DISPLAY") == os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("SKYDIVE_TEST_DISPLAY"):
+    if not os.environ.get("SEATBOX_TEST_DISPLAY") == os.environ.get("WAYLAND_DISPLAY") or not os.environ.get("SEATBOX_TEST_DISPLAY"):
         raise RuntimeError("Private benchmark display required")
     import gi
     gi.require_version("Gtk", "3.0")
@@ -27,7 +27,7 @@ def target():
     area = Gtk.DrawingArea()
     window.add(area)
     area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-    seed = os.environ.get("SKYDIVE_TEST_SEED")
+    seed = os.environ.get("SEATBOX_TEST_SEED")
     rng = random.Random(int(seed) if seed else 45)
     point = (rng.randrange(90, 1190), rng.randrange(90, 630)) if seed else (200, 200)
 
@@ -90,12 +90,12 @@ async def check_encoder(agent):
 
 async def trials(pipe, count, track=False):
     from PIL import Image, ImageChops
-    agent = SkydiveAgent()
+    agent = SeatboxAgent()
     await agent.start()
     try:
         await check_encoder(agent)
         if track:
-            from skydive.tracking import TrackedTarget
+            from seatbox.tracking import TrackedTarget
 
             async def capture():
                 return await TrackedTarget.capture(agent)
@@ -151,8 +151,8 @@ async def trials(pipe, count, track=False):
 async def main(count=100, refresh=None, track=False, seed=None):
     if seed is not None and refresh is None:
         raise ValueError("Use --refresh to set the seeded 1280x720 canvas")
-    os.environ["SKYDIVE_TEST_SEED"] = "" if seed is None else str(seed)
-    with tempfile.TemporaryDirectory(prefix="skydive-test-") as runtime:
+    os.environ["SEATBOX_TEST_SEED"] = "" if seed is None else str(seed)
+    with tempfile.TemporaryDirectory(prefix="seatbox-test-") as runtime:
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
             os.environ.pop(key, None)
         os.environ.update(XDG_RUNTIME_DIR=runtime, WLR_BACKENDS="headless", WLR_RENDERER="pixman",
@@ -167,7 +167,7 @@ async def main(count=100, refresh=None, track=False, seed=None):
                 else:
                     raise RuntimeError("Headless display unavailable")
                 os.environ["WAYLAND_DISPLAY"] = str(sockets[0])
-                os.environ["SKYDIVE_TEST_DISPLAY"] = str(sockets[0])
+                os.environ["SEATBOX_TEST_DISPLAY"] = str(sockets[0])
                 if refresh is not None:
                     ipc = next(Path(runtime).glob("sway-ipc*.sock"))
                     command = ["swaymsg", "-s", str(ipc), "-r"]

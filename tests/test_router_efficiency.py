@@ -18,14 +18,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.adapters.vision_pointing import VisionPointingAdapter
-from skydive.adapters.visual_tracker import VisualTrackerAdapter
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
-from skydive.session_registry import SessionRegistry
-from skydive.runtime import build_runtime
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.adapters.vision_pointing import VisionPointingAdapter
+from seatbox.adapters.visual_tracker import VisualTrackerAdapter
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.session_registry import SessionRegistry
+from seatbox.runtime import build_runtime
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -161,7 +161,7 @@ class _UnexpectedVisualFallback:
 
 def _run_live_gtk4_5_tasks(seat_env: dict[str, str]) -> dict[str, Any]:
     """Run 5 live GTK4 AT-SPI semantic tasks inside the isolated seat's D-Bus/AT-SPI session."""
-    tmp = Path(tempfile.mkdtemp(prefix="skydive-p3-gtk4-"))
+    tmp = Path(tempfile.mkdtemp(prefix="seatbox-p3-gtk4-"))
     state_file = tmp / "state.json"
     app_py = tmp / "app.py"
     drv_py = tmp / "drv.py"
@@ -194,9 +194,9 @@ A().run([])
     )
     drv_py.write_text(
         """import asyncio, json, time
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
 async def main():
     ax = AXTreeDiffer()
     dl = time.monotonic() + 8.0

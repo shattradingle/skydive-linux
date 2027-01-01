@@ -1,4 +1,4 @@
-"""ScreenSpot zero-shot GUI grounding evaluator for any Skydive grounder endpoint.
+"""ScreenSpot zero-shot GUI grounding evaluator for any Seatbox grounder endpoint.
 
 Evaluates a local Vulkan llama-server (or any OpenAI-compatible vision endpoint) against a
 JSONL dataset of `{image_path, instruction, bbox: [x1, y1, x2, y2], width, height}` samples
@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-from skydive.grounder_server import parse_grounder_point
+from seatbox.grounder_server import parse_grounder_point
 
 
 @dataclass
@@ -126,7 +126,7 @@ def query_grounder_endpoint(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Evaluate a Skydive grounder endpoint on a ScreenSpot-format JSONL file.")
+    ap = argparse.ArgumentParser(description="Evaluate a Seatbox grounder endpoint on a ScreenSpot-format JSONL file.")
     ap.add_argument("--dataset", required=True, help="Path to JSONL with image_path, instruction, bbox, width, height")
     ap.add_argument("--endpoint", default="http://127.0.0.1:11480")
     ap.add_argument("--profile", default="qwen3vl-2b")

@@ -10,23 +10,23 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.ax_worker import SeatAxWorker, build_isolated_atspi_env
-from skydive.baton import BatonController, BatonState
-from skydive.chunk_planner import ChunkPlanner
-from skydive.cli import build_parser
-from skydive.compiler import CompileError, TraceCompiler
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.live_session import LiveOmniConfig, live_tool_declarations
-from skydive.mcp_server import validate_tool_args
-from skydive.pip_cockpit import PipCockpitController, PipSeatState, normalize_wayland_scroll
-from skydive.privacy_mask import PrivacyRedactionError, mask_jpeg_regions, redact_sensitive_text
-from skydive.procedures import Procedure, ProcedureRunner, ProcedureStep
-from skydive.router import ActionContext, ActionRouter
-from skydive.safety_guard import ActionSafetyGuard, ApprovalTokenStore
-from skydive.session_registry import SessionRegistry
-from skydive.settle import wait_for_settle
-from skydive.timing import FrameMeta
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.ax_worker import SeatAxWorker, build_isolated_atspi_env
+from seatbox.baton import BatonController, BatonState
+from seatbox.chunk_planner import ChunkPlanner
+from seatbox.cli import build_parser
+from seatbox.compiler import CompileError, TraceCompiler
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.live_session import LiveOmniConfig, live_tool_declarations
+from seatbox.mcp_server import validate_tool_args
+from seatbox.pip_cockpit import PipCockpitController, PipSeatState, normalize_wayland_scroll
+from seatbox.privacy_mask import PrivacyRedactionError, mask_jpeg_regions, redact_sensitive_text
+from seatbox.procedures import Procedure, ProcedureRunner, ProcedureStep
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.safety_guard import ActionSafetyGuard, ApprovalTokenStore
+from seatbox.session_registry import SessionRegistry
+from seatbox.settle import wait_for_settle
+from seatbox.timing import FrameMeta
 
 
 def _make_jpeg(color: tuple[int, int, int] = (24, 38, 48)) -> bytes:
@@ -117,9 +117,9 @@ def test_task0_cli_and_mcp_profile_args():
     ns_rt = parser.parse_args(["do", "--profile", "realtime", "play"])
     assert ns_rt.profile == "realtime"
 
-    ok1, _ = validate_tool_args("skydive_do", {"instruction": "click Save", "profile": "desktop"})
-    ok2, _ = validate_tool_args("skydive_do", {"instruction": "play", "profile": "realtime"})
-    ok3, err3 = validate_tool_args("skydive_do", {"instruction": "play", "profile": "invalid"})
+    ok1, _ = validate_tool_args("seatbox_do", {"instruction": "click Save", "profile": "desktop"})
+    ok2, _ = validate_tool_args("seatbox_do", {"instruction": "play", "profile": "realtime"})
+    ok3, err3 = validate_tool_args("seatbox_do", {"instruction": "play", "profile": "invalid"})
     assert ok1 is True and ok2 is True and ok3 is False and "profile" in err3
 
 
@@ -392,7 +392,7 @@ def test_ax_worker_and_session_registry_strict_seat_isolation():
     assert "HYPRLAND_INSTANCE_SIGNATURE" not in env
     assert env["AT_SPI_BUS_ADDRESS"] == "unix:path=/tmp/seat1/atspi.sock"
     assert env["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/tmp/seat1/bus"
-    assert env["SKYDIVE_AX_ISOLATED"] == "1"
+    assert env["SEATBOX_AX_ISOLATED"] == "1"
 
     # Missing private AT-SPI address fails closed without touching host tree
     worker = SeatAxWorker(seat_id="seat-empty", atspi_address="")
@@ -402,19 +402,19 @@ def test_ax_worker_and_session_registry_strict_seat_isolation():
     # Two seats with same wayland socket basename in distinct runtime dirs stay distinct
     host_rt = SimpleNamespace(owner=SimpleNamespace(lock_path=Path("/tmp/host.lock")))
     reg = SessionRegistry(host_rt)  # type: ignore[arg-type]
-    seat_a = SimpleNamespace(seat_id="seat-a", runtime_dir=Path("/tmp/skydive-a"), wayland_display="wayland-1", is_healthy=lambda: True)
-    seat_b = SimpleNamespace(seat_id="seat-b", runtime_dir=Path("/tmp/skydive-b"), wayland_display="wayland-1", is_healthy=lambda: True)
+    seat_a = SimpleNamespace(seat_id="seat-a", runtime_dir=Path("/tmp/seatbox-a"), wayland_display="wayland-1", is_healthy=lambda: True)
+    seat_b = SimpleNamespace(seat_id="seat-b", runtime_dir=Path("/tmp/seatbox-b"), wayland_display="wayland-1", is_healthy=lambda: True)
     rt_a = SimpleNamespace(seat=seat_a)
     rt_b = SimpleNamespace(seat=seat_b)
     reg._runtimes["seat-a"] = rt_a  # type: ignore[assignment]
     reg._runtimes["seat-b"] = rt_b  # type: ignore[assignment]
-    reg._seat_bindings["seat-a"] = ("/tmp/skydive-a", "wayland-1")
-    reg._seat_bindings["seat-b"] = ("/tmp/skydive-b", "wayland-1")
+    reg._seat_bindings["seat-a"] = ("/tmp/seatbox-a", "wayland-1")
+    reg._seat_bindings["seat-b"] = ("/tmp/seatbox-b", "wayland-1")
 
-    assert reg.get("seat-a", expected_runtime_dir="/tmp/skydive-a", expected_wayland_display="wayland-1") is rt_a
-    assert reg.get("seat-b", expected_runtime_dir="/tmp/skydive-b", expected_wayland_display="wayland-1") is rt_b
+    assert reg.get("seat-a", expected_runtime_dir="/tmp/seatbox-a", expected_wayland_display="wayland-1") is rt_a
+    assert reg.get("seat-b", expected_runtime_dir="/tmp/seatbox-b", expected_wayland_display="wayland-1") is rt_b
     with pytest.raises(KeyError, match="seat_binding_mismatch:seat-a:runtime_dir"):
-        reg.get("seat-a", expected_runtime_dir="/tmp/skydive-b")
+        reg.get("seat-a", expected_runtime_dir="/tmp/seatbox-b")
     with pytest.raises(KeyError, match="seat_binding_required"):
         reg.get("", allow_host_default=False)
 

@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.chunk_planner import LIVE_PROMPT, REACTION_PROMPT, _parse_steps_list
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.keymap import parse_key_spec
-from skydive.native_client import RawFrame
-from skydive.pointing import PointingResult
-from skydive.reactive import VisualCue, _normalize_key_specs
-from skydive.tracking import coarse_to_fine_template_search, tracking_backend
+from seatbox.chunk_planner import LIVE_PROMPT, REACTION_PROMPT, _parse_steps_list
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.keymap import parse_key_spec
+from seatbox.native_client import RawFrame
+from seatbox.pointing import PointingResult
+from seatbox.reactive import VisualCue, _normalize_key_specs
+from seatbox.tracking import coarse_to_fine_template_search, tracking_backend
 
 
 def _encode_jpeg(rgb: np.ndarray, quality: int = 92) -> bytes:
@@ -899,7 +899,7 @@ async def test_servo_target_subms_bursts_duplicate_frames_and_auto_baseline_with
 
 def test_coarse_to_fine_template_search_distinguishes_red_vs_blue_on_jpeg_bytes(monkeypatch: pytest.MonkeyPatch):
     """Pin BGR->RGB channel ordering: search on JPEG bytes must pick red target over identical-silhouette blue twin."""
-    import skydive.tracking as tracking_mod
+    import seatbox.tracking as tracking_mod
 
     h, w = 200, 340
     size = 37

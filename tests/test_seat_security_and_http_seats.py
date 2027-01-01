@@ -10,18 +10,18 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from skydive.agent import AgentConfig, DEFAULT_MODEL, default_model_name
-from skydive.mcp_server import SkydiveMCPServer, validate_tool_args
-from skydive.native_client import NativeWaylandClient
-from skydive.seat import SeatConfig, SeatManager, validate_seat_config
-from skydive.server import create_app
-from skydive.timing import FrameMeta
+from seatbox.agent import AgentConfig, DEFAULT_MODEL, default_model_name
+from seatbox.mcp_server import SeatboxMCPServer, validate_tool_args
+from seatbox.native_client import NativeWaylandClient
+from seatbox.seat import SeatConfig, SeatManager, validate_seat_config
+from seatbox.server import create_app
+from seatbox.timing import FrameMeta
 
 
 @pytest.mark.parametrize(
     "bad_transform",
     [
-        "normal\nexec touch /tmp/skydive_pwned",
+        "normal\nexec touch /tmp/seatbox_pwned",
         "90; exec id",
         "../evil",
         "unknown",
@@ -60,15 +60,15 @@ def test_seat_config_rejects_invalid_bounds_and_seat_ids(kwargs: dict, expected:
 
 
 def test_mcp_seat_create_schema_rejects_hostile_transform() -> None:
-    ok, err = validate_tool_args("skydive_seat_create", {"transform": "normal\nexec id"})
+    ok, err = validate_tool_args("seatbox_seat_create", {"transform": "normal\nexec id"})
     assert not ok
     assert "transform" in err
 
 
 @pytest.mark.asyncio
 async def test_mcp_seat_create_runtime_rejects_bad_seat_id() -> None:
-    srv = SkydiveMCPServer()
-    res = await srv._call_tool("skydive_seat_create", {"seat_id": "../../etc"})
+    srv = SeatboxMCPServer()
+    res = await srv._call_tool("seatbox_seat_create", {"seat_id": "../../etc"})
     payload = json.loads(res["content"][0]["text"])
     assert payload["ok"] is False
     assert payload["status"] == "failed"
@@ -158,9 +158,9 @@ async def test_native_client_drains_large_stderr_without_deadlock(tmp_path: Path
 
 
 def test_default_model_uses_env_or_neutral_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("SKYDIVE_MODEL", raising=False)
+    monkeypatch.delenv("SEATBOX_MODEL", raising=False)
     assert default_model_name() == DEFAULT_MODEL
     assert AgentConfig().model == DEFAULT_MODEL
-    monkeypatch.setenv("SKYDIVE_MODEL", "custom/test-model")
+    monkeypatch.setenv("SEATBOX_MODEL", "custom/test-model")
     assert default_model_name() == "custom/test-model"
     assert AgentConfig().model == "custom/test-model"

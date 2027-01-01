@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.timing import FrameMeta, FrameSubmissionFence, monotonic_ms
 
 
 class InteractiveDialogHarness:
@@ -186,13 +186,13 @@ async def test_agent_stops_on_repeated_unchanged_state():
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
     same_frame = FrameMeta(1, 1, 1000, monotonic_ms(), 1280, 720, 1920, 1080, 1.0, 1.0, "samehash", b"\xff\xd8\xff\xd9")
-    agent = SkydiveAgent(config=AgentConfig(max_turns=10, settle_max_ms=0, stall_limit=3))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=10, settle_max_ms=0, stall_limit=3))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     agent.capture_frame = AsyncMock(return_value=same_frame)  # type: ignore[method-assign]
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("wait on nothing")
 
     assert res["ok"] is False
@@ -220,14 +220,14 @@ async def test_agent_replans_once_after_recoverable_failure_and_never_retries_ir
 
     f1 = FrameMeta(1, 1, 1000, monotonic_ms(), 1280, 720, 1920, 1080, 1.0, 1.0, "h1", b"\xff\xd8\xff\xd9")
     f2 = FrameMeta(2, 1, 1010, monotonic_ms(), 1280, 720, 1920, 1080, 1.0, 1.0, "h2", b"\xff\xd8\xff\xd9")
-    agent = SkydiveAgent(config=AgentConfig(max_turns=5, settle_max_ms=0, max_replans=1))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=5, settle_max_ms=0, max_replans=1))
     agent.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent.close = AsyncMock()  # type: ignore[method-assign]
     agent.capture_frame = AsyncMock(side_effect=[f1, f2, f2])  # type: ignore[method-assign]
     agent.ax.snapshot_atspi = lambda **_kw: {"mode": "full", "count": 0, "text": ""}  # type: ignore[method-assign]
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond_recover))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client):
         res = await agent.run("click delayed")
     assert res["ok"] is True
     assert res["replan_count"] == 1
@@ -242,13 +242,13 @@ async def test_agent_replans_once_after_recoverable_failure_and_never_retries_ir
         ev = json.dumps({"choices": [{"delta": {"content": '{"type":"launch","command":"rm -rf"}\n'}}]})
         return httpx.Response(200, text=f"data: {ev}\n\ndata: [DONE]\n\n")
 
-    agent2 = SkydiveAgent(config=AgentConfig(max_turns=5, settle_max_ms=0, max_replans=1))
+    agent2 = SeatboxAgent(config=AgentConfig(max_turns=5, settle_max_ms=0, max_replans=1))
     agent2.start = AsyncMock(return_value={"ok": True})  # type: ignore[method-assign]
     agent2.close = AsyncMock()  # type: ignore[method-assign]
     agent2.capture_frame = AsyncMock(return_value=f1)  # type: ignore[method-assign]
 
     client2 = httpx.AsyncClient(transport=httpx.MockTransport(respond_irrev))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=client2):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=client2):
         res2 = await agent2.run("run cmd")
     assert res2["ok"] is False
     assert calls_irr == 1

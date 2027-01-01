@@ -13,10 +13,10 @@ from typing import Any
 
 import pytest
 
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig, SeatManager
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig, SeatManager
 
 
 # ---------- Deterministic mock AT-SPI2 tree (exercises real PyGObject-style interface calls) ----------
@@ -310,7 +310,7 @@ def test_live_sway_gtk4_atspi_adapter_all_4_controls():
     seat = mgr.attach("atspi-gtk4")
     assert seat is not None
 
-    tmp = Path(tempfile.mkdtemp(prefix="skydive-gtk4-fixture-"))
+    tmp = Path(tempfile.mkdtemp(prefix="seatbox-gtk4-fixture-"))
     state_file = tmp / "gtk_state.json"
     app_script = tmp / "gtk4_fixture.py"
     driver_script = tmp / "driver.py"
@@ -326,7 +326,7 @@ STATE_PATH = {str(state_file)!r}
 
 class DemoApp(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="org.skydive.AtspiFixture")
+        super().__init__(application_id="org.seatbox.AtspiFixture")
         self.clicks = 0
 
     def dump(self, *_args):
@@ -343,7 +343,7 @@ class DemoApp(Gtk.Application):
             json.dump(data, f)
 
     def do_activate(self):
-        win = Gtk.ApplicationWindow(application=self, title="SkydiveGTK4Fixture")
+        win = Gtk.ApplicationWindow(application=self, title="SeatboxGTK4Fixture")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         win.set_child(box)
 
@@ -395,9 +395,9 @@ app.run([])
     # Driver running inside the isolated seat's D-Bus/AT-SPI session (zero pointer/key/clipboard calls!)
     driver_script.write_text(
         """import asyncio, json, time
-from skydive.adapters.atspi_adapter import AtspiSemanticAdapter
-from skydive.ax_tree import AXTreeDiffer
-from skydive.router import ActionContext, ActionRouter
+from seatbox.adapters.atspi_adapter import AtspiSemanticAdapter
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.router import ActionContext, ActionRouter
 
 async def main():
     ax = AXTreeDiffer()
@@ -412,7 +412,7 @@ async def main():
             break
         time.sleep(0.1)
 
-    r_entry = await router.execute({"type": "set_value", "target": "Display Name", "value": "Skydive-λ-42"}, ctx)
+    r_entry = await router.execute({"type": "set_value", "target": "Display Name", "value": "Seatbox-λ-42"}, ctx)
     r_chk = await router.execute({"type": "ensure_checked", "target": "Agree Terms", "checked": True}, ctx)
     r_chk_idem = await router.execute({"type": "ensure_checked", "target": "Agree Terms", "checked": True}, ctx)
     r_chk_unsup = await router.execute({"type": "ensure_checked", "target": "Actionless Check", "checked": True}, ctx)
@@ -468,7 +468,7 @@ asyncio.run(main())
         while time.monotonic() < oracle_deadline and final_state.get("clicks", 0) < 1:
             time.sleep(0.05)
             final_state = json.loads(state_file.read_text(encoding="utf-8"))
-        assert final_state["entry"] == "Skydive-λ-42", final_state
+        assert final_state["entry"] == "Seatbox-λ-42", final_state
         assert final_state["checked"] is True, final_state
         assert final_state["selected"] == "South", final_state
         assert final_state["spin"] == 45.0, final_state

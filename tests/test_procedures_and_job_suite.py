@@ -5,11 +5,11 @@ import asyncio
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.procedures import Procedure, ProcedureRunner, ProcedureStep, ProcedureStore, validate_procedure
-from skydive.timing import FrameSubmissionFence
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.procedures import Procedure, ProcedureRunner, ProcedureStep, ProcedureStore, validate_procedure
+from seatbox.timing import FrameSubmissionFence
 
 
 def test_procedure_validation_rejects_fixed_coords_screenshots_and_literal_values():

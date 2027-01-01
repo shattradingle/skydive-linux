@@ -9,12 +9,12 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer
-from skydive.contracts import validate_action
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.predicates import MAX_FILE_READ_BYTES, validate_predicate_spec
-from skydive.timing import FrameSubmissionFence
+from seatbox.ax_tree import AXTreeDiffer
+from seatbox.contracts import validate_action
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.predicates import MAX_FILE_READ_BYTES, validate_predicate_spec
+from seatbox.timing import FrameSubmissionFence
 
 
 class _MockClient:

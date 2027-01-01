@@ -11,19 +11,19 @@ import httpx
 import pytest
 from PIL import Image
 
-from skydive.chunk_planner import ChunkPlanner, detect_cli_planner
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.fast_ocr import is_visual_only_target
-from skydive.instant_commands import InstantCommandRouter
-from skydive.pointing import (
+from seatbox.chunk_planner import ChunkPlanner, detect_cli_planner
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.fast_ocr import is_visual_only_target
+from seatbox.instant_commands import InstantCommandRouter
+from seatbox.pointing import (
     PointingResult,
     locate_target_zoom_refine,
     parse_point,
     parse_pointing_response,
 )
-from skydive.privacy_mask import extract_window_privacy_rects, mask_jpeg_regions
-from skydive.safety_guard import ActionSafetyGuard, ApprovalTokenStore
-from skydive.takeover import PhysicalTakeoverGuard
+from seatbox.privacy_mask import extract_window_privacy_rects, mask_jpeg_regions
+from seatbox.safety_guard import ActionSafetyGuard, ApprovalTokenStore
+from seatbox.takeover import PhysicalTakeoverGuard
 
 
 def _solid_jpeg(w: int = 320, h: int = 200, color: tuple[int, int, int] = (240, 240, 240)) -> bytes:
@@ -389,7 +389,7 @@ async def test_guide_hover_to_clear():
 async def test_non_us_layout_routes_punctuation_via_clipboard():
     client = _FakeClient()
     actor = FastActor(client, use_fast_ocr=False, takeover_policy="off")
-    with patch.dict(os.environ, {"SKYDIVE_KB_LAYOUT": "de"}):
+    with patch.dict(os.environ, {"SEATBOX_KB_LAYOUT": "de"}):
         await actor._type_text("https://example.com/a/b")
     # Should paste via clipboard instead of sending raw keycodes that map '/' -> '#' on German QWERTZ
     assert "https://example.com/a/b" in client.pasted

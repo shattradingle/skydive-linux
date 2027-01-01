@@ -1,7 +1,7 @@
 import httpx
 import pytest
 
-from skydive.pointing import BBOX_ARRAY_GRAMMAR, locate_target, parse_point
+from seatbox.pointing import BBOX_ARRAY_GRAMMAR, locate_target, parse_point
 
 
 def test_single_point():

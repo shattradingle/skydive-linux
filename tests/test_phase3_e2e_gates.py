@@ -18,15 +18,15 @@ import pytest
 import websockets
 from PIL import Image, ImageDraw
 
-from skydive.audio_dsp import AudioDSP, matches_phrase
-from skydive.audio_stream import SeatAudioTranscriber
-from skydive.fast_actor import ActorStep, FastActor
-from skydive.live_runtime import LiveMotorController
-from skydive.live_session import LiveOmniConfig, LiveOmniSession, LiveSessionResult
-from skydive.native_client import NativeWaylandClient, RawFrame
-from skydive.seat import SeatConfig, SeatManager, detect_drm_render_node
-from skydive.timing import monotonic_ms, monotonic_s
-from skydive.visual_stream import VisualEventStream
+from seatbox.audio_dsp import AudioDSP, matches_phrase
+from seatbox.audio_stream import SeatAudioTranscriber
+from seatbox.fast_actor import ActorStep, FastActor
+from seatbox.live_runtime import LiveMotorController
+from seatbox.live_session import LiveOmniConfig, LiveOmniSession, LiveSessionResult
+from seatbox.native_client import NativeWaylandClient, RawFrame
+from seatbox.seat import SeatConfig, SeatManager, detect_drm_render_node
+from seatbox.timing import monotonic_ms, monotonic_s
+from seatbox.visual_stream import VisualEventStream
 
 
 def _encode_jpeg(rgb: np.ndarray, quality: int = 85) -> bytes:
@@ -140,7 +140,7 @@ async def test_gate1_cap_raw_sustained_60fps_headless_sway_zero_shm_leaks() -> N
         pytest.skip("sway unavailable")
 
     shm_dir = Path("/dev/shm")
-    before_shm = {p.name for p in shm_dir.glob("skydive-raw-*")}
+    before_shm = {p.name for p in shm_dir.glob("seatbox-raw-*")}
     expected_drm = detect_drm_render_node(use_gpu=True)
 
     mgr = SeatManager()
@@ -169,7 +169,7 @@ async def test_gate1_cap_raw_sustained_60fps_headless_sway_zero_shm_leaks() -> N
         info = await client.start()
         assert info["ok"] is True, info
         assert client.proc is not None
-        own_shm = shm_dir / f"skydive-raw-{client.proc.pid}"
+        own_shm = shm_dir / f"seatbox-raw-{client.proc.pid}"
 
         # Warm up 3 frames so Sway commits the background and SHM segment is allocated
         for _ in range(3):
@@ -215,9 +215,9 @@ async def test_gate1_cap_raw_sustained_60fps_headless_sway_zero_shm_leaks() -> N
 
     if own_shm is not None:
         assert not own_shm.exists(), f"SHM segment leaked after teardown: {own_shm}"
-    after_shm = {p.name for p in shm_dir.glob("skydive-raw-*")}
+    after_shm = {p.name for p in shm_dir.glob("seatbox-raw-*")}
     leaked = sorted(after_shm - before_shm)
-    assert not leaked, f"Leaked /dev/shm/skydive-raw-* files after teardown: {leaked}"
+    assert not leaked, f"Leaked /dev/shm/seatbox-raw-* files after teardown: {leaked}"
 
 
 # ---------------------------------------------------------------------------

@@ -11,22 +11,22 @@ import httpx
 import pytest
 from PIL import Image
 
-from skydive import tracking as skydive_tracking
-from skydive.chunk_planner import (
+from seatbox import tracking as seatbox_tracking
+from seatbox.chunk_planner import (
     ChunkPlanner,
     extract_prompt_cache_usage,
     prune_prefix_messages,
 )
-from skydive.command_bar import ArmedReviewState
-from skydive.connect import connect_host
-from skydive.fast_actor import (
+from seatbox.command_bar import ArmedReviewState
+from seatbox.connect import connect_host
+from seatbox.fast_actor import (
     ActorStep,
     FastActor,
     _resolve_xy_target,
     is_non_visual_hotkey,
     normalize_date_input_value,
 )
-from skydive.overlay import OverlayClient
+from seatbox.overlay import OverlayClient
 
 
 @dataclass
@@ -187,7 +187,7 @@ def test_extract_prompt_cache_usage_variants() -> None:
 async def test_chunk_planner_prefix_cache_multiturn_retry_and_smart_reflect() -> None:
     seen_payloads: list[dict[str, Any]] = []
     responses = [
-        # Round 1: malformed JSON -> should retry once cleanly (MiniSkydive #95)
+        # Round 1: malformed JSON -> should retry once cleanly (MiniSeatbox #95)
         {"choices": [{"message": {"content": "NOT JSON AT ALL"}}], "usage": {"prompt_tokens": 400, "prompt_tokens_details": {"cached_tokens": 0}}},
         # Round 1 retry: scroll (nav-only -> should not count as stall)
         {"choices": [{"message": {"content": json.dumps({"done": False, "reply": "Scrolling", "steps": [{"kind": "scroll", "scroll_dy": 120}]})}}], "usage": {"prompt_tokens": 450, "prompt_tokens_details": {"cached_tokens": 350}}},
@@ -271,21 +271,21 @@ def test_connect_host_json_and_codex_toml_preserve_existing(tmp_path: Path) -> N
     # 1. Claude Code JSON preserves existing servers and keys
     claude_cfg = tmp_path / ".claude.json"
     claude_cfg.write_text(json.dumps({"apiKey": "keep-me", "mcpServers": {"other": {"command": "foo"}}}), encoding="utf-8")
-    r1 = connect_host("claude-code", config_path=claude_cfg, command="/usr/bin/skydive", args=["mcp"])
+    r1 = connect_host("claude-code", config_path=claude_cfg, command="/usr/bin/seatbox", args=["mcp"])
     assert r1["ok"] is True
     loaded = json.loads(claude_cfg.read_text(encoding="utf-8"))
     assert loaded["apiKey"] == "keep-me"
     assert loaded["mcpServers"]["other"] == {"command": "foo"}
-    assert loaded["mcpServers"]["skydive"] == {"command": "/usr/bin/skydive", "args": ["mcp"]}
+    assert loaded["mcpServers"]["seatbox"] == {"command": "/usr/bin/seatbox", "args": ["mcp"]}
 
     # 2. Codex TOML appends cleanly and updates idempotently
     codex_cfg = tmp_path / "config.toml"
     codex_cfg.write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "bar"\n', encoding="utf-8")
-    connect_host("codex", config_path=codex_cfg, command="/usr/bin/skydive", args=["mcp"])
-    connect_host("codex", config_path=codex_cfg, command="/opt/skydive", args=["mcp"])
+    connect_host("codex", config_path=codex_cfg, command="/usr/bin/seatbox", args=["mcp"])
+    connect_host("codex", config_path=codex_cfg, command="/opt/seatbox", args=["mcp"])
     txt = codex_cfg.read_text(encoding="utf-8")
-    assert txt.count("[mcp_servers.skydive]") == 1
-    assert 'command = "/opt/skydive"' in txt
+    assert txt.count("[mcp_servers.seatbox]") == 1
+    assert 'command = "/opt/seatbox"' in txt
     assert "[mcp_servers.other]" in txt
 
 
@@ -323,10 +323,10 @@ async def test_overlay_client_arrow_command_and_guide_arrow() -> None:
 
 
 def test_tracking_optional_numpy_graceful_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(skydive_tracking, "np", None)
-    assert skydive_tracking.tracking_backend() == "unavailable"
+    monkeypatch.setattr(seatbox_tracking, "np", None)
+    assert seatbox_tracking.tracking_backend() == "unavailable"
     with pytest.raises(RuntimeError, match="No tracking backend available"):
-        skydive_tracking.TargetTemplate(_fake_jpeg(), 500.0, 500.0)
+        seatbox_tracking.TargetTemplate(_fake_jpeg(), 500.0, 500.0)
 
 
 def test_normalize_date_input_value_locales_and_non_dates() -> None:
@@ -389,7 +389,7 @@ async def test_fast_actor_direct_xy_target_and_fill_many_date_reset(monkeypatch:
         monkeypatch.setattr(actor, "_press_chord", _rec_chord)
         monkeypatch.setattr(actor, "_type_text", _rec_type)
 
-        from skydive.pointing import PointingResult
+        from seatbox.pointing import PointingResult
 
         async def _fake_locate_batch(
             jpeg: bytes, labels: list[str], http: Any, **kwargs: Any
@@ -407,7 +407,7 @@ async def test_fast_actor_direct_xy_target_and_fill_many_date_reset(monkeypatch:
 
 @pytest.mark.asyncio
 async def test_chunk_planner_http_transient_retry_and_live_last_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
-    import skydive.chunk_planner as cp_mod
+    import seatbox.chunk_planner as cp_mod
 
     async def _fast_sleep(_sec: float) -> None:
         return None
@@ -460,7 +460,7 @@ async def test_chunk_planner_http_transient_retry_and_live_last_telemetry(monkey
 
 @pytest.mark.asyncio
 async def test_chunk_planner_codex_cli_args_and_reply_history(monkeypatch: pytest.MonkeyPatch) -> None:
-    import skydive.chunk_planner as cp_mod
+    import seatbox.chunk_planner as cp_mod
 
     seen_cmds: list[list[str]] = []
     round_replies = [
@@ -517,7 +517,7 @@ async def test_chunk_planner_codex_cli_args_and_reply_history(monkeypatch: pytes
 
 
 def test_extract_json_object_multi_brace_and_codex_fallback() -> None:
-    from skydive.chunk_planner import _extract_json_object
+    from seatbox.chunk_planner import _extract_json_object
 
     noisy = (
         'hook: SessionStart {"event": "start"}\n'
@@ -533,7 +533,7 @@ def test_extract_json_object_multi_brace_and_codex_fallback() -> None:
 
 @pytest.mark.asyncio
 async def test_codex_cli_falls_back_on_unexpected_argument(monkeypatch: pytest.MonkeyPatch) -> None:
-    import skydive.chunk_planner as cp_mod
+    import seatbox.chunk_planner as cp_mod
 
     seen_cmds: list[list[str]] = []
 
@@ -716,7 +716,7 @@ async def test_fast_actor_drag_many_and_track_object_decoy_crossing() -> None:
 
 
 def test_seat_audio_transcriber_ring_buffer_window() -> None:
-    from skydive.audio_stream import SeatAudioTranscriber
+    from seatbox.audio_stream import SeatAudioTranscriber
 
     tr = SeatAudioTranscriber("unit_seat")
     tr._record_line("First update: Summit views 4500")
@@ -735,7 +735,7 @@ def test_seat_audio_transcriber_ring_buffer_window() -> None:
 
 
 def test_browser_cdp_snapshot_js_sanitizes_wrapped_labels_and_viewport() -> None:
-    from skydive.adapters.browser_cdp import _DOM_SNAPSHOT_JS
+    from seatbox.adapters.browser_cdp import _DOM_SNAPSHOT_JS
 
     assert "cloneNode(true)" in _DOM_SNAPSHOT_JS
     assert "input, select, textarea, button, option" in _DOM_SNAPSHOT_JS
@@ -744,7 +744,7 @@ def test_browser_cdp_snapshot_js_sanitizes_wrapped_labels_and_viewport() -> None
 
 @pytest.mark.asyncio
 async def test_fast_actor_fill_cells_no_ctrl_a_and_select_option_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    from skydive.pointing import PointingResult
+    from seatbox.pointing import PointingResult
 
     client = _FakeClient(same_hash=False)
     actor = FastActor(client, use_fast_ocr=False, verify_effects=False, privacy_masking=False)
@@ -793,7 +793,7 @@ def test_local_motion_tracker_in_place_reveal_handoff() -> None:
     """Target changes appearance in-place (e.g. cup lowering over ball) then translates right."""
     import io
     from PIL import Image, ImageDraw
-    from skydive.tracking import LocalMotionTracker
+    from seatbox.tracking import LocalMotionTracker
 
     def _frame(cx: int, cy: int, show_ball: bool) -> bytes:
         im = Image.new("RGB", (320, 200), (20, 24, 30))
@@ -822,8 +822,8 @@ def test_local_motion_tracker_in_place_reveal_handoff() -> None:
 
 @pytest.mark.asyncio
 async def test_coordinate_grid_and_audio_delta_banner() -> None:
-    from skydive.audio_stream import SeatAudioTranscriber
-    from skydive.chunk_planner import draw_coordinate_grid
+    from seatbox.audio_stream import SeatAudioTranscriber
+    from seatbox.chunk_planner import draw_coordinate_grid
 
     # 1. draw_coordinate_grid returns a valid JPEG of identical dimensions with visual ticks drawn
     import io
@@ -892,7 +892,7 @@ def test_multi_object_tracker_crossing_occlusion_and_reveal_burst() -> None:
     import math
     import numpy as np
     from PIL import Image, ImageDraw
-    from skydive.tracking import MultiObjectMotionTracker, analyze_reveal_and_motion_burst
+    from seatbox.tracking import MultiObjectMotionTracker, analyze_reveal_and_motion_burst
 
     def _render_gray(
         positions: list[tuple[int, int]],
@@ -972,7 +972,7 @@ def test_multi_object_tracker_crossing_occlusion_and_reveal_burst() -> None:
 
 def test_fast_ocr_rejects_embedded_single_word_prose() -> None:
     """Single-word targets like 'Start' must not misfire on body prose ('Rounds start automatically')."""
-    from skydive.fast_ocr import OCRWord, _match_phrase
+    from seatbox.fast_ocr import OCRWord, _match_phrase
 
     prose = [
         OCRWord((1, 1, 1), "rounds", 100, 200, 155, 218),

@@ -11,13 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.compiler import CompileError, TraceCompiler
-from skydive.procedures import ProcedureRunner, ProcedureStore
-from skydive.router import ActionContext, ActionRouter
-from skydive.seat import SeatConfig, SeatManager
-from skydive.seat_apps import SeatAppLauncher, find_chromium_binary
-from skydive.telemetry import TaskTrace
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.compiler import CompileError, TraceCompiler
+from seatbox.procedures import ProcedureRunner, ProcedureStore
+from seatbox.router import ActionContext, ActionRouter
+from seatbox.seat import SeatConfig, SeatManager
+from seatbox.seat_apps import SeatAppLauncher, find_chromium_binary
+from seatbox.telemetry import TaskTrace
 from tests.test_procedures_wired import _ProcOracleServer
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -109,11 +109,11 @@ async def test_live_trace_compile_canary_alice_replay_bob_42_zero_vlm(tmp_path):
             await asyncio.sleep(0.01)
         assert oracle.submissions[0] == {"name": "CANARY_ALICE", "tier": "pro", "agree": True}
 
-        # 2. Compile JSONL trace via CLI `skydive proc compile` into ProcedureStore
-        cli_env = {**os.environ, "PYTHONPATH": str(ROOT), "SKYDIVE_PROCEDURES_PATH": str(store_path)}
+        # 2. Compile JSONL trace via CLI `seatbox proc compile` into ProcedureStore
+        cli_env = {**os.environ, "PYTHONPATH": str(ROOT), "SEATBOX_PROCEDURES_PATH": str(store_path)}
         comp = subprocess.run(
             [
-                sys.executable, "-m", "skydive.cli", "proc", "compile", str(trace_file),
+                sys.executable, "-m", "seatbox.cli", "proc", "compile", str(trace_file),
                 "--name", "compiled_order_flow",
                 "--app-class", "chromium",
                 "--app-version", "1.0",

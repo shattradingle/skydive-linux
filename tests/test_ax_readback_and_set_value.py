@@ -6,12 +6,12 @@ from typing import Any
 
 import pytest
 
-from skydive.ax_tree import AXTreeDiffer, ReadbackResult
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.keymap import CHAR_TO_KEY
-from skydive.mcp_server import TOOLS
-from skydive.timing import FrameSubmissionFence
+from seatbox.ax_tree import AXTreeDiffer, ReadbackResult
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.keymap import CHAR_TO_KEY
+from seatbox.mcp_server import TOOLS
+from seatbox.timing import FrameSubmissionFence
 
 
 _CODE_TO_CHAR = {code: (ch_lo, ch_hi) for code, ch_lo, ch_hi in [
@@ -192,7 +192,7 @@ def test_ax_readback_preserves_whitespace_and_full_length_and_excludes_protected
 
 def test_atspi_text_extraction_prefers_explicit_interface_method():
     """Verify helper uses Atspi.Text.get_text(ti, 0, n) when PyGObject ti.get_text fails with TypeError."""
-    from skydive.ax_tree import _read_atspi_text
+    from seatbox.ax_tree import _read_atspi_text
 
     class _FakeAtspiText:
         @staticmethod
@@ -310,4 +310,4 @@ async def test_set_value_refuses_unfocused_protected_ambiguous_hidden_and_no_ats
 
 def test_mcp_exposes_set_value_tool():
     names = {t["name"] for t in TOOLS}
-    assert "skydive_set_value" in names
+    assert "seatbox_set_value" in names

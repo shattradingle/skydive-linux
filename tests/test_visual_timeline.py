@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from skydive.visual_timeline import VisualTimeline, relative_offset
+from seatbox.visual_timeline import VisualTimeline, relative_offset
 
 
 @pytest.mark.parametrize(

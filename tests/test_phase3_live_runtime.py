@@ -12,9 +12,9 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from skydive.fast_actor import ActorRunResult, ActorStep, FastActor
-from skydive.live_runtime import InterruptReceipt, LiveMotorController, _ensure_client_ready
-from skydive.native_client import NativeWaylandClient, RawFrame
+from seatbox.fast_actor import ActorRunResult, ActorStep, FastActor
+from seatbox.live_runtime import InterruptReceipt, LiveMotorController, _ensure_client_ready
+from seatbox.native_client import NativeWaylandClient, RawFrame
 
 
 def _make_rgb(width: int = 240, height: int = 160, cx: int = 120, cy: int = 80) -> np.ndarray:
@@ -704,7 +704,7 @@ class _NativeWaylandMockSeat(_InstrumentedSeat):
 
     def _require_proc(self) -> None:
         if self.proc is None or getattr(self.proc, "returncode", None) is not None:
-            raise RuntimeError("skydive_wl process is not running")
+            raise RuntimeError("seatbox_wl process is not running")
 
     async def capture_raw(self, scale: float = 1.0) -> RawFrame:
         self._require_proc()

@@ -14,13 +14,13 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from starlette.websockets import WebSocketDisconnect
 
-from skydive.adapters.browser_cdp import BrowserCdpAdapter
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.policy import SecurityPolicy
-from skydive.privacy_mask import extract_protected_rects, mask_jpeg_regions
-from skydive.server import create_app
-from skydive.timing import FrameMeta, monotonic_ms
-from skydive.vfs import TaskVFS
+from seatbox.adapters.browser_cdp import BrowserCdpAdapter
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.policy import SecurityPolicy
+from seatbox.privacy_mask import extract_protected_rects, mask_jpeg_regions
+from seatbox.server import create_app
+from seatbox.timing import FrameMeta, monotonic_ms
+from seatbox.vfs import TaskVFS
 
 
 def _make_ui_frame_with_password() -> bytes:
@@ -42,7 +42,7 @@ def test_security_v2_visual_password_masking_and_scoped_allowlists(tmp_path: Pat
     same_jpg, cnt0 = mask_jpeg_regions(raw_jpg, [], src_size=(640, 360))
     assert cnt0 == 0 and same_jpg is raw_jpg
 
-    # 2. Wire through real SkydiveAgent._build_turn_user_content() with a protected AT-SPI password node!
+    # 2. Wire through real SeatboxAgent._build_turn_user_content() with a protected AT-SPI password node!
     audit_log = tmp_path / "security_audit.jsonl"
     policy = SecurityPolicy(
         allowed_apps=("chromium", "zenity"),
@@ -51,7 +51,7 @@ def test_security_v2_visual_password_masking_and_scoped_allowlists(tmp_path: Pat
         mask_protected_regions=True,
         audit_log_path=audit_log,
     )
-    agent = SkydiveAgent(config=AgentConfig(max_turns=2))
+    agent = SeatboxAgent(config=AgentConfig(max_turns=2))
     agent.executor.policy = policy
     agent.ax.ingest_nodes([
         {"native_key": "hdr/1", "role": "label", "name": "Welcome", "states": ["sensitive"], "bounds": (20, 20, 200, 40)},
@@ -113,10 +113,10 @@ async def test_security_v2_negative_100_plus_http_ws_auth_origin_and_traversal_f
     app = create_app(enable_ring=False, auth_token=canary_token, policy=policy)
     vectors_checked = 0
 
-    with patch("skydive.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
-         patch("skydive.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
-         patch("skydive.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
-         patch("skydive.runtime.DesktopSessionOwner.release", return_value=None):
+    with patch("seatbox.native_client.NativeWaylandClient.start", new=AsyncMock(return_value={"ok": True, "w": 1280, "h": 720})), \
+         patch("seatbox.native_client.NativeWaylandClient.close", new=AsyncMock(return_value=None)), \
+         patch("seatbox.runtime.DesktopSessionOwner.try_acquire", return_value=True), \
+         patch("seatbox.runtime.DesktopSessionOwner.release", return_value=None):
         with TestClient(app) as tc:
             # 1. 40+ forged Bearer tokens & timing-attack prefixes across /batch, /resume, /frame.jpg, /health
             bad_auth_headers = [

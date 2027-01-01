@@ -1,4 +1,4 @@
-"""Shared pytest CLI options for Skydive soak & certification harnesses."""
+"""Shared pytest CLI options for Seatbox soak & certification harnesses."""
 from __future__ import annotations
 
 import pytest

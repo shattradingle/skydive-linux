@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.executor import ExecutorSettings
-from skydive.runtime import build_runtime
-from skydive.telemetry import TaskTrace
-from skydive.timing import FrameMeta, monotonic_ms
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.executor import ExecutorSettings
+from seatbox.runtime import build_runtime
+from seatbox.telemetry import TaskTrace
+from seatbox.timing import FrameMeta, monotonic_ms
 
 
 def _frame(fid: int = 1, size: int = 1234) -> FrameMeta:
@@ -51,15 +51,15 @@ async def test_sequential_agent_runs_on_shared_runtime_have_isolated_metrics_and
         return httpx.MockTransport(respond)
 
     # Run 1: 2 turns
-    a1 = SkydiveAgent(config=AgentConfig(max_turns=3, settle_max_ms=0), runtime=rt)
+    a1 = SeatboxAgent(config=AgentConfig(max_turns=3, settle_max_ms=0), runtime=rt)
     a1.capture_frame = AsyncMock(side_effect=[_frame(1, size=2048), _frame(2, size=2048)])  # type: ignore[method-assign]
-    with patch("skydive.agent.httpx.AsyncClient", return_value=httpx.AsyncClient(transport=make_transport(2, 100, 20))):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=httpx.AsyncClient(transport=make_transport(2, 100, 20))):
         r1 = await a1.run("goal 1", trace_path=str(trace1))
 
     # Run 2: 1 turn on the SAME shared runtime -> metrics must NOT carry over from Run 1!
-    a2 = SkydiveAgent(config=AgentConfig(max_turns=3, settle_max_ms=0), runtime=rt)
+    a2 = SeatboxAgent(config=AgentConfig(max_turns=3, settle_max_ms=0), runtime=rt)
     a2.capture_frame = AsyncMock(return_value=_frame(3, size=512))  # type: ignore[method-assign]
-    with patch("skydive.agent.httpx.AsyncClient", return_value=httpx.AsyncClient(transport=make_transport(1, 50, 10))):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=httpx.AsyncClient(transport=make_transport(1, 50, 10))):
         r2 = await a2.run("goal 2", trace_path=str(trace2))
 
     assert r1["metrics"]["vlm_calls"] == 2

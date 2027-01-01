@@ -1,4 +1,4 @@
-"""T0028 tests: Diff-crop & adaptive visual context compression in SkydiveAgent."""
+"""T0028 tests: Diff-crop & adaptive visual context compression in SeatboxAgent."""
 from __future__ import annotations
 
 import io
@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from skydive.agent import AgentConfig, SkydiveAgent
-from skydive.executor import DesktopExecutor, ExecutorSettings
-from skydive.input_guard import InputGuard
-from skydive.runtime import SkydiveRuntime
-from skydive.timing import AVASTiming, FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
-from skydive.vfs import TaskVFS
-from skydive.ax_tree import AXTreeDiffer
+from seatbox.agent import AgentConfig, SeatboxAgent
+from seatbox.executor import DesktopExecutor, ExecutorSettings
+from seatbox.input_guard import InputGuard
+from seatbox.runtime import SeatboxRuntime
+from seatbox.timing import AVASTiming, FrameMeta, FrameSubmissionFence, ObservationRegistry, monotonic_ms
+from seatbox.vfs import TaskVFS
+from seatbox.ax_tree import AXTreeDiffer
 
 
 
@@ -207,14 +207,14 @@ class _SimulatedDiffClient:
         )
 
 
-def _make_runtime(client: _SimulatedDiffClient) -> SkydiveRuntime:
+def _make_runtime(client: _SimulatedDiffClient) -> SeatboxRuntime:
     fence = FrameSubmissionFence()
     guard = InputGuard(enabled=False)
     timing = AVASTiming()
     ax = AXTreeDiffer()
     vfs = TaskVFS()
     ex = DesktopExecutor(client, fence=fence, guard=guard, ax=ax, vfs=vfs, settings=ExecutorSettings(press_ms=0))  # type: ignore[arg-type]
-    return SkydiveRuntime(
+    return SeatboxRuntime(
         client=client, fence=fence, guard=guard, timing=timing, ax=ax, vfs=vfs, executor=ex,
         observations=ObservationRegistry(fence),
     )  # type: ignore[arg-type]
@@ -270,7 +270,7 @@ async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coor
             nx, ny = target_clicks_norm[turn_no - 1]
             return _sse_response(f'{{"type":"click","x":{nx},"y":{ny}}}\n')
 
-        agent = SkydiveAgent(
+        agent = SeatboxAgent(
             config=AgentConfig(
                 max_turns=6,
                 scale=1.0,  # same native quality comparison against full-frame baseline
@@ -282,7 +282,7 @@ async def test_diff_crop_6turn_workflow_cuts_bytes_70pct_and_preserves_full_coor
             runtime=rt,
         )
         http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_vlm))
-        with patch("skydive.agent.httpx.AsyncClient", return_value=http_client):
+        with patch("seatbox.agent.httpx.AsyncClient", return_value=http_client):
             res = await agent.run("Configure dialog and click Apply")
         return res, seen_requests, list(client.clicks)
 
@@ -363,12 +363,12 @@ async def test_diff_crop_negative_escalates_full_frame_on_window_switch_and_stal
             return _sse_response('{"type":"sleep","ms":1}\n')
         return _sse_response('{"type":"finish","reason":"recovered_after_full_refresh"}\n')
 
-    agent = SkydiveAgent(
+    agent = SeatboxAgent(
         config=AgentConfig(max_turns=6, scale=1.0, quality=82, settle_max_ms=0, stall_limit=4, use_diff_crops=True),
         runtime=rt,
     )
     http_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_vlm))
-    with patch("skydive.agent.httpx.AsyncClient", return_value=http_client):
+    with patch("seatbox.agent.httpx.AsyncClient", return_value=http_client):
         res = await agent.run("Test window switch and stall full-frame escalation")
 
     assert res["ok"] is True

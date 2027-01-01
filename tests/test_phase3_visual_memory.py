@@ -13,10 +13,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
-import skydive.chunk_planner as cp_mod
-from skydive.chunk_planner import ChunkPlanner, prune_prefix_messages
-from skydive.safety_guard import ActionSafetyGuard
-from skydive.visual_memory import VisualMemoryBank, VisualMemoryItem, normalize_key
+import seatbox.chunk_planner as cp_mod
+from seatbox.chunk_planner import ChunkPlanner, prune_prefix_messages
+from seatbox.safety_guard import ActionSafetyGuard
+from seatbox.visual_memory import VisualMemoryBank, VisualMemoryItem, normalize_key
 
 
 def _make_quadrant_jpeg(width: int = 400, height: int = 200) -> bytes:
@@ -465,7 +465,7 @@ def test_compose_recall_sheet_handles_unicode_notes_and_odd_grid_counts() -> Non
 
 @pytest.mark.asyncio
 async def test_chunk_planner_attaches_transient_strip_and_recall_sheet_together() -> None:
-    from skydive.visual_stream import VisualEventStream
+    from seatbox.visual_stream import VisualEventStream
 
     base = _make_solid_jpeg((20, 24, 30), 400, 200)
     flash = _make_quadrant_jpeg(400, 200)
@@ -775,7 +775,7 @@ def test_key_normalization_roundtrip_control_char_sanitization_and_recall_cap() 
 async def test_cli_planner_visual_memory_passes_recall_and_cleans_temp_files_on_success_and_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from skydive.visual_stream import VisualEventStream
+    from seatbox.visual_stream import VisualEventStream
 
     quad_jpg = _make_quadrant_jpeg(400, 200)
     plain_jpg = _make_solid_jpeg((30, 35, 42), 400, 200)
