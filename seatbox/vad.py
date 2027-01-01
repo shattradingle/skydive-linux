@@ -3,18 +3,24 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-DEFAULT_VAD_ONNX = "/data/models/seatbox/silero_vad.onnx"
+DEFAULT_VAD_ONNX = str(
+    Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    / "seatbox"
+    / "models"
+    / "silero_vad.onnx"
+)
 
 
 class VoiceActivityDetector:
     """Computes speech probability in ``[0.0, 1.0]`` for 16 kHz (or 8 kHz) mono float32 PCM.
 
     If a Silero-VAD ONNX model exists at ``model_path``, ``SEATBOX_VAD_ONNX``, or
-    ``/data/models/seatbox/silero_vad.onnx`` and ``onnxruntime`` is installed, uses
+    ``$XDG_DATA_HOME/seatbox/models/silero_vad.onnx`` and ``onnxruntime`` is installed, uses
     the ONNX model on CPU. Pass ``model_path=""`` to explicitly force the spectral
     fallback. Otherwise uses a deterministic zero-dependency spectral-flatness +
     speech-band energy detector so it works cleanly offline everywhere.

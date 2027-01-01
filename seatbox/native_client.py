@@ -106,7 +106,7 @@ def _clipboard_set_with_env(env: dict[str, str] | None, text: str) -> bool:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
-            "timeout": 0.5,
+            "timeout": 2.0,
             "check": True,
         }
         if env is not None:

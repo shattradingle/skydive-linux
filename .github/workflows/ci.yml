@@ -35,7 +35,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir /tmp/dist
-          python -m pip install /tmp/dist/seatbox_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
+          python -m pip install /tmp/dist/seatbox-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
 
       - name: Lint with Ruff
         run: ruff check seatbox tests bench_models.py bench_screenspot.py benchmarks

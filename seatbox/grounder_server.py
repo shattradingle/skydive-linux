@@ -13,11 +13,20 @@ from typing import Any
 
 import httpx
 
-DEFAULT_LLAMA_BIN = "/data/zero/tools/llama-vulkan/llama-server"
-DEFAULT_MODEL_PATH = "/data/models/seatbox/Qwen3VL-2B-Instruct-Q4_K_M.gguf"
-DEFAULT_MMPROJ_PATH = "/data/models/seatbox/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf"
-DEFAULT_4B_MODEL_PATH = "/data/models/seatbox/Qwen3VL-4B-Instruct-Q4_K_M.gguf"
-DEFAULT_4B_MMPROJ_PATH = "/data/models/seatbox/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+def _default_models_dir() -> Path:
+    override = os.environ.get("SEATBOX_MODELS_DIR", "").strip()
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / "seatbox" / "models"
+
+
+_MODELS_DIR = _default_models_dir()
+DEFAULT_LLAMA_BIN = "llama-server"
+DEFAULT_MODEL_PATH = str(_MODELS_DIR / "Qwen3VL-2B-Instruct-Q4_K_M.gguf")
+DEFAULT_MMPROJ_PATH = str(_MODELS_DIR / "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf")
+DEFAULT_4B_MODEL_PATH = str(_MODELS_DIR / "Qwen3VL-4B-Instruct-Q4_K_M.gguf")
+DEFAULT_4B_MMPROJ_PATH = str(_MODELS_DIR / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11480
 DEFAULT_ALIAS = "qwen3-vl:2b-instruct"
@@ -43,8 +52,8 @@ GROUNDER_PROFILES: dict[str, dict[str, Any]] = {
     },
     "dive-vision-0.8b": {
         "alias": "dive-vision:0.8b",
-        "model": "/data/models/seatbox/Dive-Vision-0.8B-Q4_K_M.gguf",
-        "mmproj": "/data/models/seatbox/mmproj-Dive-Vision-0.8B-Q8_0.gguf",
+        "model": str(_MODELS_DIR / "Dive-Vision-0.8B-Q4_K_M.gguf"),
+        "mmproj": str(_MODELS_DIR / "mmproj-Dive-Vision-0.8B-Q8_0.gguf"),
         "coord_scale": 1000.0,
         "image_max_tokens": 256,
         "crop_size": 384,
@@ -52,8 +61,8 @@ GROUNDER_PROFILES: dict[str, dict[str, Any]] = {
     },
     "showui-2b": {
         "alias": "showui:2b",
-        "model": "/data/models/seatbox/ShowUI-2B-Q4_K_M.gguf",
-        "mmproj": "/data/models/seatbox/mmproj-ShowUI-2B-Q8_0.gguf",
+        "model": str(_MODELS_DIR / "ShowUI-2B-Q4_K_M.gguf"),
+        "mmproj": str(_MODELS_DIR / "mmproj-ShowUI-2B-Q8_0.gguf"),
         "coord_scale": 1.0,
         "image_max_tokens": 512,
         "crop_size": 0,
