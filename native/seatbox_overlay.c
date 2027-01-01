@@ -46,10 +46,26 @@
 #define MAX_BOXES 16
 #define MAX_CARDS 6
 #define MAX_ARROWS 12
+#define MAX_PATHS 16
+#define MAX_PATH_PTS 64
+#define MAX_RINGS 12
 
 typedef struct {
     double x, y;
 } Point2D;
+
+typedef struct {
+    Point2D pts[MAX_PATH_PTS];
+    int n_pts;
+    double width;
+    char color[16];
+} OverlayPath;
+
+typedef struct {
+    double x, y, radius;
+    char color[16];
+    char label[64];
+} OverlayRing;
 
 typedef struct {
     double x1, y1, x2, y2;
@@ -104,6 +120,12 @@ typedef struct {
 
     OverlayArrow arrows[MAX_ARROWS];
     int n_arrows;
+
+    OverlayPath paths[MAX_PATHS];
+    int n_paths;
+
+    OverlayRing rings[MAX_RINGS];
+    int n_rings;
 
     char status_state[16];
     char status_text[128];
@@ -356,6 +378,64 @@ static void render_frame(App *app) {
         }
     }
 
+    /* 2c. Freehand annotation polylines (PATH) */
+    for (int i = 0; i < app->n_paths; i++) {
+        OverlayPath *p = &app->paths[i];
+        if (p->n_pts < 2) continue;
+        double r, g, bl;
+        pick_color(p->color, &r, &g, &bl);
+        double w = p->width > 0.5 ? p->width : 3.0;
+        if (w > 18.0) w = 18.0;
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_new_path(cr);
+        cairo_move_to(cr, p->pts[0].x, p->pts[0].y);
+        for (int j = 1; j < p->n_pts; j++) {
+            cairo_line_to(cr, p->pts[j].x, p->pts[j].y);
+        }
+        cairo_set_source_rgba(cr, r, g, bl, 0.24);
+        cairo_set_line_width(cr, w + 4.0);
+        cairo_stroke_preserve(cr);
+        cairo_set_source_rgba(cr, r, g, bl, 0.94);
+        cairo_set_line_width(cr, w);
+        cairo_stroke(cr);
+    }
+
+    /* 2d. Target focus rings (RING) */
+    for (int i = 0; i < app->n_rings; i++) {
+        OverlayRing *rg = &app->rings[i];
+        double r, g, bl;
+        pick_color(rg->color, &r, &g, &bl);
+        double rad = rg->radius > 4.0 ? rg->radius : 18.0;
+        cairo_new_path(cr);
+        cairo_arc(cr, rg->x, rg->y, rad + 4.0, 0.0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, r, g, bl, 0.22);
+        cairo_set_line_width(cr, 6.0);
+        cairo_stroke(cr);
+
+        cairo_new_path(cr);
+        cairo_arc(cr, rg->x, rg->y, rad, 0.0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, r, g, bl, 0.96);
+        cairo_set_line_width(cr, 2.6);
+        cairo_stroke(cr);
+
+        if (rg->label[0] != '\0') {
+            cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 12.0);
+            cairo_text_extents_t ext;
+            cairo_text_extents(cr, rg->label, &ext);
+            double lx = rg->x - ext.width * 0.5;
+            double ly = rg->y - rad - 10.0;
+            if (ly < 22.0) ly = rg->y + rad + 20.0;
+            rounded_rect(cr, lx - 6.0, ly - 14.0, ext.width + 12.0, 20.0, 5.0);
+            cairo_set_source_rgba(cr, 0.05, 0.07, 0.11, 0.90);
+            cairo_fill(cr);
+            cairo_set_source_rgba(cr, r, g, bl, 1.0);
+            cairo_move_to(cr, lx, ly);
+            cairo_show_text(cr, rg->label);
+        }
+    }
+
     /* 3. Top-center floating Seatbox capsule */
     if (app->status_text[0] != '\0') {
         double r, g, bl;
@@ -523,9 +603,23 @@ static void handle_command(App *app, char *line) {
         app->n_boxes = 0;
         app->n_cards = 0;
         app->n_arrows = 0;
+        app->n_paths = 0;
+        app->n_rings = 0;
         app->trail_len = 0;
         app->has_cursor = false;
         app->status_text[0] = '\0';
+        render_frame(app);
+        wl_display_flush(app->display);
+        return;
+    }
+    if (strcmp(line, "CLEAR_PATHS") == 0) {
+        app->n_paths = 0;
+        render_frame(app);
+        wl_display_flush(app->display);
+        return;
+    }
+    if (strcmp(line, "CLEAR_RINGS") == 0) {
+        app->n_rings = 0;
         render_frame(app);
         wl_display_flush(app->display);
         return;
@@ -618,6 +712,59 @@ static void handle_command(App *app, char *line) {
             const char *lbl = line + 6 + consumed;
             while (*lbl == ' ') lbl++;
             snprintf(ar->label, sizeof(ar->label), "%s", lbl);
+            render_frame(app);
+            wl_display_flush(app->display);
+        }
+        return;
+    }
+    if (strncmp(line, "PATH ", 5) == 0) {
+        char col[16] = "cyan";
+        double w = 3.0;
+        int consumed = 0;
+        if (sscanf(line + 5, "%15s %lf%n", col, &w, &consumed) >= 2) {
+            if (app->n_paths == MAX_PATHS) {
+                memmove(&app->paths[0], &app->paths[1], sizeof(OverlayPath) * (MAX_PATHS - 1));
+                app->n_paths--;
+            }
+            OverlayPath *p = &app->paths[app->n_paths];
+            p->n_pts = 0;
+            p->width = w;
+            snprintf(p->color, sizeof(p->color), "%s", col);
+            const char *cur = line + 5 + consumed;
+            while (p->n_pts < MAX_PATH_PTS) {
+                double px = 0.0, py = 0.0;
+                int step = 0;
+                if (sscanf(cur, "%lf %lf%n", &px, &py, &step) < 2 || step <= 0) {
+                    break;
+                }
+                p->pts[p->n_pts++] = (Point2D){px, py};
+                cur += step;
+            }
+            if (p->n_pts >= 2) {
+                app->n_paths++;
+                render_frame(app);
+                wl_display_flush(app->display);
+            }
+        }
+        return;
+    }
+    if (strncmp(line, "RING ", 5) == 0) {
+        double x = 0.0, y = 0.0, rad = 22.0;
+        char col[16] = "cyan";
+        int consumed = 0;
+        if (sscanf(line + 5, "%lf %lf %lf %15s%n", &x, &y, &rad, col, &consumed) >= 4) {
+            if (app->n_rings == MAX_RINGS) {
+                memmove(&app->rings[0], &app->rings[1], sizeof(OverlayRing) * (MAX_RINGS - 1));
+                app->n_rings--;
+            }
+            OverlayRing *rg = &app->rings[app->n_rings++];
+            rg->x = x;
+            rg->y = y;
+            rg->radius = rad;
+            snprintf(rg->color, sizeof(rg->color), "%s", col);
+            const char *lbl = line + 5 + consumed;
+            while (*lbl == ' ') lbl++;
+            snprintf(rg->label, sizeof(rg->label), "%s", lbl);
             render_frame(app);
             wl_display_flush(app->display);
         }

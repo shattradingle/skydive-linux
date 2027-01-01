@@ -838,6 +838,12 @@ class ChunkPlanner:
         codex_fast: bool | None = None,
         warm_pool: WarmProviderPool | None = None,
         thought_speculator: Any = None,
+        app_memory: Any | None = None,
+        session_store: Any | None = None,
+        session_id: str = "",
+        profile_store: Any | None = None,
+        profile_name: str = "",
+        ephemeral: bool = False,
     ) -> None:
         self.client = client
         self.overlay = overlay
@@ -877,6 +883,12 @@ class ChunkPlanner:
         )
         self._warm_pool: WarmProviderPool | None = warm_pool
         self.thought_speculator = thought_speculator
+        self.ephemeral: bool = bool(ephemeral) or os.environ.get("SEATBOX_EPHEMERAL", "").strip() in ("1", "true", "yes")
+        self.app_memory = None if self.ephemeral else app_memory
+        self.session_store = None if self.ephemeral else session_store
+        self.session_id: str = str(session_id or "").strip()
+        self.profile_store = profile_store
+        self.profile_name: str = str(profile_name or "").strip()
         self._last_warm_meta: dict[str, Any] = {}
         self.pointing_url = pointing_url
         self.pointing_model = pointing_model
@@ -1351,6 +1363,34 @@ class ChunkPlanner:
         except Exception:
             return ""
 
+    def _render_app_memory_block(self, goal: str, *, digest: str = "") -> str:
+        """Render optional bounded AppMemoryStore hint block (<250 tokens)."""
+        if self.app_memory is None:
+            return ""
+        try:
+            app_class = self._infer_app_class(digest)
+            return str(
+                self.app_memory.render_memory_block(
+                    app_class=app_class,
+                    query=goal,
+                    max_tokens=200,
+                )
+                or ""
+            )
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _infer_app_class(digest: str) -> str:
+        for line in (digest or "").splitlines():
+            low = line.lower()
+            if "window:" in low or "app:" in low or "class:" in low:
+                _, _, rhs = line.partition(":")
+                tok = rhs.strip().split()[0] if rhs.strip() else ""
+                if tok:
+                    return tok.lower()[:48]
+        return ""
+
     async def _plan_chunk_with_cli(
         self,
         cli_name: str,
@@ -1409,11 +1449,14 @@ class ChunkPlanner:
                 )
             if digest:
                 turn_parts.append(f"Structured UI digest:\n{digest}")
+            app_mem_txt = self._render_app_memory_block(goal, digest=digest)
+            if app_mem_txt:
+                turn_parts.append(app_mem_txt)
             if reflection_hint:
                 turn_parts.append(f"Reflection note: {reflection_hint}")
             turn_parts.append("Inspect the attached screenshot(s) and return ONLY the JSON object.")
 
-            # Phase 1: Warm persistent BYOS CLI session (0ms cold start, cli_isolation, streaming deltas, turn-7/10 pre-compaction)
+            # Phase 1: Warm persistent BYOS CLI session (0ms cold start, cli_isolation, streaming deltas, token/turn rollover)
             can_use_warm = (
                 self.warm_cli
                 and cli_name in WARM_PROVIDER_ORDER
@@ -1422,6 +1465,12 @@ class ChunkPlanner:
             if can_use_warm:
                 try:
                     pool = self._warm_pool or get_warm_provider_pool(isolated=self.cli_isolation)
+                    if self.session_store is not None and pool.session_store is None:
+                        pool.session_store = self.session_store
+                    if self.profile_store is not None and pool.profile_store is None:
+                        pool.profile_store = self.profile_store
+                    if self.profile_name:
+                        pool.set_profile(self.profile_name)
                     img_list = [p for p in (img_path, strip_path, recall_path) if p]
                     steps_parser = StepsFirstActionParser()
                     stall_guard = ThinkingStallGuard(effort=str(self.reasoning_effort or "low"))
@@ -1459,6 +1508,8 @@ class ChunkPlanner:
                         executable=cli_path,
                         on_delta=_on_delta,
                         turn_summary_hint=goal[:120],
+                        session_id=self.session_id or None,
+                        goal_hint=goal[:200],
                     )
                     self._last_warm_meta = {
                         "warm_cli_hit": warm_res.warm_session_hit,
@@ -1466,6 +1517,9 @@ class ChunkPlanner:
                         "thinking_ms": warm_res.thinking_ms,
                         "first_action_ms": first_action_ms or warm_res.first_token_ms,
                         "prompt_addenda": addenda_names,
+                        "context_ratio": warm_res.context_ratio,
+                        "context_used_tokens": warm_res.context_used_tokens,
+                        "context_window_tokens": warm_res.context_window_tokens,
                     }
                     parsed = _extract_json_object(warm_res.text)
                     if parsed is not None:
@@ -1656,6 +1710,9 @@ class ChunkPlanner:
             headers["Authorization"] = f"Bearer {self.planner_api_key}"
 
         mem_txt = self._format_working_memory()
+        app_mem_txt = self._render_app_memory_block(goal, digest=digest)
+        if app_mem_txt:
+            mem_txt = f"{mem_txt}\n\n{app_mem_txt}".strip() if mem_txt else app_mem_txt
         system, addenda_names = self._resolve_system_prompt(goal=goal, mode=mode, digest=digest)
         self._last_warm_meta["prompt_addenda"] = addenda_names
         use_prefix = self.conversation_mode == "prefix_cache" and messages is not None

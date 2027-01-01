@@ -127,6 +127,42 @@ class OverlayClient:
     async def clear_arrows(self) -> None:
         await self._send("CLEAR_ARROWS")
 
+    async def path(
+        self,
+        points: list[tuple[float, float]],
+        *,
+        color: str = "cyan",
+        width: float = 3.0,
+    ) -> None:
+        """Draw a smooth freehand annotation polyline (max 64 points)."""
+        if len(points) < 2:
+            return
+        col = color if color in ("cyan", "red", "green", "amber", "white") else "cyan"
+        w = max(1.0, min(18.0, float(width)))
+        coords = " ".join(f"{int(round(x))} {int(round(y))}" for x, y in points[:64])
+        await self._send(f"PATH {col} {w:.1f} {coords}")
+
+    async def clear_paths(self) -> None:
+        await self._send("CLEAR_PATHS")
+
+    async def ring(
+        self,
+        x: float,
+        y: float,
+        radius: float = 22.0,
+        *,
+        color: str = "cyan",
+        label: str = "",
+    ) -> None:
+        """Draw a circular target focus ring with optional monospace label."""
+        col = color if color in ("cyan", "red", "green", "amber", "white") else "cyan"
+        rad = max(6.0, min(300.0, float(radius)))
+        lbl = _clean_text(label, 48)
+        await self._send(f"RING {int(round(x))} {int(round(y))} {int(round(rad))} {col} {lbl}")
+
+    async def clear_rings(self) -> None:
+        await self._send("CLEAR_RINGS")
+
     async def status(self, state: str, text: str) -> None:
         st = state if state in ("working", "review", "paused", "done") else "working"
         await self._send(f"STATUS {st} {_clean_text(text, 96)}")

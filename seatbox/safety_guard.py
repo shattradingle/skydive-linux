@@ -282,6 +282,26 @@ class ActionSafetyGuard:
                 reason="denied_by_callback",
             )
 
+        if self.review_mode == "prompt":
+            from .confirm_ui import request_user_approval
+
+            approved = await request_user_approval(verdict, ui_callback=self.approval_callback)
+            if approved:
+                return True, SafetyVerdict(
+                    safe=True,
+                    risk_level="safe",
+                    matched_term=verdict.matched_term,
+                    source=verdict.source,
+                    reason="approved_by_prompt",
+                )
+            return False, SafetyVerdict(
+                safe=False,
+                risk_level="blocked",
+                matched_term=verdict.matched_term,
+                source=verdict.source,
+                reason="denied_by_prompt",
+            )
+
         if self.review_mode == "countdown_cancel":
             # Hold visually for review_seconds, then fail-closed (never auto-executes destructive click).
             deadline = asyncio.get_running_loop().time() + self.review_seconds

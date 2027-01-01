@@ -1,0 +1,112 @@
+{
+  "shortcuts": {
+    "es": {
+      "siguiente pestaña": "ctrl+tab",
+      "pestaña siguiente": "ctrl+tab",
+      "pestaña anterior": "ctrl+shift+tab",
+      "nueva pestaña": "ctrl+t",
+      "cerrar pestaña": "ctrl+w",
+      "reabrir pestaña": "ctrl+shift+t",
+      "recargar": "ctrl+r",
+      "actualizar": "ctrl+r",
+      "atrás": "alt+left",
+      "atras": "alt+left",
+      "adelante": "alt+right",
+      "buscar": "ctrl+f",
+      "deshacer": "ctrl+z",
+      "rehacer": "ctrl+shift+z",
+      "copiar": "ctrl+c",
+      "pegar": "ctrl+v",
+      "cortar": "ctrl+x",
+      "guardar": "ctrl+s",
+      "pantalla completa": "f11"
+    },
+    "fr": {
+      "onglet suivant": "ctrl+tab",
+      "onglet précédent": "ctrl+shift+tab",
+      "nouvel onglet": "ctrl+t",
+      "fermer l'onglet": "ctrl+w",
+      "fermer onglet": "ctrl+w",
+      "rouvrir l'onglet": "ctrl+shift+t",
+      "recharger": "ctrl+r",
+      "actualiser": "ctrl+r",
+      "retour": "alt+left",
+      "suivant": "alt+right",
+      "rechercher": "ctrl+f",
+      "annuler": "ctrl+z",
+      "rétablir": "ctrl+shift+z",
+      "copier": "ctrl+c",
+      "coller": "ctrl+v",
+      "couper": "ctrl+x",
+      "enregistrer": "ctrl+s",
+      "plein écran": "f11"
+    },
+    "de": {
+      "nächster tab": "ctrl+tab",
+      "vorheriger tab": "ctrl+shift+tab",
+      "neuer tab": "ctrl+t",
+      "tab schließen": "ctrl+w",
+      "tab wieder öffnen": "ctrl+shift+t",
+      "neu laden": "ctrl+r",
+      "aktualisieren": "ctrl+r",
+      "zurück": "alt+left",
+      "vorwärts": "alt+right",
+      "suchen": "ctrl+f",
+      "rückgängig": "ctrl+z",
+      "wiederholen": "ctrl+shift+z",
+      "kopieren": "ctrl+c",
+      "einfügen": "ctrl+v",
+      "ausschneiden": "ctrl+x",
+      "speichern": "ctrl+s",
+      "vollbild": "f11"
+    },
+    "zh": {
+      "下一个标签页": "ctrl+tab",
+      "上一个标签页": "ctrl+shift+tab",
+      "新建标签页": "ctrl+t",
+      "关闭标签页": "ctrl+w",
+      "恢复标签页": "ctrl+shift+t",
+      "刷新": "ctrl+r",
+      "返回": "alt+left",
+      "前进": "alt+right",
+      "查找": "ctrl+f",
+      "撤销": "ctrl+z",
+      "重做": "ctrl+shift+z",
+      "复制": "ctrl+c",
+      "粘贴": "ctrl+v",
+      "剪切": "ctrl+x",
+      "保存": "ctrl+s",
+      "全屏": "f11"
+    }
+  },
+  "scroll_prefixes": {
+    "zh": {
+      "向下滚动": "down",
+      "往下滚": "down",
+      "下滚": "down",
+      "向上滚动": "up",
+      "往上滚": "up",
+      "上滚": "up",
+      "向左滚动": "left",
+      "向右滚动": "right"
+    },
+    "es": {
+      "desplazar abajo": "down",
+      "bajar": "down",
+      "desplazar arriba": "up",
+      "subir": "up"
+    },
+    "fr": {
+      "défiler vers le bas": "down",
+      "descendre": "down",
+      "défiler vers le haut": "up",
+      "monter": "up"
+    },
+    "de": {
+      "nach unten scrollen": "down",
+      "runter scrollen": "down",
+      "nach oben scrollen": "up",
+      "hoch scrollen": "up"
+    }
+  }
+}

@@ -1,14 +1,49 @@
 """Sub-millisecond local command grammar (0 LLM calls, £0) routing straight into FastActor + HyprIPC."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .fast_actor import ActorStep
 from .keymap import CHAR_TO_KEY, MODIFIER_NAMES, NAMED_KEYS
 
 # Exact natural-language shortcuts -> key chords (0 ms, no model)
+_LOCALES_FILE = Path(__file__).resolve().parent / "locales" / "commands.json"
+
+
+def _normalize_phrase(text: str) -> str:
+    return " ".join(str(text or "").lower().replace("’", "'").replace("'", "").strip().rstrip(".!。！？").split())
+
+
+def _load_locale_commands() -> tuple[dict[str, str], list[tuple[str, str]]]:
+    shortcuts: dict[str, str] = {}
+    scroll_prefixes: list[tuple[str, str]] = []
+    try:
+        data = json.loads(_LOCALES_FILE.read_text(encoding="utf-8"))
+        for table in (data.get("shortcuts") or {}).values():
+            if isinstance(table, dict):
+                for phrase, chord in table.items():
+                    norm = _normalize_phrase(phrase)
+                    if norm and isinstance(chord, str):
+                        shortcuts[norm] = chord
+        for table in (data.get("scroll_prefixes") or {}).values():
+            if isinstance(table, dict):
+                for phrase, direction in table.items():
+                    norm = _normalize_phrase(phrase)
+                    if norm and direction in ("up", "down", "left", "right"):
+                        scroll_prefixes.append((norm, direction))
+    except Exception:
+        pass
+    # Longest prefix first so specific CJK/locale phrases win over shorter stems.
+    scroll_prefixes.sort(key=lambda item: len(item[0]), reverse=True)
+    return shortcuts, scroll_prefixes
+
+
+_LOCALE_SHORTCUTS, _LOCALE_SCROLL_PREFIXES = _load_locale_commands()
+
 _SHORTCUT_PHRASES: dict[str, str] = {
     "next tab": "ctrl+tab",
     "previous tab": "ctrl+shift+tab",
@@ -135,9 +170,10 @@ class InstantCommandRouter:
                 raw_command=raw,
             )
 
-        # 2. Exact built-in shortcuts ("next tab", "zoom in", "undo", ...)
-        if low_clean in _SHORTCUT_PHRASES:
-            chord = _SHORTCUT_PHRASES[low_clean]
+        # 2. Exact built-in shortcuts ("next tab", "zoom in", "undo", ...) + multilingual tables
+        norm_key = _normalize_phrase(low_clean)
+        chord = _SHORTCUT_PHRASES.get(low_clean) or _LOCALE_SHORTCUTS.get(norm_key)
+        if chord:
             plan = InstantPlan(
                 matched=True,
                 kind="shortcut",
@@ -147,6 +183,25 @@ class InstantCommandRouter:
             )
             self._last_plan = plan
             return plan
+
+        # 2b. Multilingual / unspaced CJK scroll prefixes (e.g. "向下滚动", "desplazar abajo", "nach unten scrollen")
+        for prefix, direction in _LOCALE_SCROLL_PREFIXES:
+            if norm_key == prefix or norm_key.startswith(prefix):
+                tail = norm_key[len(prefix):].strip()
+                m_num = re.match(r"^(\d+)", tail)
+                amount = max(1, min(20, int(m_num.group(1)))) if m_num else 4
+                px = float(amount) * 40.0
+                dx = px if direction == "right" else (-px if direction == "left" else 0.0)
+                dy = px if direction == "down" else (-px if direction == "up" else 0.0)
+                plan = InstantPlan(
+                    matched=True,
+                    kind="scroll",
+                    steps=[ActorStep(kind="scroll", scroll_dx=dx, scroll_dy=dy, region=region)],
+                    summary=f"Scroll {direction} ({int(px)}px)",
+                    raw_command=raw,
+                )
+                self._last_plan = plan
+                return plan
 
         # 3. Scroll ("scroll down", "scroll up 5", "scroll down a little")
         m_scroll = _SCROLL_RE.match(low_clean)

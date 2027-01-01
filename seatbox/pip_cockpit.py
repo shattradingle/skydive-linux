@@ -638,6 +638,51 @@ def run_pip_cockpit(
     baton_banner.get_style_context().add_class("baton-banner")
     baton_banner.set_xalign(0.0)
 
+    # 2b. Inline Review Pause confirm banner (hidden unless a risky action requests approval)
+    confirm_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    confirm_box.get_style_context().add_class("baton-banner")
+    confirm_lbl = Gtk.Label(label="Review Pause")
+    confirm_lbl.get_style_context().add_class("cockpit-title")
+    confirm_lbl.set_hexpand(True)
+    confirm_lbl.set_xalign(0.0)
+    confirm_approve_btn = Gtk.Button(label="Approve Once")
+    confirm_approve_btn.get_style_context().add_class("takeover-btn")
+    confirm_deny_btn = Gtk.Button(label="Block")
+    confirm_deny_btn.get_style_context().add_class("stop-btn")
+    confirm_box.pack_start(confirm_lbl, True, True, 0)
+    confirm_box.pack_start(confirm_approve_btn, False, False, 0)
+    confirm_box.pack_start(confirm_deny_btn, False, False, 0)
+    pending_confirm: dict[str, Any] = {"event": None, "result": False}
+
+    def _resolve_confirm(allowed: bool) -> None:
+        ev = pending_confirm.get("event")
+        pending_confirm["result"] = bool(allowed)
+        pending_confirm["event"] = None
+        confirm_box.hide()
+        if ev is not None:
+            ev.set()
+
+    confirm_approve_btn.connect("clicked", lambda _w: _resolve_confirm(True))
+    confirm_deny_btn.connect("clicked", lambda _w: _resolve_confirm(False))
+
+    async def _cockpit_approval_handler(verdict: Any) -> bool:
+        ev = threading.Event()
+        pending_confirm["result"] = False
+        pending_confirm["event"] = ev
+        term = getattr(verdict, "matched_term", "") or "flagged action"
+        target = (getattr(verdict, "target_label", "") or getattr(verdict, "action_type", "") or "target")[:96]
+        GLib.idle_add(lambda: (confirm_lbl.set_text(f"Review Pause: {term} on {target}"), confirm_box.show(), False)[2])
+        while not ev.is_set() and not stop_ev.is_set():
+            await asyncio.sleep(0.05)
+        if not ev.is_set():
+            GLib.idle_add(lambda: (confirm_box.hide(), False)[1])
+            return False
+        return bool(pending_confirm.get("result", False))
+
+    from .confirm_ui import register_approval_handler
+
+    register_approval_handler(_cockpit_approval_handler)
+
     # 3. Interactive viewport (EventBox -> Image)
     vp_w = width
     vp_h = max(220, height - 116)
@@ -670,20 +715,77 @@ def run_pip_cockpit(
     trace_scroll.add(trace_view)
     trace_box.pack_start(trace_scroll, True, True, 0)
 
-    # 5. Bottom steer footer
+    # 5. Bottom steer footer (+ local PTT voice button)
     footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     footer.get_style_context().add_class("steer-footer")
+    mic_btn = Gtk.Button(label="Mic")
+    mic_btn.get_style_context().add_class("cockpit-btn")
     steer_entry = Gtk.Entry()
     steer_entry.get_style_context().add_class("steer-entry")
     steer_entry.set_placeholder_text("Steer seat mid-flight (or 'after that, ...' / 'scratch that')")
     steer_entry.set_hexpand(True)
     agenda_lbl = Gtk.Label(label="0 queued")
     agenda_lbl.get_style_context().add_class("cockpit-meta")
+    footer.pack_start(mic_btn, False, False, 0)
     footer.pack_start(steer_entry, True, True, 0)
     footer.pack_start(agenda_lbl, False, False, 0)
 
+    def _on_mic_clicked(_w: Any) -> None:
+        from .audience_filter import filter_utterance
+        from .voice_engine import LocalVoiceEngine, probe_voice_capabilities
+
+        caps = probe_voice_capabilities()
+        if not caps.get("pw_record_bin"):
+            ctrl.record_trace("voice", "pw-record unavailable; type steering command instead")
+            _refresh_trace_ui()
+            return
+        mic_btn.set_sensitive(False)
+        mic_btn.set_label("Listening...")
+
+        def _capture_and_transcribe() -> None:
+            import subprocess
+            import tempfile
+            from pathlib import Path
+
+            wav_path = ""
+            try:
+                fd, wav_path = tempfile.mkstemp(prefix="seatbox-ptt-", suffix=".wav")
+                os.close(fd)
+                proc = subprocess.Popen(
+                    [caps["pw_record_bin"], "--rate", "16000", "--channels", "1", wav_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(3.0)
+                proc.terminate()
+                proc.wait(timeout=2.0)
+                eng = LocalVoiceEngine()
+                res = eng.transcribe_file(wav_path)
+                txt = str(res.get("text") or "").strip()
+                dec = filter_utterance(txt)
+                if dec.allow:
+                    seat = ctrl.active_seat
+                    ctrl.steering_hub.submit(dec.cleaned_text, source="voice")
+                    ctrl.record_trace("voice", f"steer: {dec.cleaned_text}", seat_id=seat.seat_id if seat else "")
+                    GLib.idle_add(lambda: (steer_entry.set_text(dec.cleaned_text), _refresh_trace_ui(), False)[2])
+                else:
+                    ctrl.record_trace("voice", f"dropped ({dec.reason}): {txt}")
+                    GLib.idle_add(_refresh_trace_ui)
+            except Exception as exc:
+                ctrl.record_trace("voice", f"capture failed: {exc}")
+                GLib.idle_add(_refresh_trace_ui)
+            finally:
+                if wav_path:
+                    Path(wav_path).unlink(missing_ok=True)
+                GLib.idle_add(lambda: (mic_btn.set_label("Mic"), mic_btn.set_sensitive(True), False)[2])
+
+        threading.Thread(target=_capture_and_transcribe, daemon=True).start()
+
+    mic_btn.connect("clicked", _on_mic_clicked)
+
     root.pack_start(header, False, False, 0)
     root.pack_start(baton_banner, False, False, 0)
+    root.pack_start(confirm_box, False, False, 0)
     root.pack_start(event_box, True, True, 0)
     root.pack_start(trace_box, False, False, 0)
     root.pack_start(footer, False, False, 0)
@@ -912,6 +1014,8 @@ def run_pip_cockpit(
 
     def _on_destroy(*_args: Any) -> None:
         stop_ev.set()
+        _resolve_confirm(False)
+        register_approval_handler(None)
         Gtk.main_quit()
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
@@ -925,6 +1029,7 @@ def run_pip_cockpit(
     win.connect("destroy", _on_destroy)
     win.show_all()
     baton_banner.hide()
+    confirm_box.hide()
     trace_box.hide()
     _refresh_header_ui()
     Gtk.main()

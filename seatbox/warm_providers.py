@@ -82,6 +82,36 @@ class WarmTurnResult:
     rollover_ms: float = 0.0
     compacted: bool = False
     session_id: str = ""
+    context_used_tokens: int = 0
+    context_window_tokens: int = 0
+
+    @property
+    def context_ratio(self) -> float:
+        if self.context_window_tokens <= 0 or self.context_used_tokens <= 0:
+            return 0.0
+        return min(1.0, float(self.context_used_tokens) / float(self.context_window_tokens))
+
+
+def _env_context_window_override() -> int:
+    raw = os.environ.get("SEATBOX_CONTEXT_WINDOW", "").strip()
+    if not raw:
+        return 0
+    try:
+        val = int(raw)
+        return val if val > 0 else 0
+    except ValueError:
+        return 0
+
+
+def _env_context_rollover_ratio(default: float = 0.75) -> float:
+    raw = os.environ.get("SEATBOX_CONTEXT_ROLLOVER_RATIO", "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return max(0.1, min(0.98, val))
+    except ValueError:
+        return default
 
 
 def resolve_provider_binary(name: str) -> str | None:
@@ -798,6 +828,17 @@ class WarmCodexClient(BaseWarmClient):
                     item = params.get("item") or {}
                     if isinstance(item, dict) and item.get("type") == "agentMessage" and item.get("text"):
                         tstate["fallback_text"] = str(item["text"])
+                elif method == "thread/tokenUsage/updated":
+                    usage = params.get("tokenUsage") or params.get("usage") or {}
+                    if isinstance(usage, dict):
+                        total = usage.get("total") or usage
+                        if isinstance(total, dict):
+                            used = int(total.get("totalTokens") or total.get("inputTokens") or 0)
+                            if used > 0:
+                                tstate["context_used_tokens"] = used
+                        win = int(usage.get("modelContextWindow") or params.get("modelContextWindow") or 0)
+                        if win > 0:
+                            tstate["context_window_tokens"] = win
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
                     if not self._matches_turn(tstate["turn_id"], turn.get("id")):
@@ -810,10 +851,19 @@ class WarmCodexClient(BaseWarmClient):
                         err_msg = (
                             err.get("message", str(err)) if isinstance(err, dict) else (str(err) if err else "")
                         )
+                        t_usage = turn.get("usage") or {}
+                        used_toks = int(tstate.get("context_used_tokens") or 0)
+                        win_toks = int(tstate.get("context_window_tokens") or 0)
+                        if isinstance(t_usage, dict) and used_toks == 0:
+                            used_toks = int(t_usage.get("totalTokens") or t_usage.get("inputTokens") or 0)
+                        if isinstance(t_usage, dict) and win_toks == 0:
+                            win_toks = int(t_usage.get("modelContextWindow") or 0)
                         done_fut.set_result({
                             "status": str(turn.get("status") or "completed"),
                             "error": err_msg,
                             "fallback_text": tstate["fallback_text"],
+                            "context_used_tokens": used_toks,
+                            "context_window_tokens": win_toks,
                         })
         finally:
             for fut in self._pending.values():
@@ -962,6 +1012,8 @@ class WarmCodexClient(BaseWarmClient):
                 thinking_ms=round(thinking_ms, 2),
                 warm_session_hit=warm_hit,
                 session_id=tid,
+                context_used_tokens=int(done.get("context_used_tokens") or 0),
+                context_window_tokens=int(done.get("context_window_tokens") or 0) or _env_context_window_override(),
             )
         finally:
             self._turns.pop(tid, None)
@@ -1133,6 +1185,8 @@ class WarmClaudeClient(BaseWarmClient):
                 await self._proc.stdin.drain()
 
             deadline = time.monotonic() + req.timeout_s
+            ctx_used = 0
+            ctx_win = _env_context_window_override()
             while True:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -1175,6 +1229,20 @@ class WarmClaudeClient(BaseWarmClient):
                         raise RuntimeError(f"Claude error: {ev.get('result')}")
                     if not text_parts and isinstance(ev.get("result"), str):
                         text_parts.append(ev["result"])
+                    usage = ev.get("usage")
+                    if isinstance(usage, dict):
+                        ctx_used = int(
+                            usage.get("input_tokens", 0)
+                            + usage.get("cache_read_input_tokens", 0)
+                            + usage.get("cache_creation_input_tokens", 0)
+                            + usage.get("output_tokens", 0)
+                        )
+                    model_usage = ev.get("modelUsage")
+                    if isinstance(model_usage, dict) and ctx_win == 0:
+                        for info in model_usage.values():
+                            if isinstance(info, dict) and int(info.get("contextWindow") or 0) > 0:
+                                ctx_win = int(info["contextWindow"])
+                                break
                     break
 
         return WarmTurnResult(
@@ -1185,6 +1253,8 @@ class WarmClaudeClient(BaseWarmClient):
             first_token_ms=round(first_tok_ms, 2),
             warm_session_hit=warm_hit,
             session_id=self._session_id,
+            context_used_tokens=ctx_used,
+            context_window_tokens=ctx_win,
         )
 
     async def close(self) -> None:
@@ -1209,12 +1279,15 @@ class _SessionCompactionState:
     history_summaries: list[tuple[int, str]] = field(default_factory=list)
     watermark: int = 0
     compacted_summary: str = ""
+    last_context_used: int = 0
+    last_context_window: int = 0
+    last_context_ratio: float = 0.0
     sidecar_task: asyncio.Task[None] | None = None
     prewarm_task: asyncio.Task[None] | None = None
 
 
 class WarmProviderPool:
-    """Manages persistent warm BYOS CLI clients with turn-7/10 zero-stall background pre-compaction."""
+    """Manages persistent warm BYOS CLI clients with token- and turn-based zero-stall rollover."""
 
     def __init__(
         self,
@@ -1222,28 +1295,67 @@ class WarmProviderPool:
         isolated: bool = True,
         rollover_every: int = 10,
         precompact_at: int = 7,
+        context_rollover_ratio: float | None = None,
         client_factory: Callable[[str, bool], BaseWarmClient] | None = None,
         session_store: Any | None = None,
+        profile_store: Any | None = None,
+        profile_name: str = "",
     ) -> None:
         self.isolated = isolated
         self.rollover_every = max(3, int(rollover_every))
         self.precompact_at = max(2, min(self.rollover_every - 1, int(precompact_at)))
+        self.context_rollover_ratio = (
+            max(0.1, min(0.98, float(context_rollover_ratio)))
+            if context_rollover_ratio is not None
+            else _env_context_rollover_ratio(0.75)
+        )
         self._client_factory = client_factory
         self.session_store = session_store
+        self.profile_store = profile_store
+        self.profile_name = str(profile_name or "").strip()
         self._clients: dict[str, BaseWarmClient] = {}
         self._compaction: dict[str, _SessionCompactionState] = {}
         self._session_last_provider: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
+    def _resolve_profile_env(self, provider: str) -> dict[str, str] | None:
+        if self.profile_store is None or not self.profile_name:
+            return None
+        try:
+            profiles = self.profile_store.load()
+            profile = profiles.get(self.profile_name)
+            if profile is None or (profile.provider and profile.provider != provider):
+                return None
+            env = dict(os.environ)
+            env.update(profile.account_env())
+            return env
+        except Exception:
+            return None
+
+    def set_profile(self, profile_name: str) -> None:
+        self.profile_name = str(profile_name or "").strip()
+
+    def context_status(self, provider: str) -> dict[str, Any]:
+        st = self._state(provider)
+        return {
+            "provider": provider,
+            "turn_count": st.turn_count,
+            "context_used_tokens": st.last_context_used,
+            "context_window_tokens": st.last_context_window,
+            "context_ratio": round(st.last_context_ratio, 4),
+            "rollover_ratio": self.context_rollover_ratio,
+        }
+
     def _make_client(self, provider: str, executable: str | None = None) -> BaseWarmClient:
         if self._client_factory is not None:
             return self._client_factory(provider, self.isolated)
+        env = self._resolve_profile_env(provider)
         if provider == "codex":
-            return WarmCodexClient(executable=executable, isolated=self.isolated)
+            return WarmCodexClient(executable=executable, isolated=self.isolated, env=env)
         if provider in ("agy", "opencode"):
-            return WarmAcpClient(provider, executable=executable, isolated=self.isolated)  # type: ignore[arg-type]
+            return WarmAcpClient(provider, executable=executable, isolated=self.isolated, env=env)  # type: ignore[arg-type]
         if provider == "claude":
-            return WarmClaudeClient(executable=executable, isolated=self.isolated)
+            return WarmClaudeClient(executable=executable, isolated=self.isolated, env=env)
         raise ValueError(f"Unsupported warm provider: {provider!r}")
 
     async def get_client(self, provider: str, *, executable: str | None = None) -> BaseWarmClient:
@@ -1346,7 +1458,10 @@ class WarmProviderPool:
             st.history_summaries.clear()
             st.watermark = 0
             st.compacted_summary = ""
-        elif st.turn_count >= self.rollover_every:
+            st.last_context_used = 0
+            st.last_context_window = 0
+            st.last_context_ratio = 0.0
+        elif st.turn_count >= self.rollover_every or st.last_context_ratio >= self.context_rollover_ratio:
             t_roll = monotonic_ms()
             # Zero-stall rollover: never wait on an unfinished sidecar compaction task.
             prefix_parts: list[str] = []
@@ -1379,11 +1494,24 @@ class WarmProviderPool:
             st.history_summaries.clear()
             st.watermark = 0
             st.compacted_summary = ""
+            st.last_context_used = 0
+            st.last_context_window = 0
+            st.last_context_ratio = 0.0
             rollover_ms = round(monotonic_ms() - t_roll, 3)
 
         result = await client.send_turn(eff_req, on_delta=on_delta)
         result.rollover_ms = rollover_ms
         result.compacted = compacted
+
+        if result.context_window_tokens <= 0:
+            env_win = _env_context_window_override()
+            if env_win > 0:
+                result.context_window_tokens = env_win
+        if result.context_used_tokens > 0:
+            st.last_context_used = result.context_used_tokens
+        if result.context_window_tokens > 0:
+            st.last_context_window = result.context_window_tokens
+        st.last_context_ratio = result.context_ratio
 
         st.turn_count += 1
         summary_entry = (turn_summary_hint or result.text[:180]).replace("\n", " ").strip()
@@ -1404,7 +1532,10 @@ class WarmProviderPool:
                     verified=False,
                 )
 
-        if st.turn_count == self.precompact_at:
+        if (
+            st.turn_count == self.precompact_at
+            or st.last_context_ratio >= max(0.55, self.context_rollover_ratio - 0.15)
+        ):
             self._spawn_precompaction(provider, client, st, req)
 
         return result

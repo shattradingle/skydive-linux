@@ -521,6 +521,34 @@ async def cmd_do(args: argparse.Namespace) -> None:
                 at, sz = w.get("at") or [0, 0], w.get("size") or [0, 0]
                 if int(sz[0]) > 0 and int(sz[1]) > 0:
                     reg = (int(at[0]), int(at[1]), int(sz[0]), int(sz[1]))
+        ephemeral = bool(getattr(args, "ephemeral", False))
+        session_store = None
+        app_memory = None
+        profile_store = None
+        active_session_id = ""
+        if not ephemeral:
+            import os as _os
+            from pathlib import Path as _Path
+
+            from .app_memory import AppMemoryStore
+            from .provider_profiles import ProfileStore
+            from .session_store import SessionStore
+
+            data_root = _Path(_os.environ.get("XDG_DATA_HOME") or (_Path.home() / ".local" / "share")) / "seatbox"
+            session_store = SessionStore(data_root / "sessions.sqlite3")
+            app_memory = AppMemoryStore(data_root / "app_memory.sqlite3")
+            profile_store = ProfileStore()
+            req_sid = str(getattr(args, "session", "") or "").strip()
+            if req_sid:
+                active_session_id = req_sid
+            elif not getattr(args, "fresh", False):
+                latest = session_store.latest_session()
+                if latest is not None:
+                    active_session_id = latest.session_id
+            if not active_session_id:
+                rec = session_store.create_session(title=args.instruction, provider=str(args.planner_cli or transport))
+                active_session_id = rec.session_id
+
         if transport in ("live-gemini", "live-openai"):
             protocol = "gemini_live" if transport == "live-gemini" else "openai_realtime"
             api_key = resolve_live_api_key(transport, live_url, args.api_key or "")
@@ -548,7 +576,15 @@ async def cmd_do(args: argparse.Namespace) -> None:
                     max_duration_s=max_duration_s,
                     profile=getattr(args, "profile", "desktop"),
                 )
-                session = LiveOmniSession(actor, cfg, region=reg)
+                session = LiveOmniSession(
+                    actor,
+                    cfg,
+                    region=reg,
+                    session_store=session_store,
+                    session_id=active_session_id,
+                    app_memory=app_memory,
+                    ephemeral=ephemeral,
+                )
                 try:
                     live_res = await session.run(args.instruction)
                 finally:
@@ -606,6 +642,12 @@ async def cmd_do(args: argparse.Namespace) -> None:
             max_in_prefix_images=args.max_prefix_images,
             profile=getattr(args, "profile", "desktop"),
             realtime=(getattr(args, "profile", "desktop") == "realtime"),
+            app_memory=app_memory,
+            session_store=session_store,
+            session_id=active_session_id,
+            profile_store=profile_store,
+            profile_name=str(getattr(args, "profile_name", "") or ""),
+            ephemeral=ephemeral,
         )
         res = await planner.execute(
             args.instruction,
@@ -765,8 +807,12 @@ def build_parser() -> argparse.ArgumentParser:
     do_p.add_argument("--window", default="")
     do_p.add_argument("--region", default="")
     do_p.add_argument("--no-overlay", action="store_true")
-    do_p.add_argument("--safety-mode", choices=["block", "countdown_cancel"], default="block")
+    do_p.add_argument("--safety-mode", choices=["block", "countdown_cancel", "prompt"], default="block")
     do_p.add_argument("--approval-token", default="", help="One-time approval token from a prior Review Pause")
+    do_p.add_argument("--session", default="", help="Resume a specific persistent session ID")
+    do_p.add_argument("--fresh", action="store_true", help="Start a new persistent session instead of resuming latest")
+    do_p.add_argument("--ephemeral", action="store_true", help="Disable persistent session/app-memory reads and writes")
+    do_p.add_argument("--profile-name", default="", help="Named provider account profile from ProfileStore")
     do_p.add_argument("--takeover-policy", choices=["mouse_and_keyboard", "keyboard_only", "off"], default="mouse_and_keyboard")
     do_p.add_argument("--no-verify", action="store_true", help="Disable post-action CAP_DIFF effect verification")
     do_p.add_argument("--planner-cli", choices=["auto", "claude", "codex", "opencode", "agy", "off"], default=None)
@@ -838,8 +884,30 @@ def build_parser() -> argparse.ArgumentParser:
     ss_search = ss_sub.add_parser("search", help="BM25 search past session turns")
     ss_search.add_argument("query")
     ss_search.add_argument("--limit", type=int, default=8)
+    ss_sub.add_parser("resume", help="Show the latest session ID and compact handoff preview")
 
-    desk_p = sub.add_parser("desktop", help="Unified Seatbox/Seatbox Door 1 desktop overlay, offline demo & model setup")
+    mem_p = sub.add_parser("memory", help="Inspect, search, or export local App UI Memory facts")
+    mem_sub = mem_p.add_subparsers(dest="memory_cmd", required=True)
+    mem_list = mem_sub.add_parser("list", help="List saved facts for an app class")
+    mem_list.add_argument("--app", default="")
+    mem_search = mem_sub.add_parser("search", help="BM25 search saved UI facts")
+    mem_search.add_argument("query")
+    mem_search.add_argument("--app", default="")
+    mem_search.add_argument("--limit", type=int, default=12)
+    mem_exp = mem_sub.add_parser("export", help="Export readable Markdown snapshots (`memory.md`, `scratchpad.md`)")
+    mem_exp.add_argument("--out-dir", default="")
+
+    md_p = sub.add_parser("models", help="Manage SHA-256-verified local Apache-2.0 GGUF grounder packs")
+    md_sub = md_p.add_subparsers(dest="models_cmd", required=True)
+    md_sub.add_parser("list", help="List available grounder packs and install state")
+    md_inst = md_sub.add_parser("install", help="Download and SHA-256-verify a local grounder pack")
+    md_inst.add_argument("profile")
+    md_ver = md_sub.add_parser("verify", help="Verify SHA-256 integrity of an installed pack")
+    md_ver.add_argument("profile")
+    md_rm = md_sub.add_parser("remove", help="Archive/remove an installed grounder pack directory")
+    md_rm.add_argument("profile")
+
+    desk_p = sub.add_parser("desktop", help="Unified Seatbox desktop overlay, offline demo & model setup")
     desk_p.add_argument("--offline-demo", action="store_true", help="Run the zero-account verified offline draft exercise")
     desk_p.add_argument("--show-models", action="store_true", help="Print honest model-tier & connection options as JSON")
     desk_p.add_argument("--export-html", default="", help="Write the ui-craft unified desktop cockpit HTML preview to PATH")
@@ -968,6 +1036,50 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps([asdict(s) for s in store.list_sessions(limit=args.limit)], indent=2))
         elif args.sessions_cmd == "search":
             print(json.dumps([asdict(t) for t in store.search_turns(args.query, limit=args.limit)], indent=2))
+        elif args.sessions_cmd == "resume":
+            latest = store.latest_session()
+            if latest is None:
+                print(json.dumps({"ok": False, "error": "no_sessions"}, indent=2))
+            else:
+                print(json.dumps({
+                    "ok": True,
+                    "session": asdict(latest),
+                    "handoff": store.build_handoff_context(latest.session_id),
+                }, indent=2))
+    elif args.cmd == "memory":
+        import os
+        from dataclasses import asdict
+        from pathlib import Path
+        from .app_memory import AppMemoryStore
+
+        data_root = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "seatbox"
+        mem = AppMemoryStore(data_root / "app_memory.sqlite3")
+        if args.memory_cmd == "list":
+            facts = mem.query(app_class=args.app) if args.app else mem.search_bm25("", limit=50)
+            print(json.dumps([asdict(f) for f in facts], indent=2))
+        elif args.memory_cmd == "search":
+            facts = mem.search_bm25(args.query, app_class=args.app, limit=args.limit)
+            print(json.dumps([asdict(f) for f in facts], indent=2))
+        elif args.memory_cmd == "export":
+            out_dir = Path(args.out_dir) if args.out_dir else (data_root / "memory")
+            print(json.dumps(mem.export_markdown(out_dir), indent=2))
+    elif args.cmd == "models":
+        from .model_manager import install_pack, list_packs, remove_pack, verify_pack
+
+        if args.models_cmd == "list":
+            print(json.dumps({"packs": list_packs()}, indent=2))
+        elif args.models_cmd == "install":
+            res = install_pack(args.profile)
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                raise SystemExit(1)
+        elif args.models_cmd == "verify":
+            res = verify_pack(args.profile)
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                raise SystemExit(1)
+        elif args.models_cmd == "remove":
+            print(json.dumps(remove_pack(args.profile), indent=2))
     elif args.cmd == "desktop":
         from dataclasses import asdict
         from pathlib import Path

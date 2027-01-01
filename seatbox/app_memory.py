@@ -368,3 +368,70 @@ class AppMemoryStore:
             lines.append(line)
             used += len(line) + 1
         return "\n".join(lines) if len(lines) > 1 else ""
+
+    def export_markdown(
+        self,
+        out_dir: str | Path,
+        *,
+        app_class: str = "",
+        limit: int = 200,
+    ) -> dict[str, str]:
+        """Write readable redacted Markdown snapshots (`memory.md` and `scratchpad.md`).
+
+        SQLite FTS5 stays authoritative; these files exist so users can inspect saved UI hints.
+        """
+        target = Path(out_dir).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        with self._connect() as conn:
+            if app_class.strip():
+                rows = conn.execute(
+                    """
+                    SELECT id, app_class, origin, workspace, locale, kind, key, value, verified, expires_at
+                    FROM app_memory
+                    WHERE verified = 1 AND expires_at > ? AND app_class = ?
+                    ORDER BY app_class, kind, key
+                    LIMIT ?
+                    """,
+                    (now, app_class.strip().lower(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, app_class, origin, workspace, locale, kind, key, value, verified, expires_at
+                    FROM app_memory
+                    WHERE verified = 1 AND expires_at > ?
+                    ORDER BY app_class, kind, key
+                    LIMIT ?
+                    """,
+                    (now, max(1, int(limit))),
+                ).fetchall()
+
+        facts = [self._row_to_fact(r) for r in rows]
+        grouped: dict[str, list[AppMemoryFact]] = {}
+        for f in facts:
+            grouped.setdefault(f.app_class or "general", []).append(f)
+
+        mem_lines = ["# Seatbox App UI Memory", ""]
+        if not grouped:
+            mem_lines.append("_No active verified facts._")
+        for app_name, items in grouped.items():
+            mem_lines.append(f"## {app_name}")
+            mem_lines.append("")
+            for f in items:
+                val = redact_sensitive_text(f.value)
+                scope = f" ({f.origin})" if f.origin else ""
+                mem_lines.append(f"- **{f.kind}** `{f.key}`{scope}: {val}")
+            mem_lines.append("")
+
+        mem_path = target / "memory.md"
+        mem_path.write_text("\n".join(mem_lines).rstrip() + "\n", encoding="utf-8")
+        mem_path.chmod(0o600)
+
+        scratch_path = target / "scratchpad.md"
+        if not scratch_path.exists():
+            scratch_path.write_text("# Seatbox Scratchpad\n\n_No entries yet._\n", encoding="utf-8")
+            scratch_path.chmod(0o600)
+
+        return {"memory_md": str(mem_path), "scratchpad_md": str(scratch_path), "count": str(len(facts))}
+

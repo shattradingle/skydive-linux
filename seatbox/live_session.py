@@ -1883,6 +1883,10 @@ class LiveOmniSession:
         safety_guard: ActionSafetyGuard | None = None,
         region: tuple[int, int, int, int] | None = None,
         trace_fn: Callable[[dict[str, Any]], Any] | None = None,
+        session_store: Any | None = None,
+        session_id: str = "",
+        app_memory: Any | None = None,
+        ephemeral: bool = False,
     ) -> None:
         self.actor = actor
         self.config = config or LiveOmniConfig()
@@ -1897,6 +1901,12 @@ class LiveOmniSession:
         )
         self.region = region
         self.trace_fn = trace_fn
+        import os as _env_os
+
+        self.ephemeral: bool = bool(ephemeral) or _env_os.environ.get("SEATBOX_EPHEMERAL", "").strip() in ("1", "true", "yes")
+        self.session_store = None if self.ephemeral else session_store
+        self.session_id: str = str(session_id or "").strip()
+        self.app_memory = None if self.ephemeral else app_memory
         self.adapter: LiveProtocolAdapter = _build_adapter(self.config.protocol)
 
         self._secrets: tuple[str, ...] = self.config._secret_values()
@@ -3481,6 +3491,18 @@ class LiveOmniSession:
 
         elapsed_s = round(max(0.0, monotonic_s() - t_start), 4)
         ok = self._done and stop_reason == "done"
+        if self.session_store is not None and self.session_id:
+            with contextlib.suppress(Exception):
+                self.session_store.append_turn(
+                    self.session_id,
+                    role="assistant",
+                    provider=self.config.protocol,
+                    model=spec.model,
+                    goal=str(goal)[:200],
+                    text=self._summary or (error_msg if error_msg else stop_reason),
+                    receipt_status="ok" if ok else stop_reason,
+                    verified=bool(ok),
+                )
         self._trace(
             "live_done",
             ok=ok,

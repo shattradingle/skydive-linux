@@ -1,17 +1,51 @@
 """Lifecycle helper for local Vulkan llama-server GUI grounder (:11480)."""
 from __future__ import annotations
 
+import atexit
+import ctypes
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+_PR_SET_PDEATHSIG = 1
+_MANAGED_PROCS: list[subprocess.Popen[bytes]] = []
+
+
+def _linux_set_pdeathsig() -> None:
+    """Ask the kernel to terminate llama-server if the parent Seatbox process dies."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _cleanup_managed_procs() -> None:
+    for proc in list(_MANAGED_PROCS):
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    _MANAGED_PROCS.clear()
+
+
+atexit.register(_cleanup_managed_procs)
 
 def _default_models_dir() -> Path:
     override = os.environ.get("SEATBOX_MODELS_DIR", "").strip()
@@ -52,8 +86,8 @@ GROUNDER_PROFILES: dict[str, dict[str, Any]] = {
     },
     "dive-vision-0.8b": {
         "alias": "dive-vision:0.8b",
-        "model": str(_MODELS_DIR / "Dive-Vision-0.8B-Q4_K_M.gguf"),
-        "mmproj": str(_MODELS_DIR / "mmproj-Dive-Vision-0.8B-Q8_0.gguf"),
+        "model": str(_MODELS_DIR / "dive-vision-0.8b-Q4_K_M.gguf"),
+        "mmproj": str(_MODELS_DIR / "dive-vision-0.8b.mmproj-Q8_0.gguf"),
         "coord_scale": 1000.0,
         "image_max_tokens": 256,
         "crop_size": 384,
@@ -238,8 +272,17 @@ def resolve_grounder_paths(*, model_tier: str = "2b", profile: str = "") -> dict
     prof_name = str(profile or os.environ.get("SEATBOX_GROUNDER_PROFILE") or "").strip().lower()
     if prof_name in GROUNDER_PROFILES:
         spec = GROUNDER_PROFILES[prof_name]
-        model = os.environ.get("SEATBOX_GROUNDER_MODEL_PATH") or str(spec["model"])
-        mmproj = os.environ.get("SEATBOX_GROUNDER_MMPROJ_PATH") or str(spec["mmproj"])
+        model_default = Path(str(spec["model"]))
+        mmproj_default = Path(str(spec["mmproj"]))
+        # Also detect packs installed into $MODELS_DIR/<profile>/ by model_manager.py.
+        sub_model = _default_models_dir() / prof_name / model_default.name
+        sub_mmproj = _default_models_dir() / prof_name / mmproj_default.name
+        if not model_default.is_file() and sub_model.is_file():
+            model_default = sub_model
+        if not mmproj_default.is_file() and sub_mmproj.is_file():
+            mmproj_default = sub_mmproj
+        model = os.environ.get("SEATBOX_GROUNDER_MODEL_PATH") or str(model_default)
+        mmproj = os.environ.get("SEATBOX_GROUNDER_MMPROJ_PATH") or str(mmproj_default)
         return {"llama_bin": llama_bin, "model": model, "mmproj": mmproj, "tier": prof_name, "alias": str(spec["alias"])}
     tier = str(model_tier or os.environ.get("SEATBOX_GROUNDER_TIER", "2b")).strip().lower()
     default_model = DEFAULT_4B_MODEL_PATH if tier == "4b" else DEFAULT_MODEL_PATH
@@ -299,8 +342,9 @@ def ensure_grounder_running(
             cmd,
             stdout=log_f,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            preexec_fn=_linux_set_pdeathsig if sys.platform == "linux" else None,
         )
+    _MANAGED_PROCS.append(proc)
     pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
 
     deadline = time.monotonic() + wait_timeout_s
