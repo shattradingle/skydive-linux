@@ -1223,13 +1223,16 @@ class WarmProviderPool:
         rollover_every: int = 10,
         precompact_at: int = 7,
         client_factory: Callable[[str, bool], BaseWarmClient] | None = None,
+        session_store: Any | None = None,
     ) -> None:
         self.isolated = isolated
         self.rollover_every = max(3, int(rollover_every))
         self.precompact_at = max(2, min(self.rollover_every - 1, int(precompact_at)))
         self._client_factory = client_factory
+        self.session_store = session_store
         self._clients: dict[str, BaseWarmClient] = {}
         self._compaction: dict[str, _SessionCompactionState] = {}
+        self._session_last_provider: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     def _make_client(self, provider: str, executable: str | None = None) -> BaseWarmClient:
@@ -1307,6 +1310,8 @@ class WarmProviderPool:
         executable: str | None = None,
         on_delta: DeltaCallback | None = None,
         turn_summary_hint: str = "",
+        session_id: str | None = None,
+        goal_hint: str = "",
     ) -> WarmTurnResult:
         client = await self.get_client(provider, executable=executable)
         st = self._state(provider)
@@ -1314,8 +1319,29 @@ class WarmProviderPool:
         rollover_ms = 0.0
         compacted = False
         eff_req = req
+        sid = (session_id or "").strip()
 
-        if req.new_session:
+        # Cross-relaunch / cross-provider continuity handoff when SessionStore is attached.
+        if sid and self.session_store is not None:
+            prev_provider = self._session_last_provider.get(sid)
+            if prev_provider is None:
+                existing = self.session_store.get_session(sid)
+                prev_provider = existing.active_provider if existing is not None else ""
+            if prev_provider and prev_provider != provider:
+                handoff = self.session_store.build_handoff_context(sid)
+                if handoff:
+                    eff_req = WarmTurnRequest(
+                        prompt=f"{handoff}\n\n{eff_req.prompt}",
+                        system_prompt=eff_req.system_prompt,
+                        image_paths=list(eff_req.image_paths),
+                        model=eff_req.model,
+                        effort=eff_req.effort,
+                        new_session=True,
+                        codex_fast=eff_req.codex_fast,
+                        timeout_s=eff_req.timeout_s,
+                    )
+
+        if eff_req.new_session:
             st.turn_count = 0
             st.history_summaries.clear()
             st.watermark = 0
@@ -1337,17 +1363,17 @@ class WarmProviderPool:
             if delta_turns:
                 prefix_parts.append("[Recent delta turns]:\n" + "\n".join(delta_turns))
             rolled_prompt = (
-                "\n\n".join(prefix_parts) + "\n\n" + req.prompt if prefix_parts else req.prompt
+                "\n\n".join(prefix_parts) + "\n\n" + eff_req.prompt if prefix_parts else eff_req.prompt
             )
             eff_req = WarmTurnRequest(
                 prompt=rolled_prompt,
-                system_prompt=req.system_prompt,
-                image_paths=list(req.image_paths),
-                model=req.model,
-                effort=req.effort,
+                system_prompt=eff_req.system_prompt,
+                image_paths=list(eff_req.image_paths),
+                model=eff_req.model,
+                effort=eff_req.effort,
                 new_session=True,
-                codex_fast=req.codex_fast,
-                timeout_s=req.timeout_s,
+                codex_fast=eff_req.codex_fast,
+                timeout_s=eff_req.timeout_s,
             )
             st.turn_count = 0
             st.history_summaries.clear()
@@ -1363,6 +1389,20 @@ class WarmProviderPool:
         summary_entry = (turn_summary_hint or result.text[:180]).replace("\n", " ").strip()
         if summary_entry:
             st.history_summaries.append((st.turn_count, summary_entry[:220]))
+
+        if sid and self.session_store is not None:
+            self._session_last_provider[sid] = provider
+            with contextlib.suppress(Exception):
+                self.session_store.append_turn(
+                    sid,
+                    role="assistant",
+                    provider=provider,
+                    model=req.model,
+                    goal=goal_hint or req.prompt[:200],
+                    text=result.text,
+                    receipt_status="ok",
+                    verified=False,
+                )
 
         if st.turn_count == self.precompact_at:
             self._spawn_precompaction(provider, client, st, req)

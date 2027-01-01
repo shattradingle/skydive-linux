@@ -1,12 +1,29 @@
 """Opt-in local SQLite App UI Memory for verified shortcuts, stable selectors, and quirks (Task 5)."""
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from .privacy_mask import redact_sensitive_text
+
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+
+
+def _build_fts_query(raw: str) -> str:
+    """Turn arbitrary user text into a safe FTS5 prefix OR query (never raises syntax errors)."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for tok in _FTS_TOKEN_RE.findall(str(raw or "").lower()):
+        if tok in seen or tok in ("and", "or", "not", "near"):
+            continue
+        seen.add(tok)
+        terms.append(f'"{tok}"*')
+        if len(terms) >= 12:
+            break
+    return " OR ".join(terms)
 
 
 @dataclass(frozen=True)
@@ -24,11 +41,12 @@ class AppMemoryFact:
 
 
 class AppMemoryStore:
-    """Local SQLite store for verified app UI hints with TTL expiry, deletion, and <250-token rendering."""
+    """Local SQLite store for verified app UI hints with FTS5/BM25 recall, TTL expiry, and <250-token rendering."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = False
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -53,6 +71,57 @@ class AppMemoryStore:
                 )
                 """
             )
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS app_memory_fts USING fts5(
+                        app_class,
+                        kind,
+                        key,
+                        value,
+                        content='app_memory',
+                        content_rowid='id',
+                        tokenize='porter unicode61'
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS app_memory_ai AFTER INSERT ON app_memory BEGIN
+                        INSERT INTO app_memory_fts(rowid, app_class, kind, key, value)
+                        VALUES (new.id, new.app_class, new.kind, new.key, new.value);
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS app_memory_ad AFTER DELETE ON app_memory BEGIN
+                        INSERT INTO app_memory_fts(app_memory_fts, rowid, app_class, kind, key, value)
+                        VALUES ('delete', old.id, old.app_class, old.kind, old.key, old.value);
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS app_memory_au AFTER UPDATE ON app_memory BEGIN
+                        INSERT INTO app_memory_fts(app_memory_fts, rowid, app_class, kind, key, value)
+                        VALUES ('delete', old.id, old.app_class, old.kind, old.key, old.value);
+                        INSERT INTO app_memory_fts(rowid, app_class, kind, key, value)
+                        VALUES (new.id, new.app_class, new.kind, new.key, new.value);
+                    END
+                    """
+                )
+                # Backfill rows from pre-FTS5 databases once if index lags table count.
+                n_tbl = conn.execute("SELECT COUNT(*) FROM app_memory").fetchone()[0]
+                n_fts = conn.execute("SELECT COUNT(*) FROM app_memory_fts").fetchone()[0]
+                if n_tbl != n_fts:
+                    conn.execute("INSERT INTO app_memory_fts(app_memory_fts) VALUES('rebuild')")
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
+
+    def has_fts5(self) -> bool:
+        return self._fts_enabled
 
     def put_verified(
         self,
@@ -148,6 +217,121 @@ class AppMemoryStore:
             cur = conn.execute("DELETE FROM app_memory WHERE expires_at <= ?", (t_now,))
             return int(cur.rowcount or 0)
 
+    def search_bm25(
+        self,
+        query: str,
+        *,
+        app_class: str = "",
+        origin: str = "",
+        workspace: str = "",
+        locale: str = "",
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[AppMemoryFact]:
+        """Rank verified non-expired UI hints using SQLite FTS5 BM25 (with safe LIKE fallback)."""
+        t_now = time.time() if now is None else float(now)
+        lim = max(1, min(100, int(limit)))
+        clean_app = str(app_class or "").strip().lower()
+        clean_origin = str(origin or "").strip().lower()
+        clean_ws = str(workspace or "").strip()
+        clean_loc = str(locale or "").strip().lower()
+
+        fts_q = _build_fts_query(query)
+        if not fts_q:
+            if clean_app:
+                return self.query(app_class=clean_app, origin=clean_origin, workspace=clean_ws, locale=clean_loc, now=t_now)[:lim]
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, app_class, origin, workspace, locale, kind, key, value, verified, expires_at
+                    FROM app_memory
+                    WHERE verified = 1 AND expires_at > ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (t_now, lim),
+                ).fetchall()
+            return [self._row_to_fact(r) for r in rows]
+
+        params: list[object] = [fts_q, t_now]
+        where_extra = ""
+        if clean_app:
+            where_extra += " AND m.app_class = ?"
+            params.append(clean_app)
+        if clean_origin:
+            where_extra += " AND (m.origin = '' OR m.origin = ?)"
+            params.append(clean_origin)
+        if clean_ws:
+            where_extra += " AND (m.workspace = '' OR m.workspace = ?)"
+            params.append(clean_ws)
+        if clean_loc:
+            where_extra += " AND (m.locale = '' OR m.locale = ?)"
+            params.append(clean_loc)
+        params.append(lim)
+
+        rows = []
+        if self._fts_enabled:
+            try:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        f"""
+                        SELECT m.id, m.app_class, m.origin, m.workspace, m.locale, m.kind, m.key, m.value, m.verified, m.expires_at
+                        FROM app_memory_fts f
+                        JOIN app_memory m ON m.id = f.rowid
+                        WHERE app_memory_fts MATCH ? AND m.verified = 1 AND m.expires_at > ?{where_extra}
+                        ORDER BY bm25(app_memory_fts), m.id DESC
+                        LIMIT ?
+                        """,
+                        params,
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+
+        if not rows:
+            # Fallback substring search when FTS5 is absent or query produced no stemmed hits.
+            toks = [t for t in _FTS_TOKEN_RE.findall(str(query or "").lower())][:6]
+            if not toks:
+                return []
+            like_clauses = " OR ".join(
+                ["(lower(key) LIKE ? OR lower(value) LIKE ? OR lower(app_class) LIKE ?)"] * len(toks)
+            )
+            like_params: list[object] = [t_now]
+            for t in toks:
+                pat = f"%{t}%"
+                like_params.extend([pat, pat, pat])
+            fb_extra = ""
+            if clean_app:
+                fb_extra += " AND app_class = ?"
+                like_params.append(clean_app)
+            like_params.append(lim)
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT id, app_class, origin, workspace, locale, kind, key, value, verified, expires_at
+                    FROM app_memory
+                    WHERE verified = 1 AND expires_at > ? AND ({like_clauses}){fb_extra}
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    like_params,
+                ).fetchall()
+        return [self._row_to_fact(r) for r in rows]
+
+    @staticmethod
+    def _row_to_fact(r: tuple) -> AppMemoryFact:
+        return AppMemoryFact(
+            fact_id=int(r[0]),
+            app_class=str(r[1]),
+            origin=str(r[2]),
+            workspace=str(r[3]),
+            locale=str(r[4]),
+            kind=str(r[5]),
+            key=str(r[6]),
+            value=str(r[7]),
+            verified=bool(r[8]),
+            expires_at=float(r[9]),
+        )
+
     def render_memory_block(
         self,
         *,
@@ -155,10 +339,23 @@ class AppMemoryStore:
         origin: str = "",
         workspace: str = "",
         locale: str = "",
+        query: str = "",
         max_tokens: int = 250,
     ) -> str:
         """Render optional `[App UI Memory]` hint block strictly bounded under `max_tokens` (~4 chars/token)."""
-        facts = self.query(app_class=app_class, origin=origin, workspace=workspace, locale=locale)
+        if query.strip():
+            facts = self.search_bm25(
+                query,
+                app_class=app_class,
+                origin=origin,
+                workspace=workspace,
+                locale=locale,
+                limit=16,
+            )
+            if not facts and app_class.strip():
+                facts = self.query(app_class=app_class, origin=origin, workspace=workspace, locale=locale)
+        else:
+            facts = self.query(app_class=app_class, origin=origin, workspace=workspace, locale=locale)
         if not facts:
             return ""
         max_chars = max(64, int(max_tokens) * 4)
