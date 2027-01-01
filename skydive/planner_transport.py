@@ -146,6 +146,112 @@ def _gemini_to_openai_response(model: str, data: dict[str, Any]) -> dict[str, An
     }
 
 
+def _is_anthropic_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == "api.anthropic.com" or parsed.path.lower().endswith("/messages")
+
+
+def _openai_to_anthropic_request(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Translate an OpenAI chat-completions payload into Anthropic Messages API shape."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme or "https"
+    netloc = parsed.netloc or "api.anthropic.com"
+    native_url = f"{scheme}://{netloc}/v1/messages"
+
+    native_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+    }
+    for k, v in (headers or {}).items():
+        kl = k.lower()
+        if kl == "authorization":
+            tok = str(v).strip()
+            if tok.lower().startswith("bearer "):
+                tok = tok[7:].strip()
+            if tok:
+                native_headers["x-api-key"] = tok
+        elif kl != "content-type":
+            native_headers[k] = v
+
+    system_blocks: list[str] = []
+    messages: list[dict[str, Any]] = []
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").lower()
+        raw_content = msg.get("content")
+        blocks: list[dict[str, Any]] = []
+        if isinstance(raw_content, str):
+            if raw_content:
+                blocks.append({"type": "text", "text": raw_content})
+        elif isinstance(raw_content, list):
+            for item in raw_content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text" and item.get("text"):
+                    blocks.append({"type": "text", "text": str(item["text"])})
+                elif item.get("type") == "image_url":
+                    uri = str((item.get("image_url") or {}).get("url") or "")
+                    m = _DATA_URI_RE.match(uri)
+                    if m:
+                        blocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)},
+                        })
+        if not blocks:
+            continue
+        if role == "system":
+            system_blocks.extend(b["text"] for b in blocks if b["type"] == "text")
+        else:
+            a_role = "assistant" if role == "assistant" else "user"
+            if messages and messages[-1]["role"] == a_role:
+                messages[-1]["content"].extend(blocks)
+            else:
+                messages.append({"role": a_role, "content": blocks})
+
+    eff = str(payload.get("reasoning_effort") or "").strip().lower()
+    raw_max = payload.get("max_tokens")
+    max_tokens = int(raw_max) if raw_max is not None else (512 if eff in ("none", "minimal", "low") else 1024)
+    if eff in ("none", "minimal"):
+        max_tokens = min(max_tokens, 512)
+
+    native_payload: dict[str, Any] = {
+        "model": str(payload.get("model") or ""),
+        "max_tokens": max(64, max_tokens),
+        "messages": messages,
+    }
+    if system_blocks:
+        native_payload["system"] = "\n\n".join(system_blocks)
+    if payload.get("temperature") is not None:
+        native_payload["temperature"] = float(payload["temperature"])
+    return native_url, native_headers, native_payload
+
+
+def _anthropic_to_openai_response(model: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Convert an Anthropic Messages response into OpenAI chat-completions shape."""
+    texts = [
+        str(b.get("text") or "")
+        for b in (data.get("content") or [])
+        if isinstance(b, dict) and b.get("type") == "text"
+    ]
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    in_tok = int(usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    return {
+        "model": str(data.get("model") or model),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(texts)}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": in_tok, "completion_tokens": out_tok, "total_tokens": in_tok + out_tok},
+    }
+
+
 def pooled_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         trust_env=False, timeout=httpx.Timeout(45, connect=4),
@@ -238,6 +344,18 @@ class VisionTransport:
                         except (ValueError, json.JSONDecodeError) as exc:
                             raise ValueError("invalid_json_response") from exc
                         data = _gemini_to_openai_response(str(payload.get("model") or ""), raw_g)
+                elif _is_anthropic_url(url):
+                    a_url, a_headers, a_payload = _openai_to_anthropic_request(url, headers, payload)
+                    resp = await http.post(a_url, headers=a_headers, json=a_payload, timeout=self.timeout_s)
+                    stats["transport"] = "anthropic_native"
+                    if resp.is_error:
+                        data = {}
+                    else:
+                        try:
+                            raw_a = resp.json()
+                        except (ValueError, json.JSONDecodeError) as exc:
+                            raise ValueError("invalid_json_response") from exc
+                        data = _anthropic_to_openai_response(str(payload.get("model") or ""), raw_a)
                 elif self.stream:
                     async with http.stream("POST", url, headers=headers, json={**payload, "stream": True},
                                            timeout=self.timeout_s) as resp:

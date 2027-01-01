@@ -820,6 +820,25 @@ def build_parser() -> argparse.ArgumentParser:
     bc_p.add_argument("--providers", default="codex,agy,opencode", help="Comma-separated BYOS providers to probe/bench")
     bc_p.add_argument("--live", action="store_true", help="Run live warm Turn 1 + Turn 2 latency measurements against installed CLIs")
 
+    pv_p = sub.add_parser("providers", help="Inspect supported CLIs, API presets, named accounts, and live /models")
+    pv_sub = pv_p.add_subparsers(dest="providers_cmd", required=True)
+    pv_sub.add_parser("list", help="List detected CLIs, API presets, and saved profiles")
+    pv_models = pv_sub.add_parser("models", help="Refresh chat models from an OpenAI-compatible base URL")
+    pv_models.add_argument("base_url")
+    pv_models.add_argument("--api-key-env", default="")
+
+    vc_p = sub.add_parser("voice", help="Check local voice capabilities (faster-whisper, HTTP Whisper, TTS)")
+    vc_sub = vc_p.add_subparsers(dest="voice_cmd", required=True)
+    vc_sub.add_parser("status", help="Show local STT, capture, and TTS readiness")
+
+    ss_p = sub.add_parser("sessions", help="List or search saved persistent Skydive sessions")
+    ss_sub = ss_p.add_subparsers(dest="sessions_cmd", required=True)
+    ss_list = ss_sub.add_parser("list", help="List recent sessions")
+    ss_list.add_argument("--limit", type=int, default=20)
+    ss_search = ss_sub.add_parser("search", help="BM25 search past session turns")
+    ss_search.add_argument("query")
+    ss_search.add_argument("--limit", type=int, default=8)
+
     desk_p = sub.add_parser("desktop", help="Unified Seatbox/Skydive Door 1 desktop overlay, offline demo & model setup")
     desk_p.add_argument("--offline-demo", action="store_true", help="Run the zero-account verified offline draft exercise")
     desk_p.add_argument("--show-models", action="store_true", help="Print honest model-tier & connection options as JSON")
@@ -919,6 +938,36 @@ def main(argv: list[str] | None = None) -> None:
             print(HYPR_BINDS_SNIPPET.rstrip())
     elif args.cmd == "bench-compare":
         asyncio.run(cmd_bench_compare(args))
+    elif args.cmd == "providers":
+        import os
+        from dataclasses import asdict
+        from .provider_profiles import ProfileStore, detect_available_providers, fetch_openai_compatible_models
+
+        if args.providers_cmd == "list":
+            print(json.dumps({
+                "providers": detect_available_providers(),
+                "profiles": [asdict(p) for p in ProfileStore().load().values()],
+            }, indent=2))
+        elif args.providers_cmd == "models":
+            key = os.environ.get(args.api_key_env, "") if args.api_key_env else ""
+            res = fetch_openai_compatible_models(args.base_url, api_key=key)
+            print(json.dumps(res, indent=2))
+            if not res.get("ok"):
+                raise SystemExit(1)
+    elif args.cmd == "voice":
+        from .voice_engine import probe_voice_capabilities
+
+        if args.voice_cmd == "status":
+            print(json.dumps(probe_voice_capabilities(), indent=2))
+    elif args.cmd == "sessions":
+        from dataclasses import asdict
+        from .session_store import SessionStore
+
+        store = SessionStore()
+        if args.sessions_cmd == "list":
+            print(json.dumps([asdict(s) for s in store.list_sessions(limit=args.limit)], indent=2))
+        elif args.sessions_cmd == "search":
+            print(json.dumps([asdict(t) for t in store.search_turns(args.query, limit=args.limit)], indent=2))
     elif args.cmd == "desktop":
         from dataclasses import asdict
         from pathlib import Path

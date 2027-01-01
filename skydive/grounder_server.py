@@ -1,7 +1,9 @@
 """Lifecycle helper for local Vulkan llama-server GUI grounder (:11480)."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -20,6 +22,88 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11480
 DEFAULT_ALIAS = "qwen3-vl:2b-instruct"
 DEFAULT_IDLE_TTL_S = 300.0
+
+# Model-agnostic grounder profiles so open Apache-2.0 sub-1B/2B/4B GGUFs swap in cleanly.
+GROUNDER_PROFILES: dict[str, dict[str, Any]] = {
+    "qwen3vl-2b": {
+        "alias": "qwen3-vl:2b-instruct",
+        "model": DEFAULT_MODEL_PATH,
+        "mmproj": DEFAULT_MMPROJ_PATH,
+        "coord_scale": 1000.0,
+        "image_max_tokens": 512,
+        "crop_size": 0,
+    },
+    "qwen3vl-4b": {
+        "alias": "qwen3-vl:4b-instruct",
+        "model": DEFAULT_4B_MODEL_PATH,
+        "mmproj": DEFAULT_4B_MMPROJ_PATH,
+        "coord_scale": 1000.0,
+        "image_max_tokens": 512,
+        "crop_size": 0,
+    },
+    "dive-vision-0.8b": {
+        "alias": "dive-vision:0.8b",
+        "model": "/data/models/skydive/Dive-Vision-0.8B-Q4_K_M.gguf",
+        "mmproj": "/data/models/skydive/mmproj-Dive-Vision-0.8B-Q8_0.gguf",
+        "coord_scale": 1000.0,
+        "image_max_tokens": 256,
+        "crop_size": 384,
+        "license": "Apache-2.0",
+    },
+    "showui-2b": {
+        "alias": "showui:2b",
+        "model": "/data/models/skydive/ShowUI-2B-Q4_K_M.gguf",
+        "mmproj": "/data/models/skydive/mmproj-ShowUI-2B-Q8_0.gguf",
+        "coord_scale": 1.0,
+        "image_max_tokens": 512,
+        "crop_size": 0,
+        "license": "Apache-2.0",
+    },
+}
+
+_PAIR_RE = re.compile(r"\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]|\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)")
+
+
+def parse_grounder_point(raw_text: str, *, profile: str = "qwen3vl-2b") -> tuple[float, float] | None:
+    """Parse a grounder response into normalized `[0, 1]` `(x, y)` coordinates."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    spec = GROUNDER_PROFILES.get(str(profile or "").strip().lower(), GROUNDER_PROFILES["qwen3vl-2b"])
+    default_scale = float(spec.get("coord_scale") or 1000.0)
+
+    x: float | None = None
+    y: float | None = None
+    start = txt.find("{")
+    end = txt.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(txt[start : end + 1])
+            if isinstance(obj, dict):
+                if obj.get("found") is False:
+                    return None
+                pt = obj.get("point")
+                if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                    x, y = float(pt[0]), float(pt[1])
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    if x is None or y is None:
+        m = _PAIR_RE.search(txt)
+        if not m:
+            return None
+        gx = m.group(1) if m.group(1) is not None else m.group(3)
+        gy = m.group(2) if m.group(2) is not None else m.group(4)
+        x, y = float(gx), float(gy)
+
+    if max(abs(x), abs(y)) <= 1.05:
+        nx, ny = x, y
+    else:
+        scale = default_scale if default_scale > 1.5 else 1000.0
+        nx, ny = x / scale, y / scale
+    if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+        return None
+    return (round(nx, 5), round(ny, 5))
 
 COORDINATE_GBNF_GRAMMAR = r"""
 root   ::= "{" ws "\"found\"" ws ":" ws bool ws ("," ws "\"point\"" ws ":" ws "[" ws num ws "," ws num ws "]")? ws "}"
@@ -138,16 +222,23 @@ def grounder_health(url: str = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}", timeout_
         return {"ok": False, "url": base, "error": str(exc)}
 
 
-def resolve_grounder_paths(*, model_tier: str = "2b") -> dict[str, str]:
+def resolve_grounder_paths(*, model_tier: str = "2b", profile: str = "") -> dict[str, str]:
     llama_bin = os.environ.get("SKYDIVE_LLAMA_SERVER") or (
         DEFAULT_LLAMA_BIN if Path(DEFAULT_LLAMA_BIN).is_file() else (shutil.which("llama-server") or "")
     )
+    prof_name = str(profile or os.environ.get("SKYDIVE_GROUNDER_PROFILE") or "").strip().lower()
+    if prof_name in GROUNDER_PROFILES:
+        spec = GROUNDER_PROFILES[prof_name]
+        model = os.environ.get("SKYDIVE_GROUNDER_MODEL_PATH") or str(spec["model"])
+        mmproj = os.environ.get("SKYDIVE_GROUNDER_MMPROJ_PATH") or str(spec["mmproj"])
+        return {"llama_bin": llama_bin, "model": model, "mmproj": mmproj, "tier": prof_name, "alias": str(spec["alias"])}
     tier = str(model_tier or os.environ.get("SKYDIVE_GROUNDER_TIER", "2b")).strip().lower()
     default_model = DEFAULT_4B_MODEL_PATH if tier == "4b" else DEFAULT_MODEL_PATH
     default_mmproj = DEFAULT_4B_MMPROJ_PATH if tier == "4b" else DEFAULT_MMPROJ_PATH
     model = os.environ.get("SKYDIVE_GROUNDER_MODEL_PATH") or default_model
     mmproj = os.environ.get("SKYDIVE_GROUNDER_MMPROJ_PATH") or default_mmproj
-    return {"llama_bin": llama_bin, "model": model, "mmproj": mmproj, "tier": tier}
+    alias = "qwen3-vl:4b-instruct" if tier == "4b" else DEFAULT_ALIAS
+    return {"llama_bin": llama_bin, "model": model, "mmproj": mmproj, "tier": tier, "alias": alias}
 
 
 def ensure_grounder_running(

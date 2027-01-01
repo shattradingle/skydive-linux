@@ -38,6 +38,7 @@ tracking-cv2 = ["opencv-python-headless", "numpy"]
 bench = ["pillow"]
 browser = ["playwright"]
 live = ["websockets>=14"]
+voice = ["faster-whisper>=1.1"]
 all = ["numpy", "opencv-python-headless", "pillow", "playwright", "websockets>=14"]
 
 [tool.ruff]
