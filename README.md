@@ -5,7 +5,7 @@
 
 Low-latency Wayland/wlroots computer-use engine, isolated multi-seat runtime, and stdio MCP server built on a persistent C99 capture and input daemon (`seatbox_wl`).
 
-![seatbox architecture, measured latencies, and live capture proof](docs/media/skydive-architecture-benchmarks.png)
+![seatbox architecture, measured latencies, and live capture proof](docs/media/seatbox-architecture-benchmarks.png)
 
 ## What It Does
 
