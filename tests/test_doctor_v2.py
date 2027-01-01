@@ -89,7 +89,7 @@ def test_pyproject_extras_and_clean_venv_wheel_and_editable_install(tmp_path):
         whl_name = build_meta.build_wheel(str(wheel_dir))
     finally:
         os.chdir(orig_cwd)
-    assert whl_name.startswith("seatbox_linux-") and whl_name.endswith(".whl")
+    assert whl_name.startswith("seatbox-") and whl_name.endswith(".whl")
     assert (wheel_dir / whl_name).is_file()
 
     # 2. Editable install in a truly clean isolated venv (no --system-site-packages)

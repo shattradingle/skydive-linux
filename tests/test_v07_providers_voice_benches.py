@@ -132,7 +132,7 @@ def test_voice_engine_instant_multilingual_and_echo_gate():
 def test_grounder_profiles_and_benchmark_helpers(tmp_path: Path):
     prof = resolve_grounder_paths(profile="dive-vision-0.8b")
     assert prof["tier"] == "dive-vision-0.8b"
-    assert "Dive-Vision-0.8B" in prof["model"]
+    assert "dive-vision-0.8b" in prof["model"]
 
     assert parse_grounder_point('{"found": true, "point": [500, 250]}', profile="qwen3vl-2b") == (0.5, 0.25)
     assert parse_grounder_point('{"found": false}', profile="qwen3vl-2b") is None
