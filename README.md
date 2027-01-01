@@ -1,130 +1,143 @@
 # skydive-linux
 
-[![CI](https://github.com/shattradingle/skydive-linux/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/shattradingle/skydive-linux/actions/workflows/ci.yml)
+[![CI](https://github.com/zerofd/seatbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zerofd/seatbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Low-latency Wayland/wlroots computer-use engine, semantic action router, and stdio MCP server built on a persistent C99 capture/input daemon (`skydive_wl`).
+Low-latency Wayland/wlroots computer-use engine, isolated multi-seat runtime, and stdio MCP server built on a persistent C99 capture and input daemon (`skydive_wl`).
 
 ![skydive-linux architecture, measured latencies, and live capture proof](docs/media/skydive-architecture-benchmarks.png)
 
+## What It Does
+
+- Captures frames and injects pointer/keyboard input through one persistent C99 daemon (`native/skydive_wl.c`) over `zwlr_screencopy_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1`.
+- Routes desktop actions down a semantic-first ladder: IPC / terminal, Chromium CDP DOM, AT-SPI2 accessibility, template tracking / local OCR / local VLM pointing, and parameterized zero-VLM procedures.
+- Spawns isolated headless Sway seats (`skydive_seat_create`) with private D-Bus/AT-SPI2 registries and clipboards so agents don't hijack your mouse or focus.
+- Runs full-duplex live audio/video sessions (`live-gemini`, `live-openai`) and local 60-FPS controllers for timed or moving interfaces.
+- Supports warm CLI providers (`codex`, `claude`, `agy`, `opencode`, plus CLI/API presets for `cursor`, `grok`, `kiro`, `pi`, Ollama, LM Studio, Groq, OpenRouter, OpenAI, Anthropic, Gemini), OS keyring storage via `secret-tool`, persistent SQLite sessions, FTS5/BM25 app UI memory, and optional built-in `faster-whisper` voice (`skydive[voice]`).
+
 ## Quick Start
 
-Requires Linux, Python 3.11+, and a wlroots compositor exposing `zwlr_screencopy_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1` (e.g., Hyprland or private headless Sway).
+Requires Linux, Python 3.11+, and a wlroots compositor (Hyprland, Sway, or private headless Sway).
 
-### 1. Build the C99 Wayland daemon and install
+### One-command install
 
 ```bash
-# Debian / Ubuntu build dependencies
-sudo apt-get install gcc make pkg-config libwayland-dev wayland-protocols \
-  libwayland-bin libxkbcommon-dev libturbojpeg0-dev
-
-# Build native/skydive_wl (-O3 -Wall -Wextra -Werror)
-make -C native -j4 all
-
-# Install Python package + optional browser/tracking extras
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e '.[all]'
+./scripts/install-linux.sh           # add --voice for local faster-whisper, --hyprland-bind for hotkeys
 skydive doctor --json
 ```
 
-If running an installed wheel outside the checkout, put `native/skydive_wl` on `PATH` or set `SKYDIVE_WL_BIN=/path/to/skydive_wl`. For isolated headless Sway seats, install `sway`, `dbus`, and `wl-clipboard`. For AT-SPI2 bindings via distro packages (`python3-gi`, `gir1.2-atspi-2.0`), create the venv with `--system-site-packages`.
-
-### 2. CLI overview (`skydive --help`)
-
-```text
-usage: skydive [-h] {bench,cap,ax,run,doctor,mcp,win,proc,serve} ...
-
-Wayland/wlroots computer-use engine and MCP server
-
-positional arguments:
-  {bench,cap,ax,run,doctor,mcp,win,proc,serve}
-    bench               Benchmark native Wayland capture, TurboJPEG, HyprIPC,
-                        and streaming parser
-    cap                 Capture one JPEG frame
-    ax                  Dump compact AT-SPI2 accessibility tree
-    run                 Run real-time streaming CUA loop for a goal
-    doctor              Check Wayland capture/input, Hyprland IPC, clipboard,
-                        and optional deps
-    mcp                 Run stdio MCP server
-    win                 Window-scoped capture, fit, and guarded actions
-                        (Hyprland)
-    proc                List or replay saved 0-VLM parameterized procedures
-    serve               Run local HTTP + WebSocket Skydive daemon (127.0.0.1)
-
-options:
-  -h, --help            show this help message and exit
-```
-
-### 3. Capture a frame or start the MCP server
+### Manual install
 
 ```bash
-skydive cap capture.jpg
-skydive mcp
+# Debian / Ubuntu build deps
+sudo apt-get install gcc make pkg-config libwayland-dev wayland-protocols \
+  libwayland-bin libxkbcommon-dev libturbojpeg0-dev
+
+make -C native -j4 all
+python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+python -m pip install -e '.[all]'   # or '.[all,voice]' for local faster-whisper
+skydive doctor --json
+```
+
+If running a wheel outside the checkout, put `native/skydive_wl` on `PATH` or set `SKYDIVE_WL_BIN=/path/to/skydive_wl`.
+
+### Common commands
+
+```bash
+skydive cap capture.jpg              # single frame
+skydive mcp                          # stdio MCP server (22 tools)
+skydive serve --port 8799            # local HTTP + WebSocket daemon
+skydive do "open calculator"         # local grammar or split-brain planner
+skydive bar                          # floating Wayland command + steering bar
+skydive pip wayland-2                # PiP viewer for an isolated Sway seat
+skydive desktop --offline-demo       # zero-account offline draft exercise
+skydive providers list               # detected CLIs, API presets, saved profiles
+skydive voice status                 # local STT / capture / TTS status
+skydive sessions list                # saved persistent sessions
+skydive connect claude               # register MCP server in host config
 ```
 
 ## Architecture
 
-Skydive splits desktop control into four layers so routine UI mutations avoid unnecessary full-screen VLM round-trips while keeping every input fenced and verifiable:
+1. **Control plane (`skydive/mcp_server.py`, `skydive/server.py`, `skydive/cli.py`)** - 22 stdio MCP tools, HTTP/WS server, monotonic `observation_id` fences, `InputGuard` takeover detection, and baton pauses for `login`, `2fa`, `captcha`, `kyc`, and `approval`.
+2. **Semantic router (`skydive/router.py`, `skydive/adapters/`)** - IPC/terminal, Chromium CDP, AT-SPI2, visual tracking, local OCR, VLM pointing, and zero-VLM procedure replay.
+3. **Persistent C99 daemon (`native/skydive_wl.c`)** - Reused `memfd_create`/`wl_shm_pool` buffers, all 8 `wl_output` transforms, HiDPI scaling, SWAR downscaling, 64-bit `CAP_DIFF` dirty-rect scanning, `memcmp`-guarded TurboJPEG cache reuse, and an EOF/signal watchdog (`release_all_inputs`) so crashes don't leave stuck keys.
+4. **Isolated seats (`skydive/seat.py`, `skydive/hub.py`)** - Per-seat headless Sway compositors with private D-Bus/AT-SPI2 and clipboards under memory and concurrency caps.
+5. **Memory, sessions, providers, voice (`skydive/app_memory.py`, `skydive/session_store.py`, `skydive/warm_providers.py`, `skydive/provider_profiles.py`, `skydive/voice_engine.py`)** - SQLite FTS5/BM25 UI memory (verified-only, TTL, secret-scrubbed), restart/provider-switch session handoff, Linux `secret-tool` keyring storage, and optional local STT/TTS.
 
-1. **Control Plane (`skydive/mcp_server.py`, `skydive/server.py`, `skydive/cli.py`)** — Exposes 19 stdio MCP tools, a local HTTP/WebSocket daemon, and a CLI backed by monotonic `observation_id` / frame generation fences, human-takeover `InputGuard`, and human-in-the-loop baton pauses (`login`, `2fa`, `captcha`, `kyc`, `approval`).
-2. **Semantic-First ActionRouter (`skydive/router.py`, `skydive/adapters/`)** — Routes actions down an ordered ladder: direct IPC / terminal fast path -> Chromium CDP DOM -> AT-SPI2 `EditableText`/`Action`/`Selection`/`Value` -> visual template tracking / local Tesseract OCR / VLM pointing, plus secret-free parameterized procedure replay (`skydive/procedures.py`).
-3. **Persistent C99 Wayland Daemon (`native/skydive_wl.c`)** — Keeps one Wayland connection and one reused `memfd_create`/`wl_shm_pool` buffer alive across frames; handles all 8 `wl_output` transforms and `zxdg_output_v1` HiDPI scaling; implements branchless SWAR 3:2 / 2:1 downscaling, alignment-safe 64-bit `CAP_DIFF` dirty-rect scanning, `memcmp`-guarded TurboJPEG cache reuse, in-band cursor crosshair compositing, and an EOF/signal watchdog (`release_all_inputs`) so crashes never leave stuck keys or buttons.
-4. **Isolated Headless Sway Seats (`skydive/seat.py`, `skydive/hub.py`)** — Spawns per-seat headless Sway compositors with private D-Bus/AT-SPI2 registries and clipboards under memory and concurrency caps, isolating unattended automation from the host desktop.
-
-See [docs/CONTRACT_V3.md](docs/CONTRACT_V3.md) for the full 19-tool MCP schema, HTTP/WS routes, and receipt contract, and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for operator diagnostics.
+Full API schema and receipt contract: [docs/CONTRACT_V3.md](docs/CONTRACT_V3.md). Troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Benchmarks
 
-**Test hardware & environment:** AMD Ryzen 5 5600 (6C/12T), AMD RX 6600 (Vulkan RADV for local VLM tests), Linux, private headless Sway (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`) at `1920x1080@165Hz` and `1280x720@165Hz` (and default `1920x1080@60Hz` for refresh-pacing comparison).
+### Native Wayland I/O
 
-**Reproduce locally:**
+Measured on AMD Ryzen 5 5600, RX 6600 (Vulkan RADV for local VLM tests), headless Sway (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`).
 
 ```bash
-# Native capture & diff latency inside a private 165 Hz headless Sway session
 python3 bench_latency.py -n 100 --diff --json
-
-# End-to-end click -> compositor redraw -> verified next frame (1280x720@165Hz)
 python3 bench_click.py -n 50 --refresh 165 --seed 45
-
-# Desktop task replay harness (24 real Linux tasks across Terminal/SQLite, Chromium, GTK4, LibreOffice)
 python3 bench_rl_scorecard.py --capture-on-step --json-out replay.json
+python3 bench_models.py --providers codex,claude,agy,opencode --md docs/MODELS.md
+python3 bench_screenspot.py --dataset screenspot.jsonl --profile qwen3vl-2b
 ```
 
 | Workload | Scope & Config | Samples | p50 | p95 | Notes |
-|---|---|---:|---:|---:|---|
-| Stationary TurboJPEG cache reuse | `memcmp`-verified repeat frame (`bench_click.py`) | 30 | **0.33 ms** | 1.00 ms | Reuses cached JPEG bytes on static pixels |
-| `skydive_snapshot` (MCP) | `1920x1080` -> `1280x720` SWAR 3:2 + TurboJPEG, 165 Hz Sway | 100 | **6.01 ms** | 7.80 ms | Paced by 165 Hz compositor cadence (~6.06 ms/frame) |
-| `CAP_DIFF` (static scene) | 64-bit dirty-rect scan + hash check, 165 Hz Sway | 100 | **6.02 ms** | 7.83 ms | `100/100` unchanged frames, `0` JPEG bytes emitted |
-| `CAP` (`cap_full`, 60 Hz Sway) | `1920x1080` -> `1280x720` q75, default 60 Hz Sway | 100 | **16.24 ms** | 22.80 ms | Paced by 60 Hz frame interval (~16.67 ms/frame) |
-| Click -> verified next frame | Move + click + settle + RGB target detect, `1280x720@165Hz` | 50 | **12.45 ms** | 13.28 ms | Includes 2.49 ms p50 target detection (~2 compositor frames) |
+| --- | --- | ---: | ---: | ---: | --- |
+| Stationary JPEG cache reuse | `memcmp`-verified repeat frame (`bench_click.py`) | 30 | **0.33 ms** | 1.00 ms | Reuses cached JPEG bytes on static pixels |
+| `skydive_snapshot` (MCP) | `1920x1080` -> `1280x720` SWAR 3:2 + TurboJPEG, 165 Hz Sway | 100 | **6.01 ms** | 7.80 ms | Paced by 165 Hz compositor cadence |
+| `CAP_DIFF` (static scene) | 64-bit dirty-rect scan + hash check, 165 Hz Sway | 100 | **6.02 ms** | 7.83 ms | `100/100` unchanged, `0` JPEG bytes emitted |
+| `CAP` (`cap_full`, 60 Hz Sway) | `1920x1080` -> `1280x720` q75, default 60 Hz Sway | 100 | **16.24 ms** | 22.80 ms | Paced by 60 Hz frame interval |
+| Click -> verified next frame | Move + click + settle + RGB detect, `1280x720@165Hz` | 50 | **12.45 ms** | 13.28 ms | Includes 2.49 ms p50 target detection |
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
-| Local VLM pointing (Vulkan RADV) | AMD RX 6600, `llama.cpp` Vulkan RADV + GBNF grammar | 20 targets (500+ runs) | **316–464 ms** | — | `20/20` target hits, hang-free after migrating off ROCm `gfx1032` |
+| Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
 
-Additional measurement scope, integration suite commands, and chaos soak instructions are documented in [EVALUATION.md](EVALUATION.md).
+### Real-Time Arena (`e6e7c86` baseline)
+
+Three consecutive clean-checkout 13-task sweeps on commit **`e6e7c86`** (tag `v0.5-certified-789`), `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, `arena_proof.py --require-all` exit `0` on all three:
+
+| Sweep | All-13 | Core-5 | Valid | Flags |
+| --- | ---: | ---: | ---: | --- |
+| `cert-61` | **774.2** | 663.4 | 13/13 | none |
+| `cert-62` | **799.4** | 726.2 | 13/13 | none |
+| `cert-63` | **794.6** | 704.6 | 13/13 | none |
+| **3-sweep mean** | **789.41** | **698.07** | **39/39** | none |
+
+Per-task breakdown and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Note: these scores are strictly for `e6e7c86`; later `v0.6`/`v0.7` desktop additions haven't been re-run on Arena yet.
+
+More evaluation notes: [EVALUATION.md](EVALUATION.md).
+
+## How It Compares
+
+| Feature | `skydive-linux` | `BUADive` | `Freefall` |
+| --- | --- | --- | --- |
+| Target OS | Linux (Wayland / wlroots) | Windows, macOS, Linux | macOS |
+| Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No (single desktop) | No |
+| MCP + HTTP/WS server | Yes (22 tools) | No | No |
+| Full-duplex live AV + 60-FPS controllers | Yes (Arena **789.4** on `e6e7c86`) | Planned in `DIVE5.md` | No |
+| Built-in cross-platform tray / notch app | No (Wayland overlay/bar) | Yes (Rust) | Yes |
+| Local sub-1B trained grounder weights | Pluggable (`dive-vision-0.8b`, `qwen3vl-2b/4b`, `showui-2b`) | Ships `Dive-Vision-0.8B` | No |
+
+If you want a packaged Windows/macOS voice companion, use `BUADive`. If you want fast Linux/Wayland automation, isolated seats, MCP, or real-time live audio/video control, use `skydive-linux`.
 
 ## Tests
 
 ```bash
-# Build release + ASan/UBSan native binaries (-Werror)
 make -C native clean && make -C native -j4 all && make -C native asan
-
-# Display-free unit test suite (includes compiled C ASan/UBSan odd-width CAP_DIFF & JSON escape checks)
 python3 -m pytest -q -m "not integration"
-
-# Integration suite on private headless Sway (see .github/workflows/ci.yml)
 python3 -m pytest -q -rs -m integration
 ```
 
 ## Known Limitations
 
-- **VLM inference remains the end-to-end bottleneck:** Cutting capture and input overhead to ~6–12 ms removes desktop I/O drag, but any step that invokes a local (316–464 ms p50 on RX 6600) or remote vision model is still dominated by model inference latency. Semantic adapters (CDP, AT-SPI2, terminal) and compiled procedures are the primary way to avoid per-step VLM latency.
-- **Wayland / wlroots compositor scope:** `skydive_wl` relies on `zwlr_screencopy_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1`. It targets wlroots compositors (Sway, Hyprland, and compatible compositors) and does not support X11, GNOME Mutter, or KDE KWin without wlroots protocol support.
-- **Shared-desktop caveats vs. isolated seats:** Wayland does not expose global host keystrokes to unprivileged clients, so keyboard-takeover detection on a shared desktop is limited; `InputGuard` tracks pointer drift and active-window focus changes. Use isolated headless Sway seats (`skydive_seat_create`) for unattended automation, noting that seats provide desktop/clipboard isolation within the current Unix user rather than kernel container/sandbox isolation.
-- **Compositor refresh pacing:** `zwlr_screencopy_v1` waits for compositor frame presentation, so minimum capture latency tracks the active output refresh rate (~16.7 ms at 60 Hz, ~6.1 ms at 165 Hz).
-- **3:2 SWAR downscaler approximation:** `downscale_3to2` uses a branchless overlapping 2x2 SWAR kernel rather than exact 3:2 box-filter area weights for speed; use `CAP_REGION` (`crop`) for 1:1 native-sharpness pixel inspection on small text.
+- **Model latency still dominates end-to-end steps.** Desktop I/O is ~6-12 ms; any step calling a local or remote VLM waits on inference. Prefer CDP, AT-SPI2, terminal IPC, or saved procedures where possible.
+- **wlroots compositors only.** Requires `zwlr_screencopy_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1` (Sway, Hyprland, etc.). No X11, GNOME Mutter, or KDE KWin support.
+- **Shared-desktop input guard.** Wayland blocks unprivileged global keystroke capture, so on a shared host `InputGuard` watches pointer drift and focus changes. Use isolated headless Sway seats for unattended runs (note: user-level desktop isolation, not kernel/container sandboxing).
+- **Compositor refresh pacing.** `zwlr_screencopy_v1` waits for frame presentation (~16.7 ms at 60 Hz, ~6.1 ms at 165 Hz).
+- **3:2 SWAR downscaler.** Uses an overlapping 2x2 kernel for speed rather than exact box filtering. Pass `crop` (`CAP_REGION`) for 1:1 text inspection.
+- **v0.6/v0.7 not yet re-run on Arena.** Benchmark numbers in `docs/BENCHMARKS_ARENA.md` are from `e6e7c86`.
 
 ## Changelog & License
 
 - Release history: [CHANGELOG.md](CHANGELOG.md)
-- License: [MIT](LICENSE) (vendored Wayland XML protocol specs under `native/protocols/` retain their upstream notices)
+- License: [MIT](LICENSE) (vendored Wayland XML protocol specs under `native/protocols/` keep their upstream notices)

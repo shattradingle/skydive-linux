@@ -38,7 +38,7 @@ jobs:
           python -m pip install /tmp/dist/skydive_linux-*.whl numpy pillow opencv-python-headless pytest pytest-asyncio ruff setuptools
 
       - name: Lint with Ruff
-        run: ruff check skydive tests
+        run: ruff check skydive tests bench_models.py bench_screenspot.py benchmarks
 
       - name: Verify CLI outside checkout
         run: (cd /tmp && skydive --help >/dev/null)

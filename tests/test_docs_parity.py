@@ -47,9 +47,12 @@ def test_contract_lists_registered_tools_and_defaults():
 def test_readme_and_troubleshooting_have_zero_unknown_tools_and_valid_links():
     readme = README_PATH.read_text(encoding="utf-8")
     assert find_unknown_mcp_tools(readme) == []
+    assert f"{len(KNOWN_TOOL_NAMES)} stdio MCP tools" in readme
     assert "docs/CONTRACT_V3.md" in readme
     assert "docs/TROUBLESHOOTING.md" in readme
+    assert "docs/BENCHMARKS_ARENA.md" in readme
     assert (REPO_ROOT / "docs" / "CONTRACT_V3.md").is_file()
+    assert (REPO_ROOT / "docs" / "BENCHMARKS_ARENA.md").is_file()
     assert TROUBLESHOOT_PATH.is_file()
     ts = TROUBLESHOOT_PATH.read_text(encoding="utf-8")
     assert find_unknown_mcp_tools(ts) == []
