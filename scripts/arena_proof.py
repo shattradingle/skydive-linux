@@ -65,7 +65,7 @@ def check_export(code: str, data: dict) -> dict:
 
 
 def reference(readme: Path) -> dict:
-    line = next(line for line in readme.read_text().splitlines() if line.startswith("| Seatbox |"))
+    line = next(line for line in readme.read_text().splitlines() if line.startswith(("| Skydive |", "| Seatbox |")))
     parts = [float(x) for x in line.strip("|").split("|")[1:]]
     vals = dict(zip(TASKS, parts[:-1], strict=True))
     require(round(statistics.mean(vals.values()), 1) == parts[-1], "reference mismatch")

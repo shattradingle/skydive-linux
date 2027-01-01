@@ -1,8 +1,69 @@
-# Real-Time Arena Benchmark (`e6e7c86`)
+# Real-Time Arena Benchmarks
+
+Results are grouped strictly by commit SHA. Do not pool scores across commits.
+
+## `7a7b82b` (v0.7 re-cert sweeps `cert-65..67`)
+
+Three consecutive full 13-task sweeps from a clean detached checkout of commit **`7a7b82b`**, run with `SEATBOX_LOCAL_CLASSIFIER_URL=http://127.0.0.1:11481` (no trailing `/v1`) and `SEATBOX_EPHEMERAL=1`.
+
+### Run Configuration (`7a7b82b`)
+
+- Agent commit: `7a7b82b1bf561ec419d3a861a1c1000f7a8f301f`
+- Frozen Arena commit: `ea8252910bd03098c0fe0563aabea74e0f2f65fd` (61 files verified unchanged)
+- `native/seatbox_wl` SHA256: `9c92149afa9314df67eb3a0d11da3e1569aaf5b2b5647ea46ee2a713f65aaf7a`
+- `native/seatbox_overlay` SHA256: `e817b4758faa00e08938238c9307db4e76284415ac5dc3eea230ab498248fd44`
+- Model / transport: `gemini-4-live` over `live-gemini`, `fallback_models=[]`, `use_gpu=False`, `1280x800`, `timeout=600s`, `preflight_check=True`
+- Proof verifier: frozen `arena_proof.py --require-all` exited `0` on all three sweeps
+
+### Sweep Totals (`7a7b82b`)
+
+| Sweep | All-13 Mean | Core-5 Mean | Valid Tasks | Missing | Flags | Proof Exit |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| `cert-65` | **763.1** | 603.4 | 13 / 13 | none | none | `0` |
+| `cert-66` | **745.2** | 716.4 | 13 / 13 | none | none | `0` |
+| `cert-67` | **733.9** | 602.8 | 13 / 13 | none | none | `0` |
+| **3-sweep mean** | **747.40** | **640.87** | **39 / 39** | none | none | **3 / 3 `0`** |
+
+Reference ceiling reported by the suite: `reference_all13=814.7`, `reference_core5=935.4`.
+
+> **Excluded config-bug run (`cert-64`, preserved honestly):** `cert-64` on `7a7b82b` (`all13=723.4`, `core5=675.8`, `13/13` valid, `proof=0`) passed `SEATBOX_LOCAL_CLASSIFIER_URL=http://127.0.0.1:11481/v1`, which `_OpenAICompatCueClassifier` turned into `/v1/v1/chat/completions` (HTTP `404`), silently zeroing `B3` (`0`, `dsp_events=0`). Fixed in `seatbox/live_session.py` after `7a7b82b` to normalize trailing `/v1` and `/chat/completions`, and excluded from the `cert-65..67` mean.
+
+### Per-Task Scores (`7a7b82b` vs `e6e7c86` mean)
+
+| Task | `cert-65` | `cert-66` | `cert-67` | `7a7b82b` Avg | `e6e7c86` Avg | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 532 | 995 | 739 | 755.3 | 766.7 | -11.3 |
+| A2 | 800 | 796 | 796 | 797.3 | 796.3 | +1.0 |
+| B1 | 999 | 999 | 999 | 999.0 | 999.0 | 0.0 |
+| B2 | 937 | 937 | 987 | 953.7 | 937.7 | +16.0 |
+| B3 | 748 | 140 | 571 | 486.3 | 674.0 | -187.7 |
+| C1 | 801 | 809 | 812 | 807.3 | 822.7 | -15.3 |
+| C2 | 299 | 380 | 307 | 328.7 | 496.7 | -168.0 |
+| D1 | 709 | 706 | 637 | 684.0 | 708.0 | -24.0 |
+| D2 | 669 | 733 | 749 | 717.0 | 741.0 | -24.0 |
+| E1 | 943 | 816 | 921 | 893.3 | 928.7 | -35.3 |
+| E2 | 808 | 768 | 582 | 719.3 | 778.0 | -58.7 |
+| E3 | 797 | 783 | 784 | 788.0 | 846.3 | -58.3 |
+| E4 | 878 | 826 | 657 | 787.0 | 767.3 | +19.7 |
+
+### Honest Delta Notes (`7a7b82b` vs `e6e7c86`)
+
+- **`7a7b82b` (`747.40`) trailed `e6e7c86` (`789.40`) by `-42.00` points** (`core5` `-57.20`). Follow-up investigation showed neither `E3` nor `C2` is a `v0.7` code regression, though the two commits' harnesses differed (see `E3` below), so scores remain strictly separated by commit:
+  - **`E3` (`788.0` vs `846.3`, `-58.3`) — harness observer cursor-leak (confirmed by A/B):** Every `E3` hot-path file has zero behavioral diff between `e6e7c86` and `7a7b82b`. `cert-45..63` ran under `run_eval.py`, whose read-only observer called `zwlr_screencopy_manager_v1_capture_output(..., overlay_cursor=1)` at 10 Hz; in headless Sway/wlroots, that permanently composites the 136-px white cursor arrow into subsequent frames even for `overlay_cursor=False` and `CAP_RAW`. `cert-64..67` ran without that observer.
+    - Historical observer-ON (`cert-45,50,55,58,61,62,63`, `n=7`): `white(>180)=136` on `initial.jpg`, `L4` mean **`823.9`** (`788–871`), `Wrong field` `0–5%`, `Coverage` `75–85%`, `Exposure` `3.02–4.96 s`, `L4` `pointermove` x-jumps (`>200px`) `2–6` (`all-round` `13–21`).
+    - Observer-OFF (`cert-64..67`, `n=4`): `white(>180)=0`, `L4` mean **`680.8`** (`678–686`), `Wrong field` `6–9%`, `Coverage` `66–71%`, `Exposure` `5.89–6.84 s`, `L4` `pointermove` x-jumps `7–12` (`all-round` `25–29`).
+    - **A/B confirmation (`ab-e3-obs-7a7b82b`, single development run on clean `cert-7a7b82b` with 10 Hz `overlay_cursor=True` observer, `2102` frames):** reproduced `white(>180)=136` and lifted **`L4` from `680.8` to `808` (`+127.2`)**, `Wrong field` `4%`, `Coverage` `79%`, `Exposure` `4.18 s`, `L4` x-jumps `6` (`all-round` `21`); overall `E3` score was `795` (`L=[856, 831, 760, 808, 721]`, vs `782.8` observer-OFF mean and `834.1` historical observer-ON mean).
+  - **`C2` (`328.7` vs `496.7`, `-168.0`) — live-model variance:** Local tool execution latency was unchanged (`med_lat` `2.80–3.05 ms` in `cert-61..63` vs `2.84–3.37 ms` in `cert-64..67`). The same `7a7b82b` binary scored **`468`** in `cert-64` (`Stale edits: 0`, `381.8 s`), inside `e6e7c86`'s `451–536` band, and prior commits showed similar live-model swings (`cert-58=230`, `cert-59=41`, `cert-60=540`). In `cert-65..67`, elapsed time ran `416–435 s` (`cert-61..63`: `303–389 s`) with `L1` (and `L5` in `cert-67`) hitting `0`.
+  - **`B3` (`486.3` vs `674.0`, `-187.7`):** `cert-65` set a new high (`748`, `dsp_events=132`), while `cert-66` dipped to `140` (`tool_calls=10`, `dsp_events=54`) after the live model interrupted `watch_cue_bars` mid-run.
+- Notable single-sweep highs on `7a7b82b`: **`A1=995`** (`cert-66`) and **`B3=748`** (`cert-65`).
+
+---
+
+## `e6e7c86` (`v0.5-certified-789` baseline, `cert-61..63`)
 
 Three consecutive full 13-task sweeps run from clean detached checkouts of commit **`e6e7c86`** (tagged `v0.5-certified-789`).
 
-These numbers apply only to **`e6e7c86`**. Later desktop features (`v0.6` cockpit, BYOS pool, and `v0.7` memory/provider/voice additions) have not been re-run on the Arena suite yet.
+These numbers apply only to **`e6e7c86`**.
 
 ## Run Configuration
 

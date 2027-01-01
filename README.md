@@ -7,6 +7,8 @@ Low-latency Wayland/wlroots computer-use engine, isolated multi-seat runtime, an
 
 ![seatbox architecture, measured latencies, and live capture proof](docs/media/seatbox-architecture-benchmarks.png)
 
+![seatbox live headless Sway overlay and Review Pause demo](docs/media/seatbox-demo.gif)
+
 ## What It Does
 
 - Captures frames and injects pointer/keyboard input through one persistent C99 daemon (`native/seatbox_wl.c`) over `zwlr_screencopy_v1`, `zwlr_virtual_pointer_v1`, and `zwp_virtual_keyboard_v1`.
@@ -92,18 +94,16 @@ python3 bench_screenspot.py --dataset screenspot.jsonl --profile qwen3vl-2b
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
 | Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
 
-### Real-Time Arena (`e6e7c86` baseline)
+### Real-Time Arena
 
-Three consecutive clean-checkout 13-task sweeps on commit **`e6e7c86`** (tag `v0.5-certified-789`), `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, `arena_proof.py --require-all` exit `0` on all three:
+Three consecutive clean-checkout 13-task sweeps per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
 
-| Sweep | All-13 | Core-5 | Valid | Flags |
-| --- | ---: | ---: | ---: | --- |
-| `cert-61` | **774.2** | 663.4 | 13/13 | none |
-| `cert-62` | **799.4** | 726.2 | 13/13 | none |
-| `cert-63` | **794.6** | 704.6 | 13/13 | none |
-| **3-sweep mean** | **789.41** | **698.07** | **39/39** | none |
+| Commit | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`e6e7c86`** (`v0.5-certified-789`) | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.40** | **698.07** | **39/39** | Certified baseline |
+| **`7a7b82b`** (`v0.7` re-cert) | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.40** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (`E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` `/v1/v1` config run excluded) |
 
-Per-task breakdown and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Note: these scores are strictly for `e6e7c86`; later `v0.6`/`v0.7` desktop additions haven't been re-run on Arena yet.
+Per-task breakdown, `cert-64` note, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
 
 More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
@@ -135,7 +135,7 @@ python3 -m pytest -q -rs -m integration
 - **Shared-desktop input guard.** Wayland blocks unprivileged global keystroke capture, so on a shared host `InputGuard` watches pointer drift and focus changes. Use isolated headless Sway seats for unattended runs (note: user-level desktop isolation, not kernel/container sandboxing).
 - **Compositor refresh pacing.** `zwlr_screencopy_v1` waits for frame presentation (~16.7 ms at 60 Hz, ~6.1 ms at 165 Hz).
 - **3:2 SWAR downscaler.** Uses an overlapping 2x2 kernel for speed rather than exact box filtering. Pass `crop` (`CAP_REGION`) for 1:1 text inspection.
-- **v0.6/v0.7 not yet re-run on Arena.** Benchmark numbers in `docs/BENCHMARKS_ARENA.md` are from `e6e7c86`.
+- **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.40` vs `e6e7c86`'s `789.40` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
 
 ## Changelog & License
 

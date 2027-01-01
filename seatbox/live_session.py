@@ -1797,7 +1797,15 @@ class _OpenAICompatCueClassifier:
     """Lightweight OpenAI-compatible local VLM cue classifier (zero cloud quota)."""
 
     def __init__(self, base_url: str, model: str = "local", api_key: str = "") -> None:
-        self._endpoint = f"{base_url.rstrip('/')}/v1/chat/completions"
+        cleaned = str(base_url or "").strip().rstrip("/")
+        if cleaned.endswith("/v1/chat/completions"):
+            self._endpoint = cleaned
+        elif cleaned.endswith("/chat/completions"):
+            self._endpoint = cleaned
+        elif cleaned.endswith("/v1"):
+            self._endpoint = f"{cleaned}/chat/completions"
+        else:
+            self._endpoint = f"{cleaned}/v1/chat/completions"
         self._model = str(model or "local").strip()
         self._api_key = str(api_key or "")
         self._client: Any = None
