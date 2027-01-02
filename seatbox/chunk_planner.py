@@ -1528,6 +1528,18 @@ class ChunkPlanner:
                         guide_arrows=g_arrows,
                     )
 
+                if not steps and not bool(plan_obj.get("done")) and not self.realtime and not self._has_fresh_pending_visual_recall():
+                    stall_count += 1
+                    reflect_triggers += 1
+                    last_feedback = "status=empty_plan, clicks=0 (zero actions returned with done=false)"
+                    history.append(f"Round {rnd} {last_feedback}")
+                    pending_reflect = (
+                        "Your previous turn returned zero actions (empty 'steps' array) with done=false. "
+                        "Emit concrete UI actions (click, fill_many, select_option, scroll, or hotkey) to finish the task, "
+                        "or set done=true only once every requirement is complete."
+                    )
+                    continue
+
                 if not steps and self.realtime and not bool(plan_obj.get("done")) and not self._has_fresh_pending_visual_recall():
                     # Event-driven wait on no-op turns: avoid tight-loop API polling during animations/transitions/partner turns.
                     base_vis = self._visual_stream.events_recorded if self._visual_stream is not None else 0

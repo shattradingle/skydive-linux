@@ -308,3 +308,35 @@ def test_parse_steps_list_realtime_defaults() -> None:
     assert steps[5].repeat == 10
     assert steps[6].repeat == 60
     assert steps[7].repeat == 10
+
+
+def test_chunk_planner_reflects_on_empty_desktop_plan() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from seatbox.chunk_planner import ChunkPlanner
+
+    class FakeClient:
+        width = 1280
+        height = 800
+
+    planner = ChunkPlanner(FakeClient(), planner_url="http://127.0.0.1:9999", planner_model="m", profile="desktop")
+    seen_hints: list[str] = []
+
+    async def fake_plan_chunk(*_args, **kwargs):
+        seen_hints.append(str(kwargs.get("reflection_hint") or ""))
+        if len(seen_hints) == 1:
+            return {"steps": [], "done": False}, "", "chunk_planner", 0, 0, False
+        return {"steps": [], "done": True}, "", "chunk_planner", 0, 0, False
+
+    planner._plan_chunk_with_llm = fake_plan_chunk  # type: ignore[method-assign]
+    planner.actor = SimpleNamespace(
+        _active_goal="",
+        run_chunk=lambda _steps: asyncio.sleep(0),
+        takeover=SimpleNamespace(reset=lambda: None),
+    )
+    res = asyncio.run(planner.execute("Fill form", mode="live", max_rounds=3))
+    assert res.ok
+    assert res.reflection_triggers == 1
+    assert seen_hints[0] == ""
+    assert "empty 'steps'" in seen_hints[1]
