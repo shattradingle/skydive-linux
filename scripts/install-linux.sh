@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Installs seatbox (native seatbox_wl daemon + Python venv + desktop launcher).
 # Usage:
-#   ./scripts/install-linux.sh [--dry-run] [--prefix DIR] [--voice] [--hyprland-bind]
+#   ./scripts/install-linux.sh [--dry-run] [--prefix DIR] [--voice] [--hyprland-bind] [--verify-sums FILE]
 
 DRY_RUN=0
 INSTALL_VOICE=0
 HYPRLAND_BIND=0
+VERIFY_SUMS=""
 PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/seatbox"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -18,6 +19,13 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --voice) INSTALL_VOICE=1; shift ;;
     --hyprland-bind) HYPRLAND_BIND=1; shift ;;
+    --verify-sums)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "--verify-sums requires a checksum file path" >&2
+        exit 2
+      fi
+      VERIFY_SUMS="$2"; shift 2
+      ;;
     --prefix)
       if [[ $# -lt 2 || -z "$2" ]]; then
         echo "--prefix requires a directory argument" >&2
@@ -40,6 +48,44 @@ run() {
     "$@"
   fi
 }
+
+verify_checksum_manifest() {
+  local manifest="$1"
+  if [[ ! -f "$manifest" ]]; then
+    echo "Checksum manifest not found: $manifest" >&2
+    exit 1
+  fi
+  local manifest_dir count=0
+  manifest_dir="$(cd "$(dirname "$manifest")" && pwd)"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ ! "$line" =~ ^[0-9a-fA-F]{64}[[:space:]][[:space:]*](.+)$ ]]; then
+      echo "Invalid SHA256SUMS line: $line" >&2
+      exit 1
+    fi
+    local rel="${BASH_REMATCH[1]}"
+    if [[ "$rel" == /* || "$rel" == *".."* ]]; then
+      echo "Unsafe path in SHA256SUMS manifest: $rel" >&2
+      exit 1
+    fi
+    count=$((count + 1))
+  done < "$manifest"
+  if [[ "$count" -eq 0 ]]; then
+    echo "Checksum manifest is empty: $manifest" >&2
+    exit 1
+  fi
+  echo "Verifying $count SHA-256 entries in $manifest..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] (cd $manifest_dir && sha256sum -c --strict $(basename "$manifest"))"
+  else
+    command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum not found" >&2; exit 1; }
+    (cd "$manifest_dir" && sha256sum -c --strict "$(basename "$manifest")")
+  fi
+}
+
+if [[ -n "$VERIFY_SUMS" ]]; then
+  verify_checksum_manifest "$VERIFY_SUMS"
+fi
 
 echo "Checking build/runtime tools..."
 missing=()

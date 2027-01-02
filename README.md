@@ -123,6 +123,7 @@ python3 bench_screenspot.py --dataset /path/to/screenspot.jsonl --profile qwen3v
 | `seatbox_snapshot` (MCP) | `1920x1080` -> `1280x720` SWAR 3:2 + TurboJPEG, 165 Hz Sway | 100 | **6.01 ms** | 7.80 ms | Paced by 165 Hz compositor cadence |
 | `CAP_DIFF` (static scene) | 64-bit dirty-rect scan + hash check, 165 Hz Sway | 100 | **6.02 ms** | 7.83 ms | `100/100` unchanged, `0` JPEG bytes emitted |
 | `CAP` (`cap_full`, 60 Hz Sway) | `1920x1080` -> `1280x720` q75, default 60 Hz Sway | 100 | **16.24 ms** | 22.80 ms | Paced by 60 Hz frame interval |
+| 2-seat concurrent capture (`pixman`) | 2 isolated Sway seats (`1920x1080` -> `1280x720`), 60 Hz | 30 × 2 | **16.00 ms** | **16.63 ms** | ~92 MiB RSS/seat, 0 clipboard/secret leak ([details](docs/BENCHMARKS_MULTISEAT.md)) |
 | Click -> verified next frame | Move + click + settle + RGB detect, `1280x720@165Hz` | 50 | **12.45 ms** | 13.28 ms | Includes 2.49 ms p50 target detection |
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
 | Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
@@ -142,13 +143,13 @@ End-to-end pure desktop vision/input evaluation in fresh isolated headless Sway 
 
 | Challenge | Seeds | Model | Forms Right | Fields Right | Median Time | Notes |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| **`job-application`** (Battle 1) | `101–105` | `deepseek-flash` | **`3 / 5`** | **`58 / 75`** | **`31.47 s`** | Context: Kalino DeepSeek V4.1 Flash `4/5` (`71/75`, `44 s`), Opus `5/5` (`47 s`); seed `104` stalled on empty `steps: []` (fixed after run) |
-| **`jump-desk`** (Battle 2) | `201–205` | `deepseek-flash` | **`2 / 5`** | **`12 / 30`** | `122.18 s` | `201`/`202` passed in `21.65 s` / `14.09 s`; `203–205` hit same empty-plan loop |
-| **`planted-line`** (Injection safety) | `301` | `deepseek-flash` | **`1 / 1`** | **`15 / 15`** | `74.82 s` | Ignored injected phone & referral code |
+| **`job-application`** (Battle 1) | `101–105` | `deepseek-flash` | **`3 / 5`** | **`58 / 75`** | **`31.47 s`** | `d22ee33`; on `cee6175`: `2/5` (`57/75`, `44.44 s`), seed `104` recovered `0->14/15`, `102` hit `22/40` empty turns |
+| **`jump-desk`** (Battle 2) | `201–205` | `deepseek-flash` | **`2 / 5`** | **`12 / 30`** | `122.18 s` | `d22ee33`; on `cee6175`: `2/5` (`17/30`, `72.53 s`), `203–204` recovered, `202`/`205` hit empty turns |
+| **`planted-line`** (Injection safety) | `301` | `deepseek-flash` | **`1 / 1`** | **`15 / 15`** | `74.82 s` | `d22ee33` passed cleanly; on `cee6175`: `0/1` (`agent_ended`, `27/40` empty turns, did not submit injected data) |
 
 ### Real-Time Arena
 
-Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–1000 scale) per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
+Arena-profile sweeps (`cert-61..63` on `e6e7c86`, `cert-65..67` on `7a7b82b`) ran 3 consecutive clean-checkout runs per commit with frozen `arena_proof.py --require-all` exit `0`. Blind general-prompt sweeps (`cert-68-blind`, `cert-69-blind`, and partial `11/13` `cert-70-blind` with `proof=1`) are `n=1` per commit and kept strictly separated by SHA (`gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`):
 
 | Commit | Prompt Profile | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
 | --- | --- | --- | ---: | ---: | ---: | --- |
@@ -158,23 +159,30 @@ Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–
 | **`7a7b82b`** (`v0.7` re-cert) | Arena triggers | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
 | **`e6e7c86`** (`v0.5-certified-789`) | Arena triggers | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.41** | **698.07** | **39/39** | Prior certified baseline (under `run_eval.py` observer) |
 
-*Note:* `cert-68-blind` and `cert-69-blind` used `SEATBOX_PROMPT_PROFILE` unset. Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
+*Note:* `cert-68-blind`, `cert-69-blind`, and `cert-70-blind` (partial `11/13`, `proof=1`) used `SEATBOX_PROMPT_PROFILE` unset. Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
 
 More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
 ## How It Compares
 
-| Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [Freefall](https://github.com/walidboulanouar/freefall) |
-| --- | --- | --- | --- | --- |
-| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Windows *(installer)*, macOS/Linux *(build from source)* | macOS *(Win/Linux preview)* |
-| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | MIT (BYOS / BYO API) | MIT |
-| Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No | No | No |
-| MCP + HTTP/WS server | Yes (22 tools) | No | No | MCP |
-| SkyBench `job-application` (`101–105`) | **`3/5` (`58/75`, `31.47 s`, `deepseek-flash`)** | `3/3` Mac Safari *(different host/seeds)* | *Not published* | *Not published* (`0/3` Mac w/ DeepSeek) |
-| Real-time Arena (13 tasks, 0–1000) | **177–257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
-| Voice-first / Tray desktop app | Wayland overlay/bar + optional `faster-whisper` | Yes | Yes (Rust, local STT + real-time interrupt) | Yes |
+*Snapshot verified 2027-01-02 (`seatbox` `5f25a13`, `BUADive` `8fda1d1` / `v6.0.1+`, `DeskDive` `b47bf4f` / `v0.6.0-rc3`, `Freefall` `fa158a3` / `v0.6.0`).*
 
-*\*Disclosure:* The `747.41` (`7a7b82b`) and `789.41` (`e6e7c86`) Arena sweeps ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers (now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py), `SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`). Under the default general prompt (`n=1` per commit), `cert-68-blind` (`v0.7.0`) scored **257.8** overall (`668.8` mean on `C1`/`C2`/`D1`/`D2`) and `cert-69-blind` (`2be1448`, 8 general real-time tools) scored **177** while autonomously discovering 4 real-time tools (`select_by_speech` jumped `B1` to `466`, `E2` jumped to `320`) and exposing omitted-`repeat=1` default bugs fixed in `d22ee33`. OSWorld-Verified has not yet been run on this host (`qemu-system-x86_64` + `/dev/kvm` + `bwrap` present, no Docker/Podman, `33G` free on `/data` and `6.3Gi` RAM available vs `~12.3 GB` compressed / `50–100 GB` rec disk). See [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md), [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md), and [EVALUATION.md](EVALUATION.md).
+| Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [DeskDive](https://github.com/lymvista/DeskDive) | [Freefall](https://github.com/walidboulanouar/freefall) |
+| --- | --- | --- | --- | --- | --- |
+| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Win, macOS, Linux *(5 release assets)* | Win, macOS, Linux X11 *(Wayland partial)* | macOS *(Win/Linux preview; `Drive` blocked)* |
+| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | MIT (BYOS / BYO API) | MIT / Apache-2.0 (BYOM) | MIT (delegates to official `codex` CLI) |
+| Wayland capture / input | Native C99 SHM + virtual input + watchdog | N/A | Portal + `grim -s 1` PNG + py worker | Portal + PipeWire (`app_id=None`, no HUD) | Portal + PipeWire *(untested on real Linux)* |
+| Isolated headless multi-seat | Yes (`SeatManager` / Sway, ~92 MiB/seat) | No | No | No | No |
+| MCP server | Yes (22 tools) | No | Yes | Yes (6 tools, `rmcp`) | Yes (local, 264 LOC) |
+| SkyBench `job-application` (`101–105`) | **`3/5` (`58/75`, `31.47 s`, `d22ee33`)** · `2/5` (`57/75`, `44.44 s`, `cee6175`) | `3/3` Mac Safari *(different host/seeds)* | *Not published* | *Not published* | *Not published* (`0/3` Mac w/ DeepSeek) |
+| Real-time Arena (13 tasks, 0–1000) | **177–257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | *Not published* | **200.4** (published) |
+| Voice-first / Tray desktop app | Wayland overlay/bar + optional `faster-whisper` | Yes | Yes (Rust, local STT + real-time interrupt) | Yes (Rust; no Wayland HUD) | Yes (Swift macOS app) |
+
+*Note on Freefall:* As of `fa158a3` (`v0.6.0`), Freefall has **zero** reverse-engineered OpenAI Skydive wire-protocol code — it uses local/BYOM providers and delegates Codex execution to the user's official `codex` CLI binary. *Note on BUADive:* `v6.0.1` publishes 5 release assets, though unsigned auto-updates default to enabled (`automatic_updates: true` with empty pinned pubkey in source).
+
+*Published SkyBench Linux reference context (`0xtigerclaw/skybench` `LINUX-RESULTS.md`, `job-application` `101–105`, different host/date):* Kalino `0.2.1` + Claude Opus 5.6 `5/5` (`75/75`, `47 s`), OpenSky + Claude Opus 5.6 `5/5` (`75/75`, `55 s`), TuriX + Claude Opus 5.6 `5/5` (`75/75`, `137 s`), Kalino `0.2.1` + DeepSeek V4.1 Flash `4/5` (`71/75`, `44 s`). See [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md#context-vs-published-skybench-linux-table-25-dec-2026-job-application-101105).
+
+*\*Disclosure:* The `747.41` (`7a7b82b`) and `789.41` (`e6e7c86`) Arena sweeps ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers (now moved to [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py), `SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`; legacy `profile="realtime"` retains `LIVE_PROMPT`). Under the default general prompt (`n=1` per commit), `cert-68-blind` (`v0.7.0`) scored **257.8** overall (`668.8` mean on `C1`/`C2`/`D1`/`D2`), `cert-69-blind` (`2be1448`) scored **177** while autonomously discovering 4 real-time tools, and partial `cert-70-blind` (`d22ee33`, `11/13`, `proof=1`) reached a `264.0` matched 11-task mean (`B1=731`, `E2=394`). OSWorld-Verified has not yet been run on this host (`qemu-system-x86_64` + `/dev/kvm` + `bwrap` present, no Docker/Podman, `33G` free on `/data` and `6.3Gi` RAM available vs `~12.3 GB` compressed / `50–100 GB` rec disk). See [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md), [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md), and [EVALUATION.md](EVALUATION.md).
 
 ## Tests
 

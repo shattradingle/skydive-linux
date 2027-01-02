@@ -1700,8 +1700,9 @@ class ChunkPlanner:
                     stall_count = 0
 
             return DoResult(
-                ok=True,
-                status="completed",
+                ok=False,
+                status="max_rounds",
+                error=f"reached max_rounds={max_rounds} without done=true",
                 mode=eff_mode,
                 route=route_used,
                 reply=last_reply,

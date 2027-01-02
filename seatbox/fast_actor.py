@@ -652,7 +652,39 @@ class FastActor:
         click_count: int = 1,
     ) -> tuple[bool, SafetyVerdict | None]:
         screen_box = self._bbox_to_screen(res.bbox, region)
-        verdict = self.safety.inspect(target_label=label, action_type="click")
+        inspect_label = label
+        if (
+            self.safety.review_mode != "off"
+            and (not inspect_label.strip() or inspect_label.strip().startswith("@xy:"))
+            and self._use_fast_ocr
+            and callable(getattr(self.client, "capture_region", None))
+        ):
+            try:
+                assert res.point is not None
+                px, py = self._norm_to_screen(res.point, region)
+                dw, dh = self.display_size
+                if screen_box is not None:
+                    bx1, by1, bx2, by2 = screen_box
+                    rx, ry = max(0, int(bx1)), max(0, int(by1))
+                    rw, rh = max(1, min(dw - rx, int(bx2 - bx1))), max(1, min(dh - ry, int(by2 - by1)))
+                else:
+                    rx, ry = max(0, px - 80), max(0, py - 24)
+                    rw, rh = min(160, max(1, dw - rx)), min(48, max(1, dh - ry))
+                snap = await self.client.capture_region(self._next_frame_id(), 1, rx, ry, rw, rh, quality=85)
+                raw_ocr = getattr(snap, "jpeg_bytes", b"") or b""
+                if raw_ocr:
+                    ocr_inst = self._fast_ocr if self._fast_ocr is not None else get_fast_ocr()
+                    if ocr_inst.available:
+                        ocr_txt = ocr_inst.extract_text(raw_ocr).strip()
+                        if ocr_txt:
+                            inspect_label = ocr_txt[:120]
+            except Exception as exc:
+                _log.debug("coordinate safety OCR fallback skipped: %s", exc)
+        verdict = self.safety.inspect(
+            target_label=inspect_label,
+            action_type="click",
+            context={"region": list(region) if region else None, "coord_label": label},
+        )
         allowed, final_v = await self.safety.gate(
             verdict,
             overlay=self.overlay,

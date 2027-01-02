@@ -104,12 +104,10 @@ class ProfileStore:
         return out
 
     def save(self, profiles: dict[str, ProviderProfile]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from .fs_safety import atomic_write_text
+
         payload = {"version": 1, "profiles": [asdict(p) for p in profiles.values()]}
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.path)
+        atomic_write_text(self.path, json.dumps(payload, indent=2) + "\n", mode=0o600)
 
     def upsert(self, profile: ProviderProfile) -> ProviderProfile:
         if profile.kind == "cli" and profile.account != "default" and not profile.cli_home:

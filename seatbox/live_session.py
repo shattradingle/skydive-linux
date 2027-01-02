@@ -418,8 +418,17 @@ class LiveOmniSession:
         async with self._ws_send_lock:
             await ws.send(raw)
 
-    async def _capture_masked_frame(self) -> tuple[bytes, Any | None]:
-        """Capture latest screen frame, downscale, and ALWAYS apply `actor._apply_privacy_mask`."""
+    async def _capture_masked_frame(
+        self,
+        *,
+        prev_small: Any | None = None,
+        allow_skip: bool = False,
+        motion_threshold: float = 0.0,
+        last_send_s: float = 0.0,
+        static_iv: float = 0.0,
+        now_s: float = 0.0,
+    ) -> tuple[bytes, Any | None]:
+        """Capture latest screen frame, skipping JPEG encode/masking on static raw RGB polls."""
         eff_region = (
             self.actor._resolve_effective_region(self.region)
             if hasattr(self.actor, "_resolve_effective_region")
@@ -440,6 +449,10 @@ class LiveOmniSession:
                 frame = await client.capture_raw(scale=scale)
                 raw_rgb = getattr(frame, "rgb", None)
                 if raw_rgb is not None:
+                    if allow_skip and prev_small is not None and (now_s - last_send_s) < static_iv * 0.95:
+                        pre_small = _downsample_for_motion(raw_rgb, b"")
+                        if _compute_motion_delta(prev_small, pre_small) <= motion_threshold:
+                            return b"", pre_small
                     raw_jpeg = _encode_rgb_to_jpeg(
                         raw_rgb,
                         max_width=self.config.max_width,
@@ -495,7 +508,11 @@ class LiveOmniSession:
             return None
         for step in steps:
             for lbl in _iter_safety_strings(step):
-                verdict = guard.inspect(target_label=lbl, action_type=step.kind)
+                verdict = guard.inspect(
+                    target_label=lbl,
+                    action_type=step.kind,
+                    context={"session_id": id(self), "action_type": step.kind},
+                )
                 if not verdict.safe:
                     allowed, final_v = await guard.gate(
                         verdict,
@@ -506,7 +523,7 @@ class LiveOmniSession:
                         return {
                             "ok": False,
                             "error": "blocked_safety",
-                            "review_prompt": final_v.to_review_prompt(),
+                            "review_prompt": final_v.to_review_prompt(include_token=False),
                         }
         return None
 
@@ -1331,12 +1348,33 @@ class LiveOmniSession:
             last_completed = int(self.motor.active_state().get("completed_count", 0))
 
             while not conn_stop.is_set() and not self._abort_event.is_set() and not session_stop.is_set():
+                mst_pre = self.motor.active_state()
+                motor_running_pre = bool(mst_pre.get("running", False))
+                has_pending_note = (
+                    (not motor_running_pre)
+                    and (
+                        self._latest_motor_receipt is not None
+                        or (not self._owns_motor and int(mst_pre.get("completed_count", 0)) > last_completed)
+                    )
+                )
                 try:
-                    jpeg, cur_small = await self._capture_masked_frame()
+                    jpeg, cur_small = await self._capture_masked_frame(
+                        prev_small=prev_small,
+                        allow_skip=(not first_frame and not has_pending_note),
+                        motion_threshold=float(self.config.motion_threshold),
+                        last_send_s=last_send_s,
+                        static_iv=static_iv,
+                        now_s=monotonic_s(),
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     _log.warning("Live video capture error: %s", self._scrub(str(exc)))
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(conn_stop.wait(), timeout=poll_iv)
+                    continue
+
+                if not jpeg and not first_frame and not has_pending_note:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(conn_stop.wait(), timeout=poll_iv)
                     continue
@@ -1398,7 +1436,8 @@ class LiveOmniSession:
                         return
 
                 if (
-                    self.config.resolved_profile == "realtime"
+                    self.config.is_arena_profile
+                    and self.config.resolved_profile == "realtime"
                     and self.config.protocol == "gemini_live"
                     and not motor_running
                     and not self._done
@@ -1442,7 +1481,8 @@ class LiveOmniSession:
                         return
 
                 if (
-                    self.config.resolved_profile == "realtime"
+                    self.config.is_arena_profile
+                    and self.config.resolved_profile == "realtime"
                     and self.config.protocol == "gemini_live"
                     and not motor_running
                     and not self._done

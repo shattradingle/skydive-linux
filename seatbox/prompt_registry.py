@@ -100,9 +100,7 @@ def select_domain_addenda(
     if _CANVAS_RE.search(combined):
         out.append(("canvas_draw", CANVAS_DRAW_ADDENDUM))
 
-    if profile == "realtime-bench" or (
-        profile == "auto" and (realtime or bool(_REALTIME_BENCH_RE.search(combined)))
-    ):
+    if profile == "realtime-bench":
         out.append(("realtime_bench", REALTIME_BENCH_ADDENDUM))
 
     return out

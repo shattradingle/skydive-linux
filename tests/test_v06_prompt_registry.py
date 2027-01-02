@@ -53,10 +53,16 @@ def test_core_desktop_kernel_is_compact_and_lazy_addenda_route_cleanly() -> None
     assert cv_addenda == ["canvas_draw"]
     assert "draw_paths" in cv_prompt
 
-    # Realtime-bench profile or game signal injects realtime_bench cleanly
-    rb_prompt, rb_addenda = build_desktop_system_prompt(
+    # Default auto profile must NOT leak Arena triggers; explicit realtime-bench opts in
+    _, auto_rb_addenda = build_desktop_system_prompt(
         goal="Track identical shuffling cups",
         profile="auto",
+    )
+    assert "realtime_bench" not in auto_rb_addenda
+
+    rb_prompt, rb_addenda = build_desktop_system_prompt(
+        goal="Track identical shuffling cups",
+        profile="realtime-bench",
     )
     assert "realtime_bench" in rb_addenda
     assert "watch_and_track" in rb_prompt

@@ -1,0 +1,49 @@
+{
+  "kind": "infra_isolation_benchmark",
+  "not_a_real_model_run": true,
+  "seats": 2,
+  "frames_per_seat": 30,
+  "output_resolution": "1920x1080",
+  "renderer": "pixman_headless",
+  "parallel_wall_ms": 521.18,
+  "host_secret_stripped": true,
+  "clipboard_isolation": {
+    "tested": true,
+    "isolated": true,
+    "seats": {
+      "bench-0": "match",
+      "bench-1": "match"
+    }
+  },
+  "clean_teardown": true,
+  "orphans_alive": false,
+  "runtime_dirs_left": false,
+  "per_seat": [
+    {
+      "seat_id": "bench-0",
+      "boot_ms": 95.18,
+      "rss_mib": 91.39,
+      "healthy": true,
+      "resolution": "1920x1080",
+      "capture": {
+        "n": 30,
+        "p50_ms": 16.005,
+        "p95_ms": 16.628,
+        "max_ms": 16.632
+      }
+    },
+    {
+      "seat_id": "bench-1",
+      "boot_ms": 77.12,
+      "rss_mib": 91.97,
+      "healthy": true,
+      "resolution": "1920x1080",
+      "capture": {
+        "n": 30,
+        "p50_ms": 15.998,
+        "p95_ms": 16.609,
+        "max_ms": 16.837
+      }
+    }
+  ]
+}

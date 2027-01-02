@@ -146,6 +146,7 @@ async def _run_one_seed(sb: Any, args: argparse.Namespace, seed: int, api_key: s
         try:
             task = asyncio.create_task(planner.execute(prompt, mode="live", max_rounds=max_steps))
             deadline = t_began + limit_s
+            timed_out = False
             while not task.done():
                 if run.done.is_set():
                     planner.abort()
@@ -153,14 +154,23 @@ async def _run_one_seed(sb: Any, args: argparse.Namespace, seed: int, api_key: s
                         await asyncio.wait_for(task, timeout=3.0)
                     except (TimeoutError, asyncio.CancelledError):
                         task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
                     break
                 if time.monotonic() >= deadline:
+                    timed_out = True
                     outcome = "timeout"
                     planner.abort()
                     try:
                         await asyncio.wait_for(task, timeout=3.0)
                     except (TimeoutError, asyncio.CancelledError):
                         task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
                     break
                 await asyncio.sleep(0.2)
             if task.done() and not task.cancelled():
@@ -179,8 +189,23 @@ async def _run_one_seed(sb: Any, args: argparse.Namespace, seed: int, api_key: s
                     }
                 except Exception as exc:
                     agent_summary = {"ok": False, "status": "error", "error": str(exc)}
-            # Give a just-clicked Save draft POST a moment to arrive.
-            run.done.wait(1.5)
+            elif getattr(planner, "last_telemetry", None):
+                tel = dict(planner.last_telemetry)
+                agent_summary = {
+                    "ok": bool(run.done.is_set() and not timed_out),
+                    "status": "submitted" if (run.done.is_set() and not timed_out) else outcome,
+                    "error": "",
+                    "planner_calls": int(tel.get("planner_calls", 0)),
+                    "clicks_executed": int(tel.get("clicks_executed", 0)),
+                    "fast_ocr_hits": int(tel.get("fast_ocr_hits", 0)),
+                    "vlm_calls": int(tel.get("vlm_calls", 0)),
+                    "prompt_tokens": int(tel.get("prompt_tokens", 0)),
+                    "cached_prompt_tokens": int(tel.get("cached_prompt_tokens", 0)),
+                }
+            # Give a just-clicked Save draft POST a moment to arrive without blocking the loop.
+            wait_end = time.monotonic() + 1.5
+            while not run.done.is_set() and time.monotonic() < wait_end:
+                await asyncio.sleep(0.05)
         finally:
             await planner.aclose()
     finally:
@@ -196,7 +221,7 @@ async def _run_one_seed(sb: Any, args: argparse.Namespace, seed: int, api_key: s
             except Exception:
                 pass
         with run.lock:
-            if run.answer is not None:
+            if run.answer is not None and outcome != "timeout":
                 outcome = "submitted"
             ended = run.ended or time.monotonic()
             run.done.set()

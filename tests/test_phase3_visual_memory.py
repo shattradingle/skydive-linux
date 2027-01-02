@@ -503,7 +503,7 @@ async def test_chunk_planner_attaches_transient_strip_and_recall_sheet_together(
             enable_visual_stream=False,
         )
         res = await planner.execute("Pin then inspect transient + recall", mode="live", max_rounds=1)
-        assert res.ok is True
+        assert res.ok is False and res.status == "max_rounds"
         assert planner.visual_memory.keys() == ["badge"]
 
         # Inject a transient flash event before Round 2
