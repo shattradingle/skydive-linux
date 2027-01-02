@@ -1788,8 +1788,9 @@ static void logical_to_panel_pointer(int32_t tr, uint32_t x, uint32_t y,
 }
 
 static void cleanup_state(AppState *st) {
-    /* Watchdog: unconditionally release all held buttons, keys, and modifiers before teardown. */
-    release_all_inputs(st, NULL, NULL, false);
+    /* Watchdog: unconditionally release all held buttons, keys, and modifiers before teardown.
+     * Sync before destroying vptr/vkbd so the compositor forwards releases prior to disconnect. */
+    (void)release_all_inputs(st, NULL, NULL, true);
 
     if (st->tj) tjDestroy(st->tj);
     free(st->work_buf);
