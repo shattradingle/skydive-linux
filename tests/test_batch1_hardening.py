@@ -173,3 +173,44 @@ def test_install_script_syntax_and_prefix_guard() -> None:
     assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
     bad = subprocess.run(["bash", str(script), "--prefix"], capture_output=True, text=True, check=False)
     assert bad.returncode == 2
+
+
+def test_live_default_prompt_has_no_arena_triggers(monkeypatch) -> None:
+    from seatbox.live_session import LIVE_SYSTEM_PROMPT, LiveOmniConfig, resolve_live_system_prompt
+    from seatbox.prompt_profiles_arena import ARENA_SYSTEM_PROMPT
+
+    monkeypatch.delenv("SEATBOX_PROMPT_PROFILE", raising=False)
+    for token in (
+        "watch_and_track",
+        "solve_schedule_grid",
+        "match_silhouettes",
+        "match_color_row",
+        "bridge_gaps",
+        "sort_topview",
+        "watch_cue_bars",
+        "Arrival notes",
+        "Top view",
+    ):
+        assert token not in LIVE_SYSTEM_PROMPT
+
+    assert resolve_live_system_prompt(LiveOmniConfig()) == LIVE_SYSTEM_PROMPT
+    assert resolve_live_system_prompt(LiveOmniConfig(prompt_profile="realtime-bench")) == ARENA_SYSTEM_PROMPT
+    monkeypatch.setenv("SEATBOX_PROMPT_PROFILE", "arena")
+    assert resolve_live_system_prompt(LiveOmniConfig()) == ARENA_SYSTEM_PROMPT
+
+
+def test_doctor_probe_audio_detects_faster_whisper(monkeypatch) -> None:
+    import importlib.util
+
+    from seatbox import doctor
+
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: object() if name == "faster_whisper" else orig_find_spec(name, package),
+    )
+    monkeypatch.setattr(doctor.shutil, "which", lambda tool: "/usr/bin/pw-record" if tool == "pw-record" else None)
+    info = doctor._probe_audio(timeout_s=0.05)
+    assert info["faster_whisper_installed"] is True
+    assert info["ptt_ready"] is True

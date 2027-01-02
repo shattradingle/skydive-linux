@@ -199,12 +199,15 @@ def _probe_audio(timeout_s: float = 0.25) -> dict[str, Any]:
         error = str(exc)
     pw_record = shutil.which("pw-record") or ""
     parec = shutil.which("parec") or ""
+    faster_whisper = bool(importlib.util.find_spec("faster_whisper"))
+    has_stt = bool(whisper_reachable or faster_whisper)
     return {
         "whisper_endpoint": whisper_url,
         "whisper_reachable": whisper_reachable,
+        "faster_whisper_installed": faster_whisper,
         "mic_capture_tool": pw_record or parec,
-        "ptt_ready": bool(whisper_reachable and (pw_record or parec)),
-        "error": "" if whisper_reachable else error,
+        "ptt_ready": bool(has_stt and (pw_record or parec)),
+        "error": "" if has_stt else error,
     }
 
 
