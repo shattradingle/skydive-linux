@@ -106,7 +106,11 @@ def _probe_tracking() -> dict[str, Any]:
 
 
 def _probe_pointing(timeout_s: float = 0.25) -> dict[str, Any]:
-    endpoint = (os.environ.get("SEATBOX_GROUNDER_URL") or "http://127.0.0.1:11480").strip()
+    endpoint = (
+        os.environ.get("SEATBOX_POINTING_URL")
+        or os.environ.get("SEATBOX_GROUNDER_URL")
+        or "http://127.0.0.1:11480"
+    ).strip()
     reachable = False
     error = ""
     try:
@@ -207,13 +211,15 @@ def _probe_audio(timeout_s: float = 0.25) -> dict[str, Any]:
 def _probe_model_readiness(pointing_info: dict[str, Any], warm_providers: dict[str, Any]) -> dict[str, Any]:
     cli_ready = [
         name for name, st in (warm_providers or {}).items()
-        if isinstance(st, dict) and st.get("installed")
+        if isinstance(st, dict) and (st.get("available") or st.get("installed"))
     ]
     has_api_key = bool(
         os.environ.get("SEATBOX_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
         or os.environ.get("GEMINI_API_KEY")
         or os.environ.get("ANTHROPIC_API_KEY")
+        or os.environ.get("GROQ_API_KEY")
+        or os.environ.get("OPENROUTER_API_KEY")
     )
     return {
         "local_grounder_reachable": bool(pointing_info.get("reachable")),

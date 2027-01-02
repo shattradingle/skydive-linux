@@ -110,9 +110,9 @@ def query_grounder_endpoint(
     }
     if model:
         payload["model"] = model
-    url = endpoint.rstrip("/")
-    if not url.endswith("/v1/chat/completions"):
-        url += "/v1/chat/completions"
+    from seatbox.live_session import normalize_openai_chat_url
+
+    url = normalize_openai_chat_url(endpoint)
 
     t0 = time.monotonic()
     resp = client.post(url, json=payload)

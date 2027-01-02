@@ -1,4 +1,4 @@
-# Seatbox-Linux Troubleshooting & Operator Runbook
+# Seatbox Troubleshooting & Operator Runbook
 
 Run `seatbox doctor --json` first. The report shows the active capture and input capabilities along with optional features.
 

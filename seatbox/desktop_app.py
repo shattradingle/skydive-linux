@@ -2,7 +2,7 @@
 
 Provides:
 - `probe_model_connections()`: honest capability/tier/cost/destination disclosure (never silently
-  auto-traps users on a tiny 2B/4B local VLM expecting __PROTECT_SEATBOX_LEVEL__ magic).
+  auto-traps users on a tiny 2B/4B local VLM expecting frontier-model performance).
 - `LocalWhisperPTT`: optional local push-to-talk client against `127.0.0.1:8093` (degrades cleanly
   to typing when Whisper is absent).
 - `run_try_offline_demo()`: zero-account, zero-network, zero-model synthetic CSV -> local draft ->

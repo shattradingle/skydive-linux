@@ -983,7 +983,7 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
     def build_connect_spec(self, config: LiveOmniConfig) -> ConnectSpec:
         model = (config.model or DEFAULT_GEMINI_MODEL).strip()
         raw_url = (config.url or "").strip()
-        is_default_host = (not raw_url) or ("generativelanguage.googleapis.com" in raw_url.lower())
+        is_default_host = (not raw_url) or _is_gemini_api_host(raw_url)
         url = raw_url or DEFAULT_GEMINI_LIVE_URL
         headers = dict(config.extra_headers or {})
         if config.api_key:
@@ -1687,9 +1687,10 @@ class _GeminiLiveCueClassifier:
             return self._ws
         import websockets
 
+        existing_params = {k.lower() for k, _ in parse_qsl(urlsplit(self._url).query, keep_blank_values=True)}
         ws_url = (
             f"{self._url}{'&' if '?' in self._url else '?'}key={quote(self._api_key, safe='')}"
-            if self._api_key and "key=" not in self._url
+            if self._api_key and "key" not in existing_params
             else self._url
         )
         ws = await websockets.connect(ws_url, open_timeout=6.0, max_size=4 * 1024 * 1024)
@@ -1717,8 +1718,12 @@ class _GeminiLiveCueClassifier:
                 ],
             }
         }
-        await ws.send(json.dumps(setup))
-        await asyncio.wait_for(ws.recv(), timeout=5.0)
+        try:
+            await ws.send(json.dumps(setup))
+            await asyncio.wait_for(ws.recv(), timeout=5.0)
+        except Exception:
+            await _close_ws_bounded(ws, timeout=0.8)
+            raise
         self._ws = ws
         return ws
 
@@ -1793,19 +1798,43 @@ class _GeminiLiveCueClassifier:
             await _close_ws_bounded(ws, timeout=0.8)
 
 
+def _is_gemini_api_host(url: str) -> bool:
+    """Return True iff *url* targets the exact `generativelanguage.googleapis.com` host."""
+    try:
+        host = (urlsplit(str(url or "").strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "generativelanguage.googleapis.com"
+
+
+def normalize_openai_chat_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL into a `/chat/completions` endpoint without doubling `/v1`."""
+    from urllib.parse import urlunsplit
+
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    path = parsed.path.rstrip("/")
+    pl = path.lower()
+    if pl.endswith("/chat/completions"):
+        new_path = path
+    elif pl.endswith("/v1") or pl.endswith("/v1beta/openai"):
+        new_path = f"{path}/chat/completions"
+    elif re.search(r"(/v1)+$", pl):
+        new_path = f"{re.sub(r'(/v1)+$', '/v1', path, flags=re.IGNORECASE)}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    # Collapse accidental duplicated /v1/v1 segments right before /chat/completions.
+    new_path = re.sub(r"(/v1){2,}(?=/chat/completions$)", "/v1", new_path, flags=re.IGNORECASE)
+    return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
+
+
 class _OpenAICompatCueClassifier:
     """Lightweight OpenAI-compatible local VLM cue classifier (zero cloud quota)."""
 
     def __init__(self, base_url: str, model: str = "local", api_key: str = "") -> None:
-        cleaned = str(base_url or "").strip().rstrip("/")
-        if cleaned.endswith("/v1/chat/completions"):
-            self._endpoint = cleaned
-        elif cleaned.endswith("/chat/completions"):
-            self._endpoint = cleaned
-        elif cleaned.endswith("/v1"):
-            self._endpoint = f"{cleaned}/chat/completions"
-        else:
-            self._endpoint = f"{cleaned}/v1/chat/completions"
+        self._endpoint = normalize_openai_chat_url(base_url)
         self._model = str(model or "local").strip()
         self._api_key = str(api_key or "")
         self._client: Any = None
@@ -1815,7 +1844,7 @@ class _OpenAICompatCueClassifier:
         if self._client is None:
             import httpx
 
-            self._client = httpx.AsyncClient(timeout=4.5)
+            self._client = httpx.AsyncClient(timeout=4.5, trust_env=False)
         return self._client
 
     async def classify(self, jpeg_bytes: bytes, prompt: str) -> dict[str, Any] | None:
@@ -1845,6 +1874,9 @@ class _OpenAICompatCueClassifier:
                 client = await self._ensure_client()
                 resp = await client.post(self._endpoint, json=payload, headers=headers)
                 if resp.status_code != 200:
+                    logging.getLogger(__name__).warning(
+                        "Cue classifier HTTP %s from %s", resp.status_code, self._endpoint
+                    )
                     return None
                 data = resp.json()
                 txt = str(data["choices"][0]["message"]["content"] or "").strip()
@@ -1866,7 +1898,8 @@ class _OpenAICompatCueClassifier:
                 if mk:
                     return {"seen": txt[:24], "key": mk.group(1)}
                 return None
-            except Exception:
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Cue classifier call failed (%s): %s", self._endpoint, exc)
                 return None
 
     async def close(self) -> None:
@@ -1958,7 +1991,7 @@ class LiveOmniSession:
             elif (
                 self.config.protocol == "gemini_live"
                 and self.config.api_key
-                and "generativelanguage.googleapis.com" in eff_clf_url
+                and _is_gemini_api_host(eff_clf_url)
             ):
                 self._cue_classifier = _GeminiLiveCueClassifier(
                     eff_clf_url, self.config.model, self.config.api_key

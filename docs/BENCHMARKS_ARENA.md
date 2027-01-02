@@ -22,7 +22,7 @@ Three consecutive full 13-task sweeps from a clean detached checkout of commit *
 | `cert-65` | **763.1** | 603.4 | 13 / 13 | none | none | `0` |
 | `cert-66` | **745.2** | 716.4 | 13 / 13 | none | none | `0` |
 | `cert-67` | **733.9** | 602.8 | 13 / 13 | none | none | `0` |
-| **3-sweep mean** | **747.40** | **640.87** | **39 / 39** | none | none | **3 / 3 `0`** |
+| **3-sweep mean** | **747.41** | **640.87** | **39 / 39** | none | none | **3 / 3 `0`** |
 
 Reference ceiling reported by the suite: `reference_all13=814.7`, `reference_core5=935.4`.
 
@@ -48,7 +48,7 @@ Reference ceiling reported by the suite: `reference_all13=814.7`, `reference_cor
 
 ### Honest Delta Notes (`7a7b82b` vs `e6e7c86`)
 
-- **`7a7b82b` (`747.40`) trailed `e6e7c86` (`789.40`) by `-42.00` points** (`core5` `-57.20`). Follow-up investigation showed neither `E3` nor `C2` is a `v0.7` code regression, though the two commits' harnesses differed (see `E3` below), so scores remain strictly separated by commit:
+- **`7a7b82b` (`747.41`) trailed `e6e7c86` (`789.41`) by `-42.00` points** (`core5` `-57.20`). Follow-up investigation showed neither `E3` nor `C2` is a `v0.7` code regression, though the two commits' harnesses differed (see `E3` below), so scores remain strictly separated by commit:
   - **`E3` (`788.0` vs `846.3`, `-58.3`) — harness observer cursor-leak (confirmed by A/B):** Every `E3` hot-path file has zero behavioral diff between `e6e7c86` and `7a7b82b`. `cert-45..63` ran under `run_eval.py`, whose read-only observer called `zwlr_screencopy_manager_v1_capture_output(..., overlay_cursor=1)` at 10 Hz; in headless Sway/wlroots, that permanently composites the 136-px white cursor arrow into subsequent frames even for `overlay_cursor=False` and `CAP_RAW`. `cert-64..67` ran without that observer.
     - Historical observer-ON (`cert-45,50,55,58,61,62,63`, `n=7`): `white(>180)=136` on `initial.jpg`, `L4` mean **`823.9`** (`788–871`), `Wrong field` `0–5%`, `Coverage` `75–85%`, `Exposure` `3.02–4.96 s`, `L4` `pointermove` x-jumps (`>200px`) `2–6` (`all-round` `13–21`).
     - Observer-OFF (`cert-64..67`, `n=4`): `white(>180)=0`, `L4` mean **`680.8`** (`678–686`), `Wrong field` `6–9%`, `Coverage` `66–71%`, `Exposure` `5.89–6.84 s`, `L4` `pointermove` x-jumps `7–12` (`all-round` `25–29`).

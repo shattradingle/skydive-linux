@@ -286,7 +286,7 @@ TOOLS = [
     },
     {
         "name": "seatbox_timing",
-        "description": "Return AVASTiming multi-stage latency telemetry (capture, TurboJPEG encode, execution, actions/min).",
+        "description": "Return multi-stage latency telemetry (capture, TurboJPEG encode, execution, actions/min).",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -417,7 +417,7 @@ TOOLS = [
                     "default": "mouse_and_keyboard",
                 },
                 "verify_effects": {"type": "boolean", "default": True},
-                "planner_cli": {"type": "string", "enum": ["auto", "claude", "codex", "opencode", "off"]},
+                "planner_cli": {"type": "string", "enum": ["auto", "claude", "codex", "opencode", "agy", "off"]},
                 "planner_url": {"type": "string"},
                 "planner_model": {"type": "string"},
                 "planner_api_key": {"type": "string"},
@@ -1029,6 +1029,13 @@ class SeatboxMCPServer:
             return {"content": [{"type": "text", "text": json.dumps({"seat_id": seat_key, "active_window": win, "ax": ax_res})}]}
 
         if name == "seatbox_run_subtask":
+            rt, _seat_key = self._get_runtime(seat_id)
+            assert rt.baton is not None
+            b_ok, b_err = rt.baton.check_agent_allowed()
+            if not b_ok:
+                return {"content": [{"type": "text", "text": json.dumps({
+                    "ok": False, "status": "blocked", "type": "run_subtask", "error": b_err, "reason": "human_baton_hold",
+                })}]}
             sub = SeatboxAgent(
                 config=AgentConfig(
                     api_base=str(args.get("api_base") or ""),
@@ -1037,7 +1044,7 @@ class SeatboxMCPServer:
                     include_ax=bool(args.get("include_ax", False)),
                     max_turns=int(args.get("max_turns", 15)),
                 ),
-                runtime=self._rt,
+                runtime=rt,
             )
             try:
                 res = await sub.run(str(args["goal"]))

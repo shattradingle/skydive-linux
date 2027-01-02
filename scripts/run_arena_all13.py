@@ -934,7 +934,7 @@ async def run_one(args, port, code, *, preflight_summary: dict[str, Any] | None 
 
 
 def revision(where):
-    return subprocess.check_output(["git", "-C", str(where), "rev-parse", "HEAD"], text=True).strip()
+    return subprocess.check_output(["git", "-C", str(where), "rev-parse", "HEAD"], text=True, timeout=15).strip()
 
 
 def _manifest_for_resume_compare(data: dict[str, Any]) -> dict[str, Any]:
@@ -960,7 +960,7 @@ def initialize(args, *, preflight: PreflightResult | None = None):
         reference_sha256=digest(arena / "README.md"),
         width=args.width,
         height=args.height,
-        chromium=subprocess.check_output([args.chromium, "--version"], text=True).strip(),
+        chromium=subprocess.check_output([args.chromium, "--version"], text=True, timeout=15).strip(),
         timeout=args.task_timeout,
         model=_resolve_model(transport, args.planner_model),
         fallback_models=list(args.planner_fallbacks),

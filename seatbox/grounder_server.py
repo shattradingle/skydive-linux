@@ -27,8 +27,10 @@ def _linux_set_pdeathsig() -> None:
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("prctl PR_SET_PDEATHSIG unavailable: %s", exc)
 
 
 def _cleanup_managed_procs() -> None:
@@ -37,11 +39,14 @@ def _cleanup_managed_procs() -> None:
             try:
                 proc.terminate()
                 proc.wait(timeout=2.0)
-            except Exception:
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("grounder terminate failed, killing: %s", exc)
                 try:
                     proc.kill()
-                except Exception:
-                    pass
+                except Exception as kill_exc:
+                    logging.getLogger(__name__).debug("grounder kill failed: %s", kill_exc)
     _MANAGED_PROCS.clear()
 
 

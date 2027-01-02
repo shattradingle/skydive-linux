@@ -1,0 +1,175 @@
+"""Regression tests for Batch 1 security, runtime, CLI, and hardening fixes."""
+from __future__ import annotations
+
+import asyncio
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from seatbox import __version__
+from seatbox.confirm_ui import _zenity_confirm
+from seatbox.doctor import _probe_model_readiness
+from seatbox.live_session import GeminiLiveAdapter, LiveOmniConfig, _is_gemini_api_host, normalize_openai_chat_url
+from seatbox.model_manager import remove_pack
+from seatbox.policy import SecurityPolicy
+from seatbox.voice_engine import LocalVoiceEngine, VoiceEngineConfig
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_version_is_0_7_0() -> None:
+    assert __version__ == "0.7.0"
+
+
+def test_gemini_api_host_exact_match() -> None:
+    assert _is_gemini_api_host("wss://generativelanguage.googleapis.com/ws/foo") is True
+    assert _is_gemini_api_host("wss://GENERATIVELANGUAGE.GOOGLEAPIS.COM/ws/foo") is True
+    assert _is_gemini_api_host("wss://generativelanguage.googleapis.com.evil.example/ws") is False
+    assert _is_gemini_api_host("wss://evil-generativelanguage.googleapis.com/ws") is False
+
+    adapter = GeminiLiveAdapter()
+    cfg = LiveOmniConfig(
+        protocol="gemini_live",
+        url="wss://generativelanguage.googleapis.com.evil.example/ws",
+        api_key="TEST_SECRET_VALUE",
+    )
+    spec = adapter.build_connect_spec(cfg)
+    assert "key=" not in spec.url
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://127.0.0.1:11481", "http://127.0.0.1:11481/v1/chat/completions"),
+        ("http://127.0.0.1:11481/v1", "http://127.0.0.1:11481/v1/chat/completions"),
+        ("http://127.0.0.1:11481/V1/", "http://127.0.0.1:11481/V1/chat/completions"),
+        ("http://127.0.0.1:11481/v1/v1", "http://127.0.0.1:11481/v1/chat/completions"),
+        ("http://127.0.0.1:11481/v1/chat/completions", "http://127.0.0.1:11481/v1/chat/completions"),
+        ("http://127.0.0.1:11481/v1/v1/chat/completions", "http://127.0.0.1:11481/v1/chat/completions"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://example.test/v1?api-version=2025-01-01",
+            "https://example.test/v1/chat/completions?api-version=2025-01-01",
+        ),
+    ],
+)
+def test_normalize_openai_chat_url(raw: str, expected: str) -> None:
+    assert normalize_openai_chat_url(raw) == expected
+
+
+def test_remove_pack_blocks_traversal_and_unknown_profiles(tmp_path: Path) -> None:
+    outside = tmp_path / "keep_me"
+    outside.mkdir()
+    models = tmp_path / "models"
+    models.mkdir()
+    for bad in ("../keep_me", "dive-vision-0.8b/sub", "a\\b", "..", ".removed", ""):
+        res = remove_pack(bad, models_dir=models)
+        assert res["ok"] is False
+    assert outside.exists()
+
+
+def test_doctor_reads_available_key_from_warm_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("SEATBOX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    info = _probe_model_readiness(
+        {"reachable": False},
+        {"codex": {"available": True}, "claude": {"available": False}},
+    )
+    assert info["local_cli_providers"] == ["codex"]
+    assert info["any_model_ready"] is True
+
+
+def test_voice_engine_speak_pipes_audio_to_player() -> None:
+    eng = LocalVoiceEngine(VoiceEngineConfig(enable_tts=True))
+    calls: list[tuple[list[str], bytes | None]] = []
+
+    def fake_run(cmd: list[str], **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        if "piper" in cmd[0]:
+            return SimpleNamespace(returncode=0, stdout=b"PCM_AUDIO")
+        return SimpleNamespace(returncode=0, stdout=b"")
+
+    with (
+        patch("seatbox.voice_engine.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("piper", "pw-play") else None),
+        patch("seatbox.voice_engine.subprocess.run", side_effect=fake_run),
+    ):
+        res = eng.speak("hello")
+    assert res["ok"] is True
+    assert res["player"] == "pw-play"
+    assert len(calls) == 2
+    assert calls[1][0][0] == "/usr/bin/pw-play"
+    assert calls[1][1] == b"PCM_AUDIO"
+
+
+def test_voice_engine_transcribe_file_awaits_http_ptt(tmp_path: Path) -> None:
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF0000WAVE")
+    eng = LocalVoiceEngine(VoiceEngineConfig())
+
+    async def fake_transcribe(_data: bytes) -> dict:
+        return {"ok": True, "text": "scroll down"}
+
+    fake_ptt = MagicMock()
+    fake_ptt.is_available.return_value = True
+    fake_ptt.transcribe_wav.side_effect = fake_transcribe
+
+    with (
+        patch("seatbox.voice_engine.importlib.util.find_spec", return_value=None),
+        patch("seatbox.voice_engine.LocalWhisperPTT", return_value=fake_ptt),
+    ):
+        res = eng.transcribe_file(wav)
+    assert res["ok"] is True
+    assert res["backend"] == "whisper_http"
+    assert res["text"] == "scroll down"
+
+
+def test_policy_blocks_seatbox_and_dotfile_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config" / "seatbox"
+    cfg.mkdir(parents=True)
+    secret_cfg = cfg / "profiles.json"
+    secret_cfg.write_text("{}", encoding="utf-8")
+    netrc = fake_home / ".netrc"
+    netrc.write_text("machine example.test", encoding="utf-8")
+    dotenv = fake_home / ".env"
+    dotenv.write_text("FOO=bar", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    pol = SecurityPolicy()
+    for p in (secret_cfg, netrc, dotenv):
+        ok, reason = pol.check_upload_file(str(p))
+        assert ok is False, f"expected blocked for {p}, got {reason}"
+
+
+def test_zenity_confirm_passes_no_markup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    captured: list[str] = []
+
+    async def fake_exec(*args: str, **_kwargs):
+        captured.extend(args)
+        proc = MagicMock()
+        proc.wait = AsyncMock(return_value=1)
+        return proc
+
+    with (
+        patch("seatbox.confirm_ui.shutil.which", return_value="/usr/bin/zenity"),
+        patch("seatbox.confirm_ui.asyncio.create_subprocess_exec", side_effect=fake_exec),
+    ):
+        ok = asyncio.run(_zenity_confirm("Title", "<b>untrusted</b>"))
+    assert ok is False
+    assert "--no-markup" in captured
+
+
+def test_install_script_syntax_and_prefix_guard() -> None:
+    script = REPO_ROOT / "scripts" / "install-linux.sh"
+    assert shutil.which("bash"), "bash is required on Linux"
+    assert subprocess.run(["bash", "-n", str(script)], check=False).returncode == 0
+    bad = subprocess.run(["bash", str(script), "--prefix"], capture_output=True, text=True, check=False)
+    assert bad.returncode == 2

@@ -33,7 +33,7 @@ seatbox doctor --json
 ```bash
 # Debian / Ubuntu build deps
 sudo apt-get install gcc make pkg-config libwayland-dev wayland-protocols \
-  libwayland-bin libxkbcommon-dev libturbojpeg0-dev
+  libwayland-bin libxkbcommon-dev libturbojpeg0-dev libcairo2-dev python3-venv
 
 make -C native -j4 all
 python3 -m venv --system-site-packages .venv
@@ -57,7 +57,7 @@ seatbox desktop --offline-demo       # zero-account offline draft exercise
 seatbox providers list               # detected CLIs, API presets, saved profiles
 seatbox voice status                 # local STT / capture / TTS status
 seatbox sessions list                # saved persistent sessions
-seatbox connect claude               # register MCP server in host config
+seatbox connect claude-code          # register MCP server in host config
 ```
 
 ## Architecture
@@ -81,7 +81,7 @@ python3 bench_latency.py -n 100 --diff --json
 python3 bench_click.py -n 50 --refresh 165 --seed 45
 python3 bench_rl_scorecard.py --capture-on-step --json-out replay.json
 python3 bench_models.py --providers codex,claude,agy,opencode --md docs/MODELS.md
-python3 bench_screenspot.py --dataset screenspot.jsonl --profile qwen3vl-2b
+python3 bench_screenspot.py --dataset /path/to/screenspot.jsonl --profile qwen3vl-2b   # user-supplied dataset
 ```
 
 | Workload | Scope & Config | Samples | p50 | p95 | Notes |
@@ -96,29 +96,29 @@ python3 bench_screenspot.py --dataset screenspot.jsonl --profile qwen3vl-2b
 
 ### Real-Time Arena
 
-Three consecutive clean-checkout 13-task sweeps per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
+Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–1000 scale) per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
 
 | Commit | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| **`e6e7c86`** (`v0.5-certified-789`) | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.40** | **698.07** | **39/39** | Certified baseline |
-| **`7a7b82b`** (`v0.7` re-cert) | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.40** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (`E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` `/v1/v1` config run excluded) |
+| **`e6e7c86`** (`v0.5-certified-789`) | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.41** | **698.07** | **39/39** | Prior certified baseline (under `run_eval.py` observer) |
+| **`7a7b82b`** (`v0.7` re-cert) | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
 
-Per-task breakdown, `cert-64` note, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
+*Note:* Post-`7a7b82b` commits fix `/v1` URL normalization (the `cert-64` config failure mode) and Batch 1 hardening/docs; they have not been re-swept on Arena yet. Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
 
 More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
 ## How It Compares
 
-| Feature | `seatbox` | `BUADive` | `Freefall` |
-| --- | --- | --- | --- |
-| Target OS | Linux (Wayland / wlroots) | Windows, macOS, Linux | macOS |
-| Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No (single desktop) | No |
-| MCP + HTTP/WS server | Yes (22 tools) | No | No |
-| Full-duplex live AV + 60-FPS controllers | Yes (Arena **789.4** on `e6e7c86`) | Planned in `DIVE5.md` | No |
-| Built-in cross-platform tray / notch app | No (Wayland overlay/bar) | Yes (Rust) | Yes |
-| Local sub-1B trained grounder weights | Pluggable (`dive-vision-0.8b`, `qwen3vl-2b/4b`, `showui-2b`) | Ships `Dive-Vision-0.8B` | No |
+| Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [Freefall](https://github.com/walidboulanouar/freefall) |
+| --- | --- | --- | --- | --- |
+| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Windows, macOS, Linux | macOS *(Win/Linux preview)* |
+| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | Open source | MIT |
+| Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No | No | No |
+| MCP + HTTP/WS server | Yes (22 tools) | No | No | MCP |
+| Real-time Arena (13 tasks, 0–1000) | **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
+| Tray / notch desktop app | Wayland overlay/bar | Yes | Yes (Rust) | Yes |
 
-If you want a packaged Windows/macOS voice companion, use `BUADive`. If you want fast Linux/Wayland automation, isolated seats, MCP, or real-time live audio/video control, use `seatbox`.
+*\*Disclosure:* `seatbox/live_session.py` `LIVE_SYSTEM_PROMPT` currently includes task-shaped controller triggers tuned during Arena development (`v0.5`). Treat `seatbox`'s Arena scores alongside that disclosure and the `EVALUATION.md` general-desktop tests.
 
 ## Tests
 

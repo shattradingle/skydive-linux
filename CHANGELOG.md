@@ -1,8 +1,31 @@
 # Changelog
 
-All notable changes to `skydive-linux` are documented in this file.
+All notable changes to `seatbox` (formerly `skydive-linux`) are documented in this file.
 
-## [v0.3.0] - 2026-12-25
+## [v0.7.0] - 2027-01-01
+
+### Added
+- **Package & Binary Rename (`skydive` → `seatbox`):** Renamed Python package, CLI (`seatbox`), native binaries (`native/seatbox_wl`, `native/seatbox_overlay`), SHM prefixes (`seatbox-raw-`), and `SEATBOX_*` environment variables.
+- **Linux Installer & Desktop Integration:** Added `scripts/install-linux.sh` (`--dry-run`, `--voice`, `--hyprland-bind`), `seatbox connect`, `seatbox control`, `seatbox install-hypr-binds`, `seatbox providers`, `seatbox voice`, `seatbox sessions`, `seatbox memory`, `seatbox models`, and `seatbox desktop`.
+- **Memory, Sessions & BYO Providers:** Added SQLite FTS5/BM25 app memory (`seatbox/app_memory.py`), persistent cross-provider sessions (`seatbox/session_store.py`), OS keyring secret storage via `secret-tool` (`seatbox/keyring_store.py`), warm CLI providers (`seatbox/warm_providers.py`), and pinned SHA-256 local grounder model packs (`seatbox/model_manager.py`).
+- **Voice, Multi-Locale & Demo Media:** Added optional `faster-whisper` local voice (`seatbox[voice]`), bundled locale command tables (`seatbox/locales/commands.json`), `docs/MODELS.md`, `docs/BENCHMARKS_ARENA.md`, and `docs/media/seatbox-demo.gif`.
+
+### Fixed
+- **Security & Hardening:** Enforced exact hostname checks before attaching Gemini Live API keys in `seatbox/live_session.py`, added profile allowlist/traversal guards to `model_manager.remove_pack()`, added `--no-markup` to `zenity` confirmation prompts, added baton check to `seatbox_run_subtask`, and expanded upload deny list in `seatbox/policy.py`.
+- **Cue Classifier, Doctor, Voice & Installer:** Fixed `/v1` & `/v1beta/openai` URL normalization with `trust_env=False` and failure logging in `_OpenAICompatCueClassifier` and `bench_screenspot.py`; closed leaked setup WS on timeout; fixed `seatbox doctor` `available` vs `installed` key mismatch; fixed unawaited `transcribe_wav()` and piped `piper` playback in `seatbox/voice_engine.py`; fixed `install-linux.sh` (`wl-copy`/`wl-paste`, `seatbox_overlay` symlink, quoted `Exec=`, `--prefix` guard, `SC1087`).
+- **CI & Docs:** Added `libcairo2-dev`, wheel ZIP inspection, and wheel-isolated `pytest` (`--override-ini=pythonpath=`) to CI; bumped `__version__` to `0.7.0`; refreshed `docs/media/seatbox-architecture-benchmarks.png` and `README.md` (`seatbox connect claude-code`, Arena `E3` observer cursor-leak A/B).
+
+## [v0.6.0] - 2026-12-31
+
+### Added
+- Desktop/realtime profile split, strict verification contract, fail-closed privacy masking, unified Door 1 cockpit, Try Offline demo, PiP cockpit, private Unix control socket, and warm BYOS provider pool.
+
+## [v0.5.0] - 2026-12-30
+
+### Added
+- Full-duplex live audio/video sessions (`live-gemini`, `live-openai`), 60-FPS local reactive controllers, `FastOCR` (`libtesseract`), `ChunkPlanner`, floating Wayland command bar, and self-masking C99 `zwlr_layer_shell_v1` overlay (`e6e7c86`, tagged `v0.5-certified-789`).
+
+## [v0.3.0] - 2026-12-25 *(published as `skydive-linux`)*
 
 ### Added
 - **Isolated Headless Sway Seats & Swarm Hub (`skydive/seat.py`, `skydive/hub.py`, `skydive/session_registry.py`):** Per-seat headless Sway compositors with private D-Bus/AT-SPI2 registries, clipboards, concurrency limits, memory headroom checks, and crash reaping.

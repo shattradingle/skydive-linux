@@ -18,7 +18,13 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --voice) INSTALL_VOICE=1; shift ;;
     --hyprland-bind) HYPRLAND_BIND=1; shift ;;
-    --prefix) PREFIX="$2"; shift 2 ;;
+    --prefix)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "--prefix requires a directory argument" >&2
+        exit 2
+      fi
+      PREFIX="$2"; shift 2
+      ;;
     -h|--help)
       sed -n '3,6p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -37,25 +43,28 @@ run() {
 
 echo "Checking build/runtime tools..."
 missing=()
-for tool in gcc make pkg-config python3; do
+for tool in gcc make pkg-config python3 wayland-scanner; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [[ "${#missing[@]}" -gt 0 ]]; then
   echo "Missing required tools: ${missing[*]}" >&2
-  echo "Debian/Ubuntu: sudo apt-get install gcc make pkg-config libwayland-dev wayland-protocols libwayland-bin libxkbcommon-dev libturbojpeg0-dev python3-venv" >&2
-  echo "Arch:          sudo pacman -S gcc make pkgconf wayland wayland-protocols libxkbcommon libjpeg-turbo python" >&2
+  echo "Debian/Ubuntu: sudo apt-get install gcc make pkg-config libwayland-dev wayland-protocols libwayland-bin libxkbcommon-dev libturbojpeg0-dev libcairo2-dev python3-venv" >&2
+  echo "Arch:          sudo pacman -S gcc make pkgconf wayland wayland-protocols libxkbcommon libjpeg-turbo cairo python" >&2
   exit 1
 fi
 
 opt_missing=()
-for tool in sway wl-clipboard secret-tool ffmpeg tesseract; do
+for tool in sway wl-copy wl-paste secret-tool ffmpeg tesseract; do
   command -v "$tool" >/dev/null 2>&1 || opt_missing+=("$tool")
 done
+if ! pkg-config --exists cairo 2>/dev/null; then
+  opt_missing+=("libcairo2-dev (for seatbox_overlay)")
+fi
 if [[ "${#opt_missing[@]}" -gt 0 ]]; then
   echo "Optional tools not found (features degrade cleanly): ${opt_missing[*]}"
 fi
 
-echo "Building native/seatbox_wl..."
+echo "Building native/seatbox_wl (and seatbox_overlay when cairo is installed)..."
 run make -C "$REPO_ROOT/native" -j4 all
 
 echo "Setting up Python venv at $PREFIX/venv..."
@@ -67,21 +76,25 @@ if [[ "$INSTALL_VOICE" -eq 1 ]]; then
   extras="all,voice"
 fi
 run "$PREFIX/venv/bin/pip" install --upgrade pip
-run "$PREFIX/venv/bin/pip" install -e "$REPO_ROOT[$extras]"
+run "$PREFIX/venv/bin/pip" install -e "${REPO_ROOT}[${extras}]"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] ln -sf $REPO_ROOT/native/seatbox_wl $BIN_DIR/seatbox_wl"
+  echo "[dry-run] ln -sf $REPO_ROOT/native/seatbox_overlay $BIN_DIR/seatbox_overlay (if built)"
   echo "[dry-run] ln -sf $PREFIX/venv/bin/seatbox $BIN_DIR/seatbox"
   echo "[dry-run] write $APP_DIR/seatbox.desktop"
 else
   ln -sf "$REPO_ROOT/native/seatbox_wl" "$BIN_DIR/seatbox_wl"
+  if [[ -x "$REPO_ROOT/native/seatbox_overlay" ]]; then
+    ln -sf "$REPO_ROOT/native/seatbox_overlay" "$BIN_DIR/seatbox_overlay"
+  fi
   ln -sf "$PREFIX/venv/bin/seatbox" "$BIN_DIR/seatbox"
   cat > "$APP_DIR/seatbox.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Seatbox
 Comment=Wayland desktop automation and live control bar
-Exec=$BIN_DIR/seatbox desktop
+Exec="$BIN_DIR/seatbox" desktop
 Terminal=false
 Categories=Utility;Development;
 EOF

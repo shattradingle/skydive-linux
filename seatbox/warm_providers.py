@@ -14,6 +14,8 @@ short 1–6 turn tasks.
 """
 from __future__ import annotations
 
+from . import __version__ as _SEATBOX_VERSION
+
 import asyncio
 import base64
 import contextlib
@@ -288,7 +290,7 @@ class WarmAcpClient(BaseWarmClient):
             {
                 "protocolVersion": 1,
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}},
-                "clientInfo": {"name": "seatbox", "title": "Seatbox-Linux", "version": "0.6.0"},
+                "clientInfo": {"name": "seatbox", "title": "Seatbox", "version": _SEATBOX_VERSION},
             },
             timeout_s=timeout_s,
         )
@@ -730,7 +732,7 @@ class WarmCodexClient(BaseWarmClient):
         self._reader_task = asyncio.create_task(self._reader_loop())
         await self._request(
             "initialize",
-            {"clientInfo": {"name": "seatbox", "version": "0.6.0"}},
+            {"clientInfo": {"name": "seatbox", "version": _SEATBOX_VERSION}},
             timeout_s=timeout_s,
         )
 

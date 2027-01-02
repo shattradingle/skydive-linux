@@ -20,13 +20,13 @@ from typing import Any
 from .fast_actor import default_abort_file
 from .timing import monotonic_ms
 
-HYPR_BINDS_SNIPPET = """# Seatbox-Linux v0.6 floating overlay rules & instant control binds (put in ~/.config/hypr/hyprland.conf)
+HYPR_BINDS_SNIPPET = """# Seatbox floating overlay rules & instant control binds (put in ~/.config/hypr/hyprland.conf)
 bind = CTRL, Space, exec, seatbox control toggle-bar
 bind = SUPER, Escape, exec, seatbox control abort
 bind = SUPER SHIFT, P, exec, seatbox control toggle-pip
-windowrulev2 = float, title:^(Seatbox Bar|Seatbox PiP Cockpit|Seatbox Seatbox)$
-windowrulev2 = pin, title:^(Seatbox Bar|Seatbox PiP Cockpit|Seatbox Seatbox)$
-windowrulev2 = center, title:^(Seatbox Bar|Seatbox Seatbox)$
+windowrulev2 = float, title:^(Seatbox Bar|Seatbox PiP Cockpit|Seatbox)$
+windowrulev2 = pin, title:^(Seatbox Bar|Seatbox PiP Cockpit|Seatbox)$
+windowrulev2 = center, title:^(Seatbox Bar|Seatbox)$
 windowrulev2 = size 680 120, title:^(Seatbox Bar)$
 """
 

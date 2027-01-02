@@ -326,7 +326,7 @@ Return ONLY valid JSON:
     {"kind": "click", "target": "Analytics"},
     {"kind": "wait_settle"},
     {"kind": "click_many", "targets": ["Views", "Likes", "Apply Filter"]},
-    {"kind": "fill_many", "fields": [["Recipient", "a@b.com"], ["Subject", "Hi"]]},
+    {"kind": "fill_many", "fields": [["Recipient", "alice@example.com"], ["Subject", "Hi"]]},
     {"kind": "fill_cells", "fields": [["@xy:320,280", "4500"], ["@xy:420,280", "120"]]},
     {"kind": "select_option", "target": "Highest level of education", "text": "Master's degree"},
     {"kind": "drag", "target": "Card A", "drag_to": "In Progress"},

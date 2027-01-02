@@ -35,8 +35,10 @@ def _load_locale_commands() -> tuple[dict[str, str], list[tuple[str, str]]]:
                     norm = _normalize_phrase(phrase)
                     if norm and direction in ("up", "down", "left", "right"):
                         scroll_prefixes.append((norm, direction))
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError) as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("Failed to load locale commands from %s: %s", _LOCALES_FILE, exc)
     # Longest prefix first so specific CJK/locale phrases win over shorter stems.
     scroll_prefixes.sort(key=lambda item: len(item[0]), reverse=True)
     return shortcuts, scroll_prefixes

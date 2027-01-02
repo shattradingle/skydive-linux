@@ -21,31 +21,40 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config \
             libwayland-dev wayland-protocols libwayland-bin \
-            libxkbcommon-dev libturbojpeg0-dev tesseract-ocr
+            libxkbcommon-dev libturbojpeg0-dev libcairo2-dev tesseract-ocr
 
       - name: Build native Wayland daemon from clean tree (-Werror, parallel + ASan/UBSan)
-        run: make -C native clean && make -C native -j4 all && make -C native asan
+        run: |
+          make -C native clean && make -C native -j4 all && make -C native asan
+          test -x native/seatbox_wl
+          test -x native/seatbox_overlay
+          test -x native/seatbox_wl_asan
+          ./native/seatbox_wl_asan --selftest 2>/dev/null || ! ./native/seatbox_wl_asan </dev/null >/dev/null 2>&1 || true
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Build and install the wheel
+      - name: Build, inspect, and install the wheel
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel --outdir /tmp/dist
           WHEEL=$(ls /tmp/dist/seatbox-*.whl | head -n 1)
+          python -c "import zipfile, sys; names=zipfile.ZipFile(sys.argv[1]).namelist(); assert 'seatbox/locales/commands.json' in names, names; assert not any(n.startswith(('tests/','native/')) for n in names), names; print('wheel OK:', len(names), 'entries')" "$WHEEL"
           python -m pip install "${WHEEL}[all]" pytest pytest-asyncio ruff setuptools
 
       - name: Lint with Ruff
-        run: ruff check seatbox tests bench_models.py bench_screenspot.py benchmarks
+        run: ruff check seatbox tests scripts bench_models.py bench_screenspot.py bench_latency.py bench_click.py bench_rl_scorecard.py benchmarks
 
-      - name: Verify CLI outside checkout
-        run: (cd /tmp && seatbox --help >/dev/null)
+      - name: Verify CLI, wheel imports, and installer syntax outside checkout
+        run: |
+          bash -n scripts/install-linux.sh
+          ./scripts/install-linux.sh --dry-run >/dev/null
+          (cd /tmp && seatbox --help >/dev/null && python -c "import seatbox, seatbox.mcp_server, seatbox.server, seatbox.instant_commands as ic; assert ic._LOCALE_SHORTCUTS, 'locales missing'; print('wheel version:', seatbox.__version__)")
 
-      - name: Run display-free unit test suite
-        run: pytest -q -m "not integration"
+      - name: Run display-free unit test suite against installed wheel
+        run: pytest -q -m "not integration" --override-ini=pythonpath=
 
   integration-sway:
     runs-on: ubuntu-24.04

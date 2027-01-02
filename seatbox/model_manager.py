@@ -203,14 +203,23 @@ def verify_pack(
 
 
 def remove_pack(profile: str, *, models_dir: Path | None = None) -> dict[str, Any]:
-    root = models_dir or default_models_dir()
-    pdir = root / profile
+    import re
+
+    name = str(profile or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) or ".." in name:
+        return {"ok": False, "profile": name, "error": "invalid_profile_name"}
+    root = (models_dir or default_models_dir()).resolve()
+    pdir = (root / name).resolve()
+    if pdir.parent != root:
+        return {"ok": False, "profile": name, "error": "path_escape_blocked"}
     if not pdir.exists():
-        return {"ok": True, "profile": profile, "removed": False}
+        return {"ok": True, "profile": name, "removed": False}
     trash = root / ".removed"
     trash.mkdir(parents=True, exist_ok=True)
-    dest = trash / profile
+    dest = (trash / name).resolve()
+    if dest.parent != trash.resolve():
+        return {"ok": False, "profile": name, "error": "path_escape_blocked"}
     if dest.exists():
         shutil.rmtree(dest)
     shutil.move(str(pdir), str(dest))
-    return {"ok": True, "profile": profile, "removed": True, "archived_to": str(dest)}
+    return {"ok": True, "profile": name, "removed": True, "archived_to": str(dest)}

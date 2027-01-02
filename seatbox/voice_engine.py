@@ -160,7 +160,15 @@ class LocalVoiceEngine:
 
         http_ptt = LocalWhisperPTT(self.config.whisper_url)
         if http_ptt.is_available():
-            res = http_ptt.transcribe_wav(path.read_bytes())
+            import asyncio
+
+            wav_bytes = path.read_bytes()
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                res = asyncio.run(http_ptt.transcribe_wav(wav_bytes))
+            else:
+                return {"ok": False, "text": "", "error": "use_async_transcribe_file_inside_event_loop"}
             if res.get("ok"):
                 res["backend"] = "whisper_http"
                 res["instant_command"] = match_instant_voice_command(res.get("text", ""))
@@ -168,15 +176,15 @@ class LocalVoiceEngine:
         return {"ok": False, "text": "", "error": "no_voice_backend_available"}
 
     def speak(self, text: str) -> dict[str, Any]:
-        """Optional short local status readout via `piper` (no-op unless `enable_tts=True`)."""
+        """Optional short local status readout via `piper` piped to `pw-play`/`aplay` (no-op unless `enable_tts=True`)."""
         if not self.config.enable_tts:
             return {"ok": False, "skipped": True, "reason": "tts_disabled"}
         clean = str(text or "").strip()
         if not clean:
             return {"ok": False, "skipped": True, "reason": "empty_text"}
         piper = shutil.which("piper")
-        aplay = shutil.which("pw-play") or shutil.which("aplay")
-        if piper and aplay:
+        player = shutil.which("pw-play") or shutil.which("aplay")
+        if piper and player:
             est_dur = max(0.6, min(8.0, len(clean) * 0.065))
             self.mark_tts_speaking(est_dur)
             try:
@@ -187,7 +195,11 @@ class LocalVoiceEngine:
                     timeout=10.0,
                     check=False,
                 )
-                return {"ok": p.returncode == 0, "backend": "piper", "bytes": len(p.stdout)}
+                if p.returncode != 0 or not p.stdout:
+                    return {"ok": False, "backend": "piper", "bytes": len(p.stdout), "error": "piper_failed"}
+                play_cmd = [player, "-"] if Path(player).name == "pw-play" else [player, "-q", "-f", "S16_LE", "-r", "22050", "-c", "1"]
+                pr = subprocess.run(play_cmd, input=p.stdout, capture_output=True, timeout=15.0, check=False)
+                return {"ok": pr.returncode == 0, "backend": "piper", "player": Path(player).name, "bytes": len(p.stdout)}
             except Exception as exc:
                 return {"ok": False, "error": f"tts_error:{type(exc).__name__}"}
         return {"ok": False, "skipped": True, "reason": "tts_backend_unavailable"}

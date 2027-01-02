@@ -64,7 +64,7 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 | `seatbox_timing` | — | *(none)* |
 | `seatbox_run_chunk` | `steps` | `steps` (`array<object>`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `use_fast_ocr` (`true`), `pointing_url`, `pointing_model`, `planner_model`, `planner_api_key`, `max_duration_s` (`240`), `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `seat_id` |
 | `seatbox_annotate` | `action` | `action` (`card`\|`box`\|`status`\|`cursor`\|`clear`\|`clear_boxes`\|`clear_cards`\|`hide`\|`show`), `text` (`""`), `state` (`working`\|`review`\|`paused`\|`done`), `color` (`cyan`\|`red`\|`green`\|`amber`), `rect`, `point`, `seat_id` |
-| `seatbox_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
+| `seatbox_do` | `instruction` | `instruction`, `mode` (`"live"`\|`"dry_run"`\|`"guide"`), `window`, `region` (`[x,y,w,h]`), `overlay` (`true`), `safety_mode` (`"block"`\|`"countdown_cancel"`), `approval_token`, `takeover_policy` (`"mouse_and_keyboard"`\|`"keyboard_only"`\|`"off"`), `verify_effects` (`true`), `planner_cli` (`"auto"`\|`"claude"`\|`"codex"`\|`"opencode"`\|`"agy"`\|`"off"`), `planner_url`, `planner_model`, `planner_api_key`, `pointing_url`, `pointing_model`, `transport` (`"http"`\|`"live-gemini"`\|`"live-openai"`), `profile` (`"desktop"`\|`"realtime"`), `live_url` (`""`), `max_duration_s` (`240`), `max_rounds` (`4`), `seat_id` |
 
 ### MCP Error Codes
 - JSON-RPC `-32700`: malformed JSON line.
@@ -110,4 +110,13 @@ Every `ActionRouter`, `ProcedureRunner`, `SeatboxAgent`, and `seatbox_batch` rec
 - `seatbox do "<instruction>" [--profile desktop|realtime] [--mode live|dry_run|guide]` — Execute any command via `<1 ms` local grammar (0 LLM calls) or split-brain `ChunkPlanner`.
 - `seatbox bar [--profile desktop|realtime] [--mode live|dry_run|guide]` — Launch the floating dark-glass Wayland command & mid-flight steering bar.
 - `seatbox pip <wayland_display>` — Stream an isolated headless Sway seat in a floating PiP window.
-- `seatbox desktop [--offline-demo] [--show-models] [--export-html PATH]` — Launch the unified Seatbox/Seatbox Door 1 desktop overlay, offline demo, or model-tier setup.
+- `seatbox desktop [--offline-demo] [--show-models] [--export-html PATH]` — Launch the unified Seatbox Door 1 desktop overlay, offline demo, or model-tier setup.
+- `seatbox connect {claude-code,codex,opencode,cursor,antigravity,all}` — Configure Seatbox MCP integration for an agent host.
+- `seatbox control {abort,pause,resume,toggle-bar,toggle-pip,status}` — Sub-1 ms private Unix control socket commands for Hyprland binds.
+- `seatbox install-hypr-binds [--apply]` — Print or apply Hyprland floating-overlay rules and instant abort keybinds.
+- `seatbox providers` — Probe/manage BYO API and local CLI provider profiles.
+- `seatbox voice` — Local Whisper / `piper` voice status and transcription helpers.
+- `seatbox sessions` — List, inspect, export, or clear persistent session history.
+- `seatbox memory` — Query or prune FTS5/BM25 app memory entries.
+- `seatbox models` — List, install, verify, or remove pinned local grounder packs.
+- `seatbox bench-compare` — Compare saved benchmark JSON reports.

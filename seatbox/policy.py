@@ -156,6 +156,8 @@ class SecurityPolicy:
             Path("/etc/shadow").resolve(),
             Path("/etc/sudoers").resolve(),
             Path("/etc/gshadow").resolve(),
+            (home / ".netrc").resolve(),
+            (home / ".env").resolve(),
         }
         if resolved in forbidden_files:
             return False, f"sensitive_system_file_blocked:{resolved}"
@@ -169,6 +171,9 @@ class SecurityPolicy:
             home / ".aws",
             home / ".config" / "chromium",
             home / ".config" / "google-chrome",
+            home / ".config" / "BraveSoftware",
+            home / ".config" / "seatbox",
+            home / ".local" / "share" / "seatbox",
             home / ".mozilla",
         )
         for root in forbidden_roots:

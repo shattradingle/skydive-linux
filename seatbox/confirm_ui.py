@@ -33,6 +33,7 @@ async def _zenity_confirm(title: str, body: str, *, timeout_s: float = 60.0) -> 
         proc = await asyncio.create_subprocess_exec(
             zenity,
             "--question",
+            "--no-markup",
             f"--title={title}",
             f"--text={body}",
             "--ok-label=Approve once",

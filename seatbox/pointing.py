@@ -102,10 +102,6 @@ def _normalize_box_coords(
     return vals
 
 
-def _is_norm_coord(n: object) -> bool:
-    return type(n) in (int, float) and 0 <= n <= 1000
-
-
 def _box_center(box: object, *, image_size: tuple[int, int] | None = None) -> tuple[float, float]:
     norm = _normalize_box_coords(box, image_size=image_size) if isinstance(box, list) else None
     if norm is None:

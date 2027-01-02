@@ -186,10 +186,12 @@ def run_command_bar(
         mode_combo.append(m_id, m_lbl)
     mode_combo.set_active_id(default_mode if default_mode in ("live", "dry_run", "guide") else "live")
 
-    ptt_btn = Gtk.Button(label="Voice" if ptt.is_available() else "No mic")
-    ptt_btn.set_sensitive(ptt.is_available())
+    ptt_btn = Gtk.Button(label="Voice (CLI)")
+    ptt_btn.set_sensitive(False)
     ptt_btn.set_tooltip_text(
-        f"Local Whisper PTT ({ptt.base_url})" if ptt.is_available() else "Local Whisper (127.0.0.1:8093) offline — typing active"
+        f"Local Whisper PTT ({ptt.base_url}) ready — inline mic button not yet wired; use `seatbox voice`"
+        if ptt.is_available()
+        else "Local Whisper (127.0.0.1:8093) offline — typing active"
     )
 
     stop_btn = Gtk.Button(label="Stop")
