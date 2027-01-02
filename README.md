@@ -123,6 +123,7 @@ python3 bench_screenspot.py --dataset /path/to/screenspot.jsonl --profile qwen3v
 | `seatbox_snapshot` (MCP) | `1920x1080` -> `1280x720` SWAR 3:2 + TurboJPEG, 165 Hz Sway | 100 | **6.01 ms** | 7.80 ms | Paced by 165 Hz compositor cadence |
 | `CAP_DIFF` (static scene) | 64-bit dirty-rect scan + hash check, 165 Hz Sway | 100 | **6.02 ms** | 7.83 ms | `100/100` unchanged, `0` JPEG bytes emitted |
 | `CAP` (`cap_full`, 60 Hz Sway) | `1920x1080` -> `1280x720` q75, default 60 Hz Sway | 100 | **16.24 ms** | 22.80 ms | Paced by 60 Hz frame interval |
+| 2-seat concurrent capture (`pixman`) | 2 isolated Sway seats (`1920x1080` -> `1280x720`), 60 Hz | 30 × 2 | **16.00 ms** | **16.63 ms** | ~92 MiB RSS/seat, 0 clipboard/secret leak ([details](docs/BENCHMARKS_MULTISEAT.md)) |
 | Click -> verified next frame | Move + click + settle + RGB detect, `1280x720@165Hz` | 50 | **12.45 ms** | 13.28 ms | Includes 2.49 ms p50 target detection |
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
 | Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
@@ -164,15 +165,20 @@ More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
 ## How It Compares
 
-| Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [Freefall](https://github.com/walidboulanouar/freefall) |
-| --- | --- | --- | --- | --- |
-| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Windows *(installer)*, macOS/Linux *(build from source)* | macOS *(Win/Linux preview)* |
-| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | MIT (BYOS / BYO API) | MIT |
-| Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No | No | No |
-| MCP + HTTP/WS server | Yes (22 tools) | No | No | MCP |
-| SkyBench `job-application` (`101–105`) | **`3/5` (`58/75`, `31.47 s`, `d22ee33`)** · `2/5` (`57/75`, `44.44 s`, `cee6175`) | `3/3` Mac Safari *(different host/seeds)* | *Not published* | *Not published* (`0/3` Mac w/ DeepSeek) |
-| Real-time Arena (13 tasks, 0–1000) | **177–257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
-| Voice-first / Tray desktop app | Wayland overlay/bar + optional `faster-whisper` | Yes | Yes (Rust, local STT + real-time interrupt) | Yes |
+*Snapshot verified 2027-01-02 (`seatbox` `5f25a13`, `BUADive` `8fda1d1` / `v6.0.1+`, `DeskDive` `b47bf4f` / `v0.6.0-rc3`, `Freefall` `fa158a3` / `v0.6.0`).*
+
+| Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [DeskDive](https://github.com/lymvista/DeskDive) | [Freefall](https://github.com/walidboulanouar/freefall) |
+| --- | --- | --- | --- | --- | --- |
+| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Win, macOS, Linux *(5 release assets)* | Win, macOS, Linux X11 *(Wayland partial)* | macOS *(Win/Linux preview; `Drive` blocked)* |
+| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | MIT (BYOS / BYO API) | MIT / Apache-2.0 (BYOM) | MIT (delegates to official `codex` CLI) |
+| Wayland capture / input | Native C99 SHM + virtual input + watchdog | N/A | Portal + `grim -s 1` PNG + py worker | Portal + PipeWire (`app_id=None`, no HUD) | Portal + PipeWire *(untested on real Linux)* |
+| Isolated headless multi-seat | Yes (`SeatManager` / Sway, ~92 MiB/seat) | No | No | No | No |
+| MCP server | Yes (22 tools) | No | Yes | Yes (6 tools, `rmcp`) | Yes (local, 264 LOC) |
+| SkyBench `job-application` (`101–105`) | **`3/5` (`58/75`, `31.47 s`, `d22ee33`)** · `2/5` (`57/75`, `44.44 s`, `cee6175`) | `3/3` Mac Safari *(different host/seeds)* | *Not published* | *Not published* | *Not published* (`0/3` Mac w/ DeepSeek) |
+| Real-time Arena (13 tasks, 0–1000) | **177–257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | *Not published* | **200.4** (published) |
+| Voice-first / Tray desktop app | Wayland overlay/bar + optional `faster-whisper` | Yes | Yes (Rust, local STT + real-time interrupt) | Yes (Rust; no Wayland HUD) | Yes (Swift macOS app) |
+
+*Note on Freefall:* As of `fa158a3` (`v0.6.0`), Freefall has **zero** reverse-engineered OpenAI Skydive wire-protocol code — it uses local/BYOM providers and delegates Codex execution to the user's official `codex` CLI binary. *Note on BUADive:* `v6.0.1` publishes 5 release assets, though unsigned auto-updates default to enabled (`automatic_updates: true` with empty pinned pubkey in source).
 
 *Published SkyBench Linux reference context (`0xtigerclaw/skybench` `LINUX-RESULTS.md`, `job-application` `101–105`, different host/date):* Kalino `0.2.1` + Claude Opus 5.6 `5/5` (`75/75`, `47 s`), OpenSky + Claude Opus 5.6 `5/5` (`75/75`, `55 s`), TuriX + Claude Opus 5.6 `5/5` (`75/75`, `137 s`), Kalino `0.2.1` + DeepSeek V4.1 Flash `4/5` (`71/75`, `44 s`). See [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md#context-vs-published-skybench-linux-table-25-dec-2026-job-application-101105).
 

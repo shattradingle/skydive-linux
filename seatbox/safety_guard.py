@@ -3,20 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
+import os
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 # Irreversible / external-effect UI verbs across English + major non-English UI locales (OpenSky #957).
 DESTRUCTIVE_VERBS_RE = re.compile(
     r"(?:"
     r"\b("
-    r"send|post|publish|tweet|reply|submit|deploy|merge|push|"
+    r"send|post|publish|tweet|reply|submit|deploy|merge|push|force[- ]push|"
     r"delete|remove|erase\s+(?:all|disk|drive|data|everything|history|device|account|volume|partition|files?)|"
-    r"wipe|format|destroy|drop\s+(?:table|database|schema|index)|purge|reset|"
+    r"wipe|format|destroy|drop\s+(?:table|database|schema|index)|purge|reset|factory\s+reset|"
+    r"deactivate|terminate|revoke|grant\s+admin|"
+    r"disable\s+(?:firewall|auth|authentication|security|encryption|backup|backups|mfa|2fa)|"
     r"pay|buy|purchase|checkout|place\s+order|confirm\s+order|transfer|wire|withdraw|"
     r"sign\s+out|log\s+out|close\s+account|cancel\s+subscription|"
     # German, French, Spanish, Portuguese, Italian
@@ -34,6 +39,150 @@ DESTRUCTIVE_VERBS_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+# Cross-OS terminal / shell-host identifiers where an unseen Return can execute a command.
+TERMINAL_APPS: frozenset[str] = frozenset({
+    # Linux Wayland / X11 app_id & WM_CLASS
+    "kitty",
+    "alacritty",
+    "foot",
+    "footclient",
+    "wezterm",
+    "org.wezfurlong.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "org.gnome.console",
+    "kgx",
+    "konsole",
+    "org.kde.konsole",
+    "xterm",
+    "uxterm",
+    "tilix",
+    "terminator",
+    "xfce4-terminal",
+    "st",
+    "urxvt",
+    # macOS bundle IDs
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp-stable",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "io.alacritty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+    # Windows executable names (lowercased)
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "windowsterminal.exe",
+    "wt.exe",
+    "conhost.exe",
+    "mintty.exe",
+    "code.exe",
+    "code - insiders.exe",
+})
+
+# Shells, script interpreters, and network/repo CLIs that require review when launched with args.
+INTERPRETER_AND_NET_CMDS: frozenset[str] = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "osascript",
+    "curl",
+    "wget",
+    "git",
+    "ssh",
+    "scp",
+    "rsync",
+    "nc",
+    "netcat",
+    "socat",
+    "eval",
+    "env",
+})
+
+
+def _norm_bin_name(raw: str) -> str:
+    base = os.path.basename(str(raw or "").strip().strip('"').strip("'").replace("\\", "/")).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def is_terminal_app(app_id: str | None) -> bool:
+    """Return True if ``app_id`` matches a known Linux, macOS, or Windows terminal/shell host."""
+    norm = str(app_id or "").strip().lower()
+    if not norm:
+        return False
+    if norm in TERMINAL_APPS:
+        return True
+    base = os.path.basename(norm.replace("\\", "/"))
+    return base in TERMINAL_APPS
+
+
+def is_shell_or_interpreter(command: str | None) -> bool:
+    """Return True if ``command`` names a shell, script interpreter, or network/repo CLI."""
+    norm = _norm_bin_name(command or "")
+    return bool(norm) and norm in INTERPRETER_AND_NET_CMDS
+
+
+def needs_command_review(app: str | None, args: str | None = None) -> bool:
+    """Require review before launching shells, interpreters, or network/repo CLIs."""
+    raw = str(app or "").strip()
+    if not raw:
+        return False
+    if is_terminal_app(raw) or is_shell_or_interpreter(raw):
+        return True
+    has_args = bool(str(args or "").strip())
+    if has_args and (raw.startswith(("/", "./", "../")) or ":\\" in raw):
+        return True
+    return False
+
+
+def is_safe_open_url(url: str | None) -> bool:
+    """Allow only explicit http/https/mailto URLs with no scheme-relative, UNC, or control tricks."""
+    raw = str(url or "").strip()
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return False
+    if raw.startswith("//") or raw.startswith("\\") or "\\\\" in raw:
+        return False
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in ("http", "https"):
+        return bool(parsed.netloc and parsed.hostname)
+    if scheme == "mailto":
+        return bool(parsed.path and "@" in parsed.path)
+    return False
+
+
+def is_valid_confidence(value: object) -> bool:
+    """Reject booleans, NaN, infinities, and out-of-range values for safety confidence scores."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    f = float(value)
+    return math.isfinite(f) and 0.0 <= f <= 1.0
 
 
 @dataclass

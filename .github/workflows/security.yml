@@ -1,0 +1,78 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install and run gitleaks
+        run: |
+          VER="8.24.2"
+          TAR="gitleaks_${VER}_linux_x64.tar.gz"
+          curl -sSLf "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/${TAR}" -o "/tmp/${TAR}"
+          curl -sSLf "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_checksums.txt" -o /tmp/gitleaks_sums.txt
+          (cd /tmp && grep " ${TAR}$" gitleaks_sums.txt | sha256sum -c --strict)
+          tar -xzf "/tmp/${TAR}" -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --no-banner --redact --exit-code 1
+
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Audit GitHub Actions workflows with zizmor
+        run: |
+          python -m pip install --upgrade pip zizmor
+          zizmor --persona=regular --min-severity=high .github/workflows
+
+  codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, c-cpp]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C build deps for CodeQL
+        if: matrix.language == 'c-cpp'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libxkbcommon-dev libturbojpeg0-dev libcairo2-dev
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Build native Wayland binaries
+        if: matrix.language == 'c-cpp'
+        run: make -C native clean && make -C native -j4 all
+
+      - uses: github/codeql-action/analyze@v3

@@ -30,7 +30,10 @@ def report(name, samples, *, quiet=False):
 async def benchmark(n, *, include_diff=False, as_json=False):
     if n < 1:
         raise ValueError("sample count must be positive")
-    out = {}
+    out = {
+        "kind": "infra_benchmark",
+        "not_a_real_model_run": True,
+    }
     server = SeatboxMCPServer()
     try:
         for name, args in [("snapshot", {}), ("batch", {"actions": []})]:
