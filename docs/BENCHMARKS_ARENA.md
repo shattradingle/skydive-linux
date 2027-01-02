@@ -2,7 +2,52 @@
 
 Results are grouped strictly by commit SHA. Do not pool scores across commits.
 
-> **Prompt-profile note:** The certified sweeps below (`cert-61..63` on `e6e7c86` and `cert-65..67` on `7a7b82b`) ran with the 12 Arena-shaped controller triggers then inside `LIVE_SYSTEM_PROMPT`. Those triggers have since been moved into the opt-in `seatbox/prompt_profiles_arena.py` module (`SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`), leaving the default `LIVE_SYSTEM_PROMPT` general-purpose. A single blind general-prompt sweep (`cert-68-blind` on `v0.7.0` / `eefb442`) is reported in its own section immediately below and is never pooled with the Arena-profile sweeps.
+> **Prompt-profile note:** The certified sweeps below (`cert-61..63` on `e6e7c86` and `cert-65..67` on `7a7b82b`) ran with the 12 Arena-shaped controller triggers then inside `LIVE_SYSTEM_PROMPT`. Those triggers have since been moved into the opt-in `seatbox/prompt_profiles_arena.py` module (`SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`), leaving the default `LIVE_SYSTEM_PROMPT` general-purpose. Blind general-prompt sweeps (`cert-68-blind` on `v0.7.0` / `eefb442` and `cert-69-blind` on `2be1448`) are reported in their own sections immediately below and are never pooled with the Arena-profile sweeps.
+
+## `2be1448` (blind general-prompt sweep `cert-69-blind`)
+
+Single full 13-task sweep from a clean detached checkout of **`2be1448`** with **`SEATBOX_PROMPT_PROFILE` and `SKYDIVE_PROMPT_PROFILE` explicitly unset** (`is_arena_profile=False`, default general-purpose `LIVE_SYSTEM_PROMPT` + 8 domain-agnostic `NON_BLOCKING` real-time tool schemas, zero Arena controller triggers), `SEATBOX_LOCAL_CLASSIFIER_URL=http://127.0.0.1:11481/v1`, and `SEATBOX_EPHEMERAL=1`.
+
+### Run Configuration (`2be1448` blind)
+
+- Agent commit: `2be144857c1bf7e0a16d9ec2385e9123caeded76`
+- Frozen Arena commit: `ea8252910bd03098c0fe0563aabea74e0f2f65fd`
+- `native/seatbox_wl` SHA256: `075552a0f0393e78e33aecc8bb63daec7b5da790b6658d15c335f4eb92354d6e`
+- `native/seatbox_overlay` SHA256: `e817b4758faa00e08938238c9307db4e76284415ac5dc3eea230ab498248fd44`
+- Model / transport: `gemini-4-live` over `live-gemini`, `fallback_models=[]`, `use_gpu=False`, `1280x800`, `timeout=600s`, `preflight_check=True`
+- Proof verifier: frozen `arena_proof.py --require-all` exited `0` (`13/13` verified, `0` missing, `0` flags, `0` errors)
+
+### Sweep Total (`2be1448` blind)
+
+| Sweep | Prompt Profile | All-13 Mean | Core-5 Mean | Valid Tasks | Missing | Flags | Proof Exit |
+| --- | --- | ---: | ---: | ---: | --- | --- | ---: |
+| `cert-69-blind` | Default general (`unset`, 8 general RT tools) | **177** | **304** | 13 / 13 | none | none | `0` |
+
+### Per-Task Scores (`cert-69-blind` vs `cert-68-blind`)
+
+| Task | `cert-69-blind` | `cert-68-blind` | Delta | Real-Time Tool Discovered (`via act`) & Root Cause |
+| --- | ---: | ---: | ---: | --- |
+| A1 | 54 | 168 | -114 | `track_object` (`8,753 ms`, `status=ok`): ran only 1 cycle because omitted `repeat` defaulted to `1` |
+| A2 | 135 | 153 | -18 | Manual clicks |
+| B1 | **466** | 131 | **+335** | `select_by_speech`: first call before Start stalled `300,006 ms`; later calls scored `[333,666,333,666,333]` with `repeat=1` |
+| B2 | 0 | 25 | -25 | `audio_trigger` (`455.55 ms`, `status=ok`): exited in <0.5s because omitted `repeat=1` & `sample_notes=0` |
+| B3 | 0 | 15 | -15 | Manual actions |
+| C1 | 154 | 840 | -686 | Single-sweep live-model variance |
+| C2 | **583** | 424 | **+159** | Generic actions |
+| D1 | 469 | 757 | -288 | Generic actions |
+| D2 | 94 | 654 | -560 | Generic actions |
+| E1 | **26** | 0 | **+26** | `rhythm_lanes` (`607 ms` / `255 ms`, `status=ok`): exited after 1 note because omitted `repeat` defaulted to `1` |
+| E2 | **320** | 25 | **+295** | Generic actions despite `17` `blocked_safety` rejections (`cert-68-blind` had `7`) |
+| E3 | 0 | 160 | -160 | Manual actions |
+| E4 | 0 | 0 | 0 | Manual actions |
+
+### Real Bugs Exposed by `cert-69-blind` (Fixed in `d22ee33`)
+
+- **Autonomous discovery worked, defaults broke it:** `gemini-4-live` autonomously selected 4/13 domain-agnostic real-time tools (`track_object`, `select_by_speech`, `audio_trigger`, `rhythm_lanes`) **inside `act`**, bypassing the top-level tool schema descriptions. `_parse_steps_list()` defaulted `repeat` to `1` (and `audio_trigger.sample_notes` to `0`), causing `track_object`, `audio_trigger`, and `rhythm_lanes` to finish after 1 cycle/note (`455 ms` / `255 ms` / `607 ms`).
+- **Pre-start stall in `select_by_speech`:** Calling `select_by_speech` before clicking Start waited `300,006 ms` because a static pre-start panel populated `memory.history`.
+- **Safety observability gap:** `live_tool_call` logged `error="blocked_safety"` without `matched_term`/`action_type`/`source`. All four fixes landed in `d22ee33` without weakening `ActionSafetyGuard` or adding Arena-specific prompts.
+
+---
 
 ## `eefb442` (`v0.7.0` blind general-prompt sweep `cert-68-blind`)
 
