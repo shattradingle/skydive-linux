@@ -14,6 +14,7 @@ TROUBLESHOOT_PATH = REPO_ROOT / "docs" / "TROUBLESHOOTING.md"
 KNOWN_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOLS)
 NON_TOOL_IDENTIFIERS: frozenset[str] = frozenset({
     "seatbox_wl",
+    "seatbox_overlay",
     "seatbox_linux",
     "seatbox_win",
     "seatbox_ax_state",

@@ -2,6 +2,8 @@
 
 Results are grouped strictly by commit SHA. Do not pool scores across commits.
 
+> **Prompt-profile note (post-`7a7b82b`):** The certified sweeps below (`cert-61..63` on `e6e7c86` and `cert-65..67` on `7a7b82b`) ran with the 12 Arena-shaped controller triggers then inside `LIVE_SYSTEM_PROMPT`. Those triggers have since been moved into the opt-in `seatbox/prompt_profiles_arena.py` module (`SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`), leaving the default `LIVE_SYSTEM_PROMPT` general-purpose. No blind general-prompt Arena sweep has been run yet.
+
 ## `7a7b82b` (v0.7 re-cert sweeps `cert-65..67`)
 
 Three consecutive full 13-task sweeps from a clean detached checkout of commit **`7a7b82b`**, run with `SEATBOX_LOCAL_CLASSIFIER_URL=http://127.0.0.1:11481` (no trailing `/v1`) and `SEATBOX_EPHEMERAL=1`.

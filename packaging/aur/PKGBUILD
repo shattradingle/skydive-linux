@@ -1,0 +1,75 @@
+# Maintainer: zerofd <331650470+zerofd@users.noreply.github.com>
+pkgname=seatbox-git
+pkgver=0.7.0.r0.g0000000
+pkgrel=1
+pkgdesc="Low-latency Wayland/wlroots computer-use engine, isolated multi-seat runtime, and MCP server"
+arch=('x86_64' 'aarch64')
+url="https://github.com/zerofd/seatbox"
+license=('MIT')
+depends=(
+  'wayland'
+  'libxkbcommon'
+  'libjpeg-turbo'
+  'cairo'
+  'python'
+  'python-httpx'
+  'python-fastapi'
+  'python-pydantic'
+  'uvicorn'
+)
+makedepends=(
+  'git'
+  'gcc'
+  'make'
+  'pkgconf'
+  'wayland-protocols'
+  'python-build'
+  'python-installer'
+  'python-setuptools'
+  'python-wheel'
+)
+optdepends=(
+  'sway: isolated headless multi-seat desktop runtime'
+  'dbus: private per-seat D-Bus and AT-SPI2 registry'
+  'wl-clipboard: clipboard sync for seats'
+  'tesseract: local OCR click targeting fallback'
+  'libsecret: secret-tool keyring storage for API keys'
+  'python-pillow: template tracking and image processing'
+  'python-numpy: template tracking and visual memory'
+  'python-opencv: faster OpenCV tracking backend'
+  'python-playwright: Chromium CDP DOM automation'
+  'python-websockets: Gemini Live and OpenAI Realtime streaming'
+  'ffmpeg: local audio encoding'
+)
+provides=('seatbox')
+conflicts=('seatbox')
+source=("${pkgname}::git+https://github.com/zerofd/seatbox.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/${pkgname}"
+  local ver
+  ver="$(python -c "import re, pathlib; print(re.search(r'__version__\\s*=\\s*\"([^\"]+)\"', pathlib.Path('seatbox/__init__.py').read_text()).group(1))")"
+  printf "%s.r%s.g%s" \
+    "$ver" \
+    "$(git rev-list --count HEAD)" \
+    "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+  make -C native -j"$(nproc)" all
+  python -m build --wheel --no-isolation
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+  python -m installer --destdir="${pkgdir}" dist/*.whl
+  install -Dm755 native/seatbox_wl "${pkgdir}/usr/bin/seatbox_wl"
+  if [[ -f native/seatbox_overlay ]]; then
+    install -Dm755 native/seatbox_overlay "${pkgdir}/usr/bin/seatbox_overlay"
+  fi
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

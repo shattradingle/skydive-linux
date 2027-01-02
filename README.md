@@ -3,11 +3,28 @@
 [![CI](https://github.com/zerofd/seatbox/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zerofd/seatbox/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Low-latency Wayland/wlroots computer-use engine, isolated multi-seat runtime, and stdio MCP server built on a persistent C99 capture and input daemon (`seatbox_wl`).
+**Give your AI agent its own isolated Linux desktop — without hijacking your mouse or focus.**
+
+Low-latency Wayland/wlroots computer-use engine, isolated headless Sway seats, and stdio MCP server (22 tools) built on a persistent C99 capture and input daemon (`seatbox_wl`, `6.01 ms` p50 vs `18.62 ms` `grim`).
+
+> **On GNOME, KDE, or X11?** You don't have to switch compositors. Install `sway` + `dbus` and `seatbox` runs its agent desktops inside isolated headless Sway seats alongside your normal desktop.
+
+![seatbox live split-screen demo: two isolated headless Sway seats with zero cursor hijack](docs/media/seatbox-split-demo.gif)
+
+### Try in 30 seconds (MCP)
+
+```bash
+# 1. Install (choose one)
+./scripts/install-linux.sh                        # from source (Debian/Ubuntu/Arch)
+# nix run github:zerofd/seatbox -- doctor --json  # Nix flake (zero manual deps)
+# cd packaging/aur && makepkg -si                 # Arch / Hyprland (AUR template)
+
+# 2. Register with Claude Code (or Codex / Cursor)
+seatbox connect claude-code
+# or manually: claude mcp add seatbox -- seatbox mcp
+```
 
 ![seatbox architecture, measured latencies, and live capture proof](docs/media/seatbox-architecture-benchmarks.png)
-
-![seatbox live headless Sway overlay and Review Pause demo](docs/media/seatbox-demo.gif)
 
 ## What It Does
 
@@ -44,6 +61,12 @@ seatbox doctor --json
 
 If running a wheel outside the checkout, put `native/seatbox_wl` on `PATH` or set `SEATBOX_WL_BIN=/path/to/seatbox_wl`.
 
+### Packaging & Releases
+
+- **Prebuilt binaries (tagged `v*` releases):** [.github/workflows/release.yml](.github/workflows/release.yml) builds `seatbox-native-linux-x86_64.tar.gz` (`seatbox_wl` + `seatbox_overlay`), Python wheel/sdist, and `SHA256SUMS.txt`.
+- **Nix flake:** `nix run github:zerofd/seatbox` or `nix develop` ([flake.nix](flake.nix)).
+- **Arch Linux / Hyprland (AUR template):** `cd packaging/aur && makepkg -si` ([packaging/aur/PKGBUILD](packaging/aur/PKGBUILD)).
+
 ### Common commands
 
 ```bash
@@ -69,6 +92,8 @@ seatbox connect claude-code          # register MCP server in host config
 5. **Memory, sessions, providers, voice (`seatbox/app_memory.py`, `seatbox/session_store.py`, `seatbox/warm_providers.py`, `seatbox/provider_profiles.py`, `seatbox/voice_engine.py`)** - SQLite FTS5/BM25 UI memory (verified-only, TTL, secret-scrubbed), restart/provider-switch session handoff, Linux `secret-tool` keyring storage, and optional local STT/TTS.
 
 Full API schema and receipt contract: [docs/CONTRACT_V3.md](docs/CONTRACT_V3.md). Troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+![seatbox live headless Sway overlay and Review Pause demo](docs/media/seatbox-demo.gif)
 
 ## Benchmarks
 
@@ -118,7 +143,7 @@ More evaluation notes: [EVALUATION.md](EVALUATION.md).
 | Real-time Arena (13 tasks, 0–1000) | **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
 | Tray / notch desktop app | Wayland overlay/bar | Yes | Yes (Rust) | Yes |
 
-*\*Disclosure:* `seatbox/live_session.py` `LIVE_SYSTEM_PROMPT` currently includes task-shaped controller triggers tuned during Arena development (`v0.5`). Treat `seatbox`'s Arena scores alongside that disclosure and the `EVALUATION.md` general-desktop tests.
+*\*Disclosure:* The Arena sweeps above (`e6e7c86` and `7a7b82b`) ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers. Those hints are now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py) module (`SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`), while the default `LIVE_SYSTEM_PROMPT` is general-purpose. Blind general-prompt Arena numbers and OSWorld-Verified runs have not yet been collected. See [EVALUATION.md](EVALUATION.md) for general-desktop tests.
 
 ## Tests
 
@@ -137,7 +162,8 @@ python3 -m pytest -q -rs -m integration
 - **3:2 SWAR downscaler.** Uses an overlapping 2x2 kernel for speed rather than exact box filtering. Pass `crop` (`CAP_REGION`) for 1:1 text inspection.
 - **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.40` vs `e6e7c86`'s `789.40` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
 
-## Changelog & License
+## Contributing, Changelog & License
 
+- Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Release history: [CHANGELOG.md](CHANGELOG.md)
-- License: [MIT](LICENSE) (vendored Wayland XML protocol specs under `native/protocols/` keep their upstream notices)
+- License: [MIT](LICENSE) (vendored Wayland XML notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))
