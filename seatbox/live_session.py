@@ -1043,6 +1043,14 @@ class LiveOmniSession:
             response = {"ok": False, "error": f"{type(exc).__name__}: {self._scrub(str(exc))}"}
 
         elapsed_ms = round(monotonic_ms() - t0, 3)
+        trace_extra: dict[str, Any] = {}
+        if response.get("error") == "blocked_safety" and isinstance(response.get("review_prompt"), dict):
+            rp = response["review_prompt"]
+            trace_extra = {
+                "safety_term": str(rp.get("matched_term") or "")[:40],
+                "safety_action": str(rp.get("action_type") or "")[:40],
+                "safety_source": str(rp.get("source") or "")[:24],
+            }
         self._trace(
             "live_tool_call",
             tool=name,
@@ -1050,6 +1058,7 @@ class LiveOmniSession:
             ok=bool(response.get("ok", False)),
             error=str(response.get("error") or "")[:120],
             latency_ms=elapsed_ms,
+            **trace_extra,
         )
 
         if call_id and call_id in self._cancelled_call_ids and not should_stop_done:

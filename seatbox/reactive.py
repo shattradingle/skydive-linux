@@ -1218,8 +1218,9 @@ class ReactiveControl(ReactiveBenchMixin):
         self._raw_unavailable |= self.actor.privacy_masking
         memory = VisualTimeline()
         frames = requests = 0
-        # Guard against mistaken arming on non-slideshow screens: exit cleanly if no preview appears.
+        # Guard against mistaken arming on non-slideshow or pre-start static screens.
         no_preview_limit_s = max(14.0, min(30.0, float(self.step.idle_timeout_ms or 16000.0) / 1000.0))
+        no_static_limit_s = max(18.0, min(35.0, no_preview_limit_s + 10.0))
         saw_preview = False
         while time.monotonic() < self.deadline and not self.interrupted():
             rgb, sampled, _ = await self.capture_rgb()
@@ -1231,7 +1232,11 @@ class ReactiveControl(ReactiveBenchMixin):
             selection = memory.update(rgb, sampled)
             if memory.history:
                 saw_preview = True
-            elif not saw_preview and not self.result.clicks and (time.monotonic() - self.start) >= no_preview_limit_s:
+            elapsed_s = time.monotonic() - self.start
+            if not self.result.clicks and (
+                (not saw_preview and elapsed_s >= no_preview_limit_s)
+                or (not requests and len(memory.history) <= 1 and elapsed_s >= no_static_limit_s)
+            ):
                 self.result.status = "not_found"
                 break
             if selection is not None:

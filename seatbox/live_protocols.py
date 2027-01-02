@@ -416,8 +416,9 @@ def live_tool_declarations(
             "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
             "any running action and releases held inputs in <50 ms. Use this for clicks, fills, drags, "
             "hotkeys, scrolls, and typing; for continuous 60-FPS tracking, timing, or audio-driven loops, "
-            "prefer the dedicated real-time tools (track_object, hold_and_track, servo_target, watch_trigger, "
-            "audio_trigger, rhythm_lanes, speech_loop, select_by_speech)."
+            "call the dedicated real-time tools directly (track_object, hold_and_track, servo_target, "
+            "watch_trigger, audio_trigger, rhythm_lanes, speech_loop, select_by_speech) so their full "
+            "parameter schemas apply."
         )
     decls: list[dict[str, Any]] = [
         {

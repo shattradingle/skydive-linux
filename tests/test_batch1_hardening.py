@@ -269,3 +269,42 @@ def test_doctor_probe_audio_detects_faster_whisper(monkeypatch) -> None:
     info = doctor._probe_audio(timeout_s=0.05)
     assert info["faster_whisper_installed"] is True
     assert info["ptt_ready"] is True
+
+
+def test_normalize_pointing_url_handles_gemini_openai_base() -> None:
+    from seatbox.pointing import normalize_pointing_url
+
+    assert (
+        normalize_pointing_url("https://generativelanguage.googleapis.com/v1beta/openai")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        normalize_pointing_url("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+
+
+def test_parse_steps_list_realtime_defaults() -> None:
+    from seatbox.planner_parsing import _parse_steps_list
+
+    steps = _parse_steps_list(
+        [
+            {"kind": "rhythm_lanes", "keys": "a,s,d,f"},
+            {"kind": "audio_trigger", "keys": "space"},
+            {"kind": "audio_trigger", "keys": "space", "sample_notes": 0, "repeat": 2},
+            {"kind": "track_object"},
+            {"kind": "track_object", "target": "ball"},
+            {"kind": "select_by_speech"},
+            {"kind": "watch_cue_bars"},
+            {"kind": "speech_loop", "keys": "enter"},
+        ],
+        None,
+    )
+    assert steps[0].repeat == 500
+    assert steps[1].repeat == 20 and steps[1].sample_notes == -1
+    assert steps[2].repeat == 2 and steps[2].sample_notes == 0
+    assert steps[3].repeat == 10
+    assert steps[4].repeat == 1
+    assert steps[5].repeat == 10
+    assert steps[6].repeat == 60
+    assert steps[7].repeat == 10

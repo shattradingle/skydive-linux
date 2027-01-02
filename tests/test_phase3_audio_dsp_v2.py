@@ -569,7 +569,9 @@ async def test_audio_trigger_bails_not_found_without_melody(monkeypatch):
     assert res2.ok
     assert seat2.keys == [(57, True), (57, False)]
 
-    fb = _motor_feedback(res)
+    fb_default = _motor_feedback(res)
+    assert "select_by_speech" not in fb_default
+    fb = _motor_feedback(res, include_arena=True)
     assert "select_by_speech" in fb
 
     # Late mid-round music entry: >=3 consecutive tonal notes must NOT falsely bail at 14s
