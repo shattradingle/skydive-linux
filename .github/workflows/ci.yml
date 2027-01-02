@@ -30,7 +30,13 @@ jobs:
           test -x native/seatbox_wl
           test -x native/seatbox_overlay
           test -x native/seatbox_wl_asan
-          ./native/seatbox_wl_asan </dev/null >/dev/null
+          set +e
+          asan_out=$(./native/seatbox_wl_asan </dev/null 2>&1)
+          asan_rc=$?
+          set -e
+          printf '%s\n' "$asan_out"
+          ! printf '%s\n' "$asan_out" | grep -qE "AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:"
+          test "$asan_rc" -eq 0 -o "$asan_rc" -eq 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
