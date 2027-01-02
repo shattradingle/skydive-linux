@@ -5,6 +5,7 @@ aspect-preserving 180x180 RGB thumbnails with FIFO eviction and renders labeled
 multi-column contact-sheet JPEGs for planner recall across view/tab transitions.
 """
 from __future__ import annotations
+import logging
 
 import io
 import math
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .timing import monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 try:
     from PIL import Image, ImageDraw
@@ -192,7 +195,8 @@ class VisualMemoryBank:
             buf = io.BytesIO()
             canvas.save(buf, format="JPEG", quality=85)
             thumb_jpeg = buf.getvalue()
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in visual_memory:%d: %s", 195, exc)
             return None
 
         clean_note = _sanitize_text(str(note or ""), 120)
@@ -268,7 +272,8 @@ class VisualMemoryBank:
                     thumb = im.convert("RGB")
                 if thumb.size != (self.thumb_size, self.thumb_size):
                     thumb = thumb.resize((self.thumb_size, self.thumb_size), Image.Resampling.BILINEAR)
-            except Exception:
+            except Exception as exc:
+                _log.debug("ignored fallback error in visual_memory:%d: %s", 271, exc)
                 continue
             tile = Image.new("RGB", (cell_w, cell_h), (14, 18, 24))
             tile.paste(thumb, (0, header_h))

@@ -6,11 +6,14 @@ Addresses real-world Wayland takeover failures observed across competing agents:
 - DeskDive #370: MCP sessions need configurable intervention policy (`mouse_and_keyboard` | `keyboard_only` | `off`).
 """
 from __future__ import annotations
+import logging
 
 import math
 import time
 from dataclasses import dataclass
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -66,7 +69,8 @@ class PhysicalTakeoverGuard:
             pos = self.hypr.cursor_pos()
             if pos and len(pos) == 2:
                 return int(pos[0]), int(pos[1])
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in takeover:%d: %s", 69, exc)
             return None
         return None
 
