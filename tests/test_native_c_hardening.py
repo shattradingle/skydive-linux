@@ -52,7 +52,33 @@ int main(void) {
     free(prev);
     free(cur);
 
-    /* 2. Adversarial JSON escaping for output names & error strings */
+    /* 2. Full-frame hash must catch a 1-byte mutation between 64-byte strides and in tail bytes. */
+    uint8_t frame_a[71];
+    uint8_t frame_b[71];
+    memset(frame_a, 0x11, sizeof(frame_a));
+    memcpy(frame_b, frame_a, sizeof(frame_a));
+    uint64_t h0 = fast_frame_hash(frame_a, sizeof(frame_a));
+    frame_b[12] ^= 0x01;
+    assert(fast_frame_hash(frame_b, sizeof(frame_b)) != h0);
+    memcpy(frame_b, frame_a, sizeof(frame_a));
+    frame_b[70] ^= 0x80;
+    assert(fast_frame_hash(frame_b, sizeof(frame_b)) != h0);
+
+    /* 3. track_held_code must refuse presses past cap so stuck inputs cannot leak. */
+    uint32_t held[2] = {0};
+    int n_held = 0;
+    assert(track_held_code(held, &n_held, 2, 10, true));
+    assert(track_held_code(held, &n_held, 2, 10, true)); /* duplicate press is idempotent */
+    assert(n_held == 1);
+    assert(track_held_code(held, &n_held, 2, 20, true));
+    assert(!track_held_code(held, &n_held, 2, 30, true)); /* full -> refused */
+    assert(n_held == 2);
+    assert(track_held_code(held, &n_held, 2, 10, false));
+    assert(n_held == 1 && held[0] == 20);
+    assert(track_held_code(held, &n_held, 2, 20, false));
+    assert(n_held == 0);
+
+    /* 4. Adversarial JSON escaping for output names & error strings */
     const char *evil = "DP-\"1\\\n\t\r\b\f\x07" "end";
     char escaped[256];
     json_escape_str(evil, escaped, sizeof(escaped));
@@ -148,6 +174,8 @@ def test_pointing_jargon_cleaned_and_mocked_job_suite_removed():
     assert "Exact 3:2 SWAR area filter" not in c_src
     assert "(const uint64_t *)cur_row" not in c_src
     assert "(const uint64_t *)prev_row" not in c_src
+    assert "wl_display_roundtrip(" not in c_src
+    assert "size_t step = 64" not in c_src
 
     assert not (REPO_ROOT / "seatbox" / "job_suite.py").exists()
     assert not (REPO_ROOT / "bench_jobs.py").exists()
