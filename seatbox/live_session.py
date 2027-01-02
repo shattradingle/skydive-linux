@@ -31,6 +31,7 @@ from .live_protocols import (
     _AUTONOMOUS_CONTROLLER_KINDS,
     _CONTROLLER_GOAL_TERMS,
     _FINITE_SOLVER_KINDS,
+    _GENERAL_REALTIME_TOOL_NAMES,
     _REACTIVE_STEP_KINDS,
     _SENSITIVE_HEADER_KEYS,
     ConnectSpec,
@@ -51,6 +52,7 @@ from .live_protocols import (
     _extract_http_status,
     _motor_feedback,
     _scrub_obj,
+    _translate_realtime_tool_call,
     _validated_live_steps,
     _ws_connect_params,
     live_tool_declarations,
@@ -106,9 +108,17 @@ Tools:
   Step kinds:
   - `{"kind": "click", "target": "Label" | "@xy:500,740"}` (prefer unique visible text labels so OCR targets accurately; retry with `@xy:X,Y` if a label is ambiguous or missing) / `click_many` (`targets: [...]`)
   - `{"kind": "fill_many", "fields": [["Label", "value"]]}` / `fill_cells` (`fields: [["B2", "value"], ["@xy:X,Y", "value"]]`) / `select_option` (`target`, `text`)
-  - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`)
+  - `{"kind": "drag", "target": "@xy:X1,Y1", "drag_to": "@xy:X2,Y2"}` / `drag_many` (`drags: [[src, dst]]`) / `draw_path` (`points: [[x,y], ...]`) / `draw_paths`
   - `{"kind": "hotkey", "keys": "ctrl+s"}` / `{"kind": "type_text", "text": "..."}` / `{"kind": "scroll", "scroll_dy": -3}` / `{"kind": "hold_key", "keys": "space", "hold_ms": 500}`
-  - Low-latency visual/input helpers: `servo_target`, `watch_trigger`, `draw_paths`
+- High-frequency real-time tools (all run non-blocking at 60 FPS in the background while video/audio stream; each accepts optional `start_target` to click a button right before starting and `timeout_ms`):
+  - `track_object`: follow a moving target or identical object through motion (auto-latch when `target` is omitted/`"auto"`), optionally with `follow_cursor=true` and `click_after=true`.
+  - `hold_and_track`: press and hold the pointer over a moving region (`target` or `voice_targets` + optional `release_on` phrase).
+  - `servo_target`: continuously steer the pointer toward a moving visual target.
+  - `watch_trigger`: monitor a normalized `watch_box` `[x1,y1,x2,y2]` and press `keys` or click `target` when it changes or matches `trigger_color`.
+  - `audio_trigger`: listen to live audio for a short reference motif/melody and press `keys` on matching repeats (`transpose=true` matches pitch-shifted repeats).
+  - `rhythm_lanes`: watch vertical lanes approaching a horizontal key row and tap `keys` (optional `black_keys`) as items reach the target line.
+  - `speech_loop`: press `keys` repeatedly at `interval_ms` until hearing a stop command addressed to `addressee`, then press `stop_keys`.
+  - `select_by_speech`: listen for spoken references and pick the matching item from a visible grid or sequence.
 - `stop_current_action(reason)`: stop the active background action and release all held buttons/keys.
 - `memory_set(key, value)` / `memory_delete(key)`: persist or remove key facts across view changes.
 - `memory_pin_crop(key, box, note)` / `memory_recall(keys)`: pin a 0..1000 `[x1, y1, x2, y2]` visual crop and recall pinned crops when needed.
@@ -116,7 +126,8 @@ Tools:
 
 Rules:
 - Read the live screen and audio carefully before acting; act immediately on new spoken instructions.
-- Batch consecutive predictable actions into one `act(steps=...)` call instead of single-step round trips.
+- Prefer the dedicated 60-FPS real-time tools above over slow manual frame-by-frame clicking/key-pressing whenever a task requires continuous tracking, rapid visual/audio timing, or spoken-command loops. Do not interrupt an active real-time tool with manual inputs while it is running.
+- Batch consecutive predictable UI actions into one `act(steps=...)` call instead of single-step round trips.
 - In spreadsheets and tables, match rows by their existing label column (never position alone) and avoid overwriting headers or label columns.
 - Do not spam `wait_settle`; live video and audio stream continuously.
 - Verify resulting screen state before calling `done(summary)`.
@@ -178,6 +189,13 @@ class LiveOmniConfig:
     prompt_profile: Literal["auto", "desktop", "realtime-bench"] = "auto"
     capabilities: tuple[str, ...] = ("screen", "audio", "input")
     extra_headers: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def is_arena_profile(self) -> bool:
+        if self.resolved_profile == "desktop":
+            return False
+        env_profile = os.environ.get("SEATBOX_PROMPT_PROFILE", "").strip().lower()
+        return self.prompt_profile == "realtime-bench" or env_profile in ("arena", "realtime-bench")
 
     @property
     def resolved_profile(self) -> Literal["desktop", "realtime"]:
@@ -369,7 +387,10 @@ class LiveOmniSession:
                 await self.motor.close("session_close")
 
     def _motor_finished(self, job_id: str, result: ActorRunResult | None) -> None:
-        self._latest_motor_receipt = (job_id, _motor_feedback(result))
+        self._latest_motor_receipt = (
+            job_id,
+            _motor_feedback(result, include_arena=self.config.is_arena_profile),
+        )
         self._trace(
             "motor_finished", job_id=job_id, ok=bool(result and result.ok),
             elapsed_ms=result.total_ms if result else None,
@@ -508,7 +529,9 @@ class LiveOmniSession:
         try:
             if "_raw_arguments" in args:
                 response = {"ok": False, "error": "invalid_json_arguments"}
-            elif name == "act":
+            elif name == "act" or name in _GENERAL_REALTIME_TOOL_NAMES:
+                if name in _GENERAL_REALTIME_TOOL_NAMES:
+                    name, args = _translate_realtime_tool_call(name, args)
                 raw_steps = args.get("steps")
                 if not isinstance(raw_steps, list) or not raw_steps:
                     response = {"ok": False, "error": "missing_or_empty_steps"}
@@ -536,6 +559,10 @@ class LiveOmniSession:
                                     and (
                                         s.get("kind") in _AUTONOMOUS_CONTROLLER_KINDS
                                         or (
+                                            s.get("kind") == "track_object"
+                                            and str(s.get("target") or "").strip().lower() in ("", "auto", "@auto")
+                                        )
+                                        or (
                                             s.get("kind") == "hold_and_track"
                                             and (bool(s.get("voice_targets")) or bool(s.get("release_on")))
                                         )
@@ -548,10 +575,10 @@ class LiveOmniSession:
                                     if has_autonomous
                                     else ""
                                 )
-                                is_realtime_profile = self.config.resolved_profile == "realtime"
+                                is_arena_profile = self.config.is_arena_profile
                                 # Reorder [autonomous_controller, click] -> [click, autonomous_controller] so a
                                 # bundled Start click never sits behind a 300s continuous controller.
-                                if is_realtime_profile and has_autonomous and self._tool_calls <= 3 and step_kinds and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS:
+                                if is_arena_profile and has_autonomous and self._tool_calls <= 3 and step_kinds and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS:
                                     late_clicks = [s for s in parsed_steps if s.kind == "click"]
                                     if late_clicks:
                                         parsed_steps = late_clicks + [s for s in parsed_steps if s.kind != "click"]
@@ -559,7 +586,7 @@ class LiveOmniSession:
                                 # If Start was already clicked on an earlier turn, drop the redundant leading Start
                                 # click so a bundled [click Start, <autonomous_controller>] never aborts with not_found.
                                 if (
-                                    is_realtime_profile
+                                    is_arena_profile
                                     and has_autonomous
                                     and len(parsed_steps) >= 2
                                     and parsed_steps[0].kind == "click"
@@ -661,7 +688,7 @@ class LiveOmniSession:
                                             "\"release_on\": \"show everything|let go\", \"track_timeout_ms\": 300000}]."
                                         ),
                                     }
-                                elif is_realtime_profile and (
+                                elif is_arena_profile and (
                                     mismatch_note := _controller_goal_mismatch(
                                         step_kinds,
                                         str(getattr(self.actor, "_active_goal", "") or ""),
@@ -677,7 +704,7 @@ class LiveOmniSession:
                                         "note": mismatch_note,
                                     }
                                 elif (
-                                    is_realtime_profile
+                                    is_arena_profile
                                     and has_autonomous
                                     and step_kinds
                                     and step_kinds[0] in _AUTONOMOUS_CONTROLLER_KINDS
@@ -697,7 +724,7 @@ class LiveOmniSession:
                                         ),
                                     }
                                 elif (
-                                    is_realtime_profile
+                                    is_arena_profile
                                     and not has_reactive
                                     and not has_autonomous
                                     and step_kinds
@@ -799,7 +826,7 @@ class LiveOmniSession:
                                             "Video/audio already stream continuously; emit concrete actions "
                                             "(click, draw_path, drag, fill_cells, etc.) instead of wait_settle."
                                         )
-                                    elif step_kinds and all(
+                                    elif is_arena_profile and step_kinds and all(
                                         k in ("click", "drag", "hotkey", "click_many", "drag_many")
                                         for k in step_kinds
                                     ):
@@ -1318,7 +1345,10 @@ class LiveOmniSession:
                     if receipt is not None:
                         motor_note = receipt[1]
                     elif not self._owns_motor and cur_completed > last_completed:
-                        motor_note = _motor_feedback(mst.get("last_result"))
+                        motor_note = _motor_feedback(
+                            mst.get("last_result"),
+                            include_arena=self.config.is_arena_profile,
+                        )
                     last_completed = cur_completed
 
                 delta = _compute_motion_delta(prev_small, cur_small)

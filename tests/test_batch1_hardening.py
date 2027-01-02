@@ -199,6 +199,61 @@ def test_live_default_prompt_has_no_arena_triggers(monkeypatch) -> None:
     assert resolve_live_system_prompt(LiveOmniConfig()) == ARENA_SYSTEM_PROMPT
 
 
+def test_live_general_tool_declarations_expose_domain_agnostic_realtime_tools() -> None:
+    from seatbox.live_protocols import (
+        _GENERAL_REALTIME_TOOL_NAMES,
+        _translate_realtime_tool_call,
+    )
+    from seatbox.live_session import GeminiLiveAdapter, LiveOmniConfig, live_tool_declarations
+
+    decls = live_tool_declarations(profile="realtime", include_arena=False)
+    names = {d["name"] for d in decls}
+    assert _GENERAL_REALTIME_TOOL_NAMES <= names
+    blob = str(decls)
+    for forbidden in (
+        "watch_and_track",
+        "solve_schedule_grid",
+        "match_silhouettes",
+        "match_color_row",
+        "bridge_gaps",
+        "sort_topview",
+        "watch_cue_bars",
+        "Arrival notes",
+        "Top view",
+        "Show everything",
+    ):
+        assert forbidden not in blob
+
+    # Gemini setup marks general real-time tools NON_BLOCKING and hides Arena solver names
+    cfg = LiveOmniConfig(protocol="gemini_live", model="gemini-4-live")
+    assert cfg.is_arena_profile is False
+    msgs = GeminiLiveAdapter().build_setup_messages("goal", "sys", cfg)
+    fn_decls = msgs[0]["setup"]["tools"][0]["functionDeclarations"]
+    fn_map = {d["name"]: d for d in fn_decls}
+    for tname in _GENERAL_REALTIME_TOOL_NAMES:
+        assert tname in fn_map
+        assert fn_map[tname].get("behavior") == "NON_BLOCKING"
+
+    # Translation preserves optional start_target click and timeout_ms -> track_timeout_ms
+    t_name, t_args = _translate_realtime_tool_call(
+        "track_object",
+        {"start_target": "Start", "follow_cursor": True, "click_after": True, "repeat": 5, "timeout_ms": 60000},
+    )
+    assert t_name == "act"
+    assert t_args["replace"] is True
+    assert t_args["steps"] == [
+        {"kind": "click", "target": "Start"},
+        {
+            "kind": "track_object",
+            "target": "auto",
+            "follow_cursor": True,
+            "click_after": True,
+            "repeat": 5,
+            "track_timeout_ms": 60000,
+        },
+    ]
+
+
 def test_doctor_probe_audio_detects_faster_whisper(monkeypatch) -> None:
     import importlib.util
 
