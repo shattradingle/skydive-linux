@@ -11,15 +11,18 @@ Low-latency Wayland/wlroots computer-use engine, isolated headless Sway seats, a
 
 ![seatbox live split-screen demo: two isolated headless Sway seats with zero cursor hijack](docs/media/seatbox-split-demo.gif)
 
-### Try in 30 seconds (MCP)
+### Try in 30 seconds (Docker or MCP)
 
 ```bash
-# 1. Install (choose one)
+# Instant smoke test on macOS, GNOME, KDE, or any Linux server (no Wayland required)
+docker run --rm --platform linux/amd64 ghcr.io/zerofd/seatbox
+
+# Or install locally (choose one)
 ./scripts/install-linux.sh                        # from source (Debian/Ubuntu/Arch)
 # nix run github:zerofd/seatbox -- doctor --json  # Nix flake (zero manual deps)
 # cd packaging/aur && makepkg -si                 # Arch / Hyprland (AUR template)
 
-# 2. Register with Claude Code (or Codex / Cursor)
+# Register with Claude Code (or Codex / Cursor)
 seatbox connect claude-code
 # or manually: claude mcp add seatbox -- seatbox mcp
 ```
@@ -63,7 +66,8 @@ If running a wheel outside the checkout, put `native/seatbox_wl` on `PATH` or se
 
 ### Packaging & Releases
 
-- **Prebuilt binaries (tagged `v*` releases):** [.github/workflows/release.yml](.github/workflows/release.yml) builds `seatbox-native-linux-x86_64.tar.gz` (`seatbox_wl` + `seatbox_overlay`), Python wheel/sdist, and `SHA256SUMS.txt`.
+- **Docker / GHCR (macOS, GNOME, KDE, servers):** `docker run --rm --platform linux/amd64 ghcr.io/zerofd/seatbox` ([Dockerfile](Dockerfile)).
+- **Prebuilt binaries (tagged `v*` releases):** [.github/workflows/release.yml](.github/workflows/release.yml) builds `seatbox_wl-linux-x86_64`, `seatbox-native-linux-x86_64.tar.gz` (`seatbox_wl` + `seatbox_overlay`), Python wheel/sdist, `SHA256SUMS.txt`, and publishes GHCR images.
 - **Nix flake:** `nix run github:zerofd/seatbox` or `nix develop` ([flake.nix](flake.nix)).
 - **Arch Linux / Hyprland (AUR template):** `cd packaging/aur && makepkg -si` ([packaging/aur/PKGBUILD](packaging/aur/PKGBUILD)).
 
@@ -91,7 +95,11 @@ seatbox connect claude-code          # register MCP server in host config
 4. **Isolated seats (`seatbox/seat.py`, `seatbox/hub.py`)** - Per-seat headless Sway compositors with private D-Bus/AT-SPI2 and clipboards under memory and concurrency caps.
 5. **Memory, sessions, providers, voice (`seatbox/app_memory.py`, `seatbox/session_store.py`, `seatbox/warm_providers.py`, `seatbox/provider_profiles.py`, `seatbox/voice_engine.py`)** - SQLite FTS5/BM25 UI memory (verified-only, TTL, secret-scrubbed), restart/provider-switch session handoff, Linux `secret-tool` keyring storage, and optional local STT/TTS.
 
-Full API schema and receipt contract: [docs/CONTRACT_V3.md](docs/CONTRACT_V3.md). Troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+Full API schema and receipt contract: [docs/CONTRACT_V3.md](docs/CONTRACT_V3.md). Design notes: [DESIGN.md](DESIGN.md). Troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+![seatbox GTK to Chromium cross-app demo](docs/media/seatbox-real-app-demo.gif)
+
+*Cross-app demo trace:* [docs/benchmarks/real_app_demo_trace.jsonl](docs/benchmarks/real_app_demo_trace.jsonl) · *Raw Wayland vs Xvfb data:* [docs/benchmarks/seatbox_vs_xvfb_raw.csv](docs/benchmarks/seatbox_vs_xvfb_raw.csv) · *Chart:* [docs/media/seatbox-vs-xvfb-chart.png](docs/media/seatbox-vs-xvfb-chart.png).
 
 ![seatbox live headless Sway overlay and Review Pause demo](docs/media/seatbox-demo.gif)
 

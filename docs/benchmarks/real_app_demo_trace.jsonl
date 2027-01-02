@@ -1,0 +1,17 @@
+{"kind": "action", "ms": 999.0, "data": {"cmd": {"type": "launch", "app": "chromium", "url": "<local carrier>"}, "result": {"ok": true, "status": "ready"}}}
+{"kind": "action", "ms": 1640.8, "data": {"cmd": {"type": "wait_until", "predicate": "selector_visible", "selector": "#reference", "timeout_ms": 5000}, "result": {"ok": true, "status": "verified"}}}
+{"kind": "capture", "ms": 2063.1, "data": {"name": "desk", "sha256": "3cfa29c2fdf28235b35ada1b7560ece43d93f7220181e72dcb9674588a29003b", "width": 1344, "height": 756}}
+{"kind": "action", "ms": 2092.0, "data": {"cmd": {"type": "activate", "app": "Dispatch", "target": "Open manifest"}, "result": {"ok": true, "route": "atspi_action", "status": "executed_unverified"}}}
+{"kind": "capture", "ms": 3150.4, "data": {"name": "chooser", "sha256": "8a8ab22020720ac3ce731d9375138e49f906abe878f7b01a50e10c18e96ef62e", "width": 1344, "height": 756}}
+{"kind": "action", "ms": 3152.1, "data": {"cmd": {"type": "hotkey", "keys": ["ctrl", "l"]}, "result": {"ok": true}}}
+{"kind": "action", "ms": 3256.7, "data": {"cmd": {"type": "text", "text": "manifest.csv", "instant_paste": false}, "result": {"ok": true}}}
+{"kind": "capture", "ms": 3817.6, "data": {"name": "file", "sha256": "ad9c5e8a6b94fd5159b9537d002b0a97a56214d853606dc1a0020b31fcf4fb80", "width": 1344, "height": 756}}
+{"kind": "action", "ms": 3820.4, "data": {"cmd": {"type": "press", "key": "enter"}, "result": {"ok": true}}}
+{"kind": "action", "ms": 4372.0, "data": {"cmd": {"type": "read_value", "app": "Dispatch", "target": "Shipment reference"}, "result": {"ok": true, "route": "atspi_direct", "status": "verified", "verified": true}}}
+{"kind": "readback", "ms": 4372.1, "data": {"reference": "NW-8419"}}
+{"kind": "capture", "ms": 4795.5, "data": {"name": "loaded", "sha256": "27c064edd574b0668610cf06d05019ac27b3cd8314e756ac419450ae014b5d34", "width": 1344, "height": 756}}
+{"kind": "action", "ms": 4868.2, "data": {"cmd": {"type": "set_value", "selector": "#reference", "value": "NW-8419"}, "result": {"ok": true, "route": "browser_cdp", "status": "verified", "verified": true}}}
+{"kind": "capture", "ms": 5289.1, "data": {"name": "filled", "sha256": "992000c6362c68831359a6fb7ac96617f668eee02856a8ef4bf2a70345453bdd", "width": 1344, "height": 756}}
+{"kind": "action", "ms": 5393.4, "data": {"cmd": {"type": "activate", "selector": "#confirm", "expect_predicate": "dom_url_matches", "pattern": "/collected$", "timeout_ms": 3000}, "result": {"ok": true, "route": "browser_cdp", "status": "verified", "verified": true}}}
+{"kind": "sqlite", "ms": 5393.7, "data": {"rows": 1, "reference": "NW-8419"}}
+{"kind": "capture", "ms": 5801.7, "data": {"name": "receipt", "sha256": "5b2fe4dd64f67bc4445ff6d085801fc70f72e16723f769f46c1aacf02bff3f99", "width": 1344, "height": 756}}

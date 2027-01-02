@@ -1,0 +1,27 @@
+{
+  "frame_count": 6,
+  "dimensions": [
+    1344,
+    848
+  ],
+  "duration_ms": [
+    1550,
+    1000,
+    1350,
+    1850,
+    1750,
+    2600
+  ],
+  "source_frames": [
+    "3cfa29c2fdf28235b35ada1b7560ece43d93f7220181e72dcb9674588a29003b",
+    "8a8ab22020720ac3ce731d9375138e49f906abe878f7b01a50e10c18e96ef62e",
+    "ad9c5e8a6b94fd5159b9537d002b0a97a56214d853606dc1a0020b31fcf4fb80",
+    "27c064edd574b0668610cf06d05019ac27b3cd8314e756ac419450ae014b5d34",
+    "992000c6362c68831359a6fb7ac96617f668eee02856a8ef4bf2a70345453bdd",
+    "5b2fe4dd64f67bc4445ff6d085801fc70f72e16723f769f46c1aacf02bff3f99"
+  ],
+  "gif_bytes": 758764,
+  "gif_sha256": "227ba10065c573d33d9c6686d1f2dd33be775099e64f205e95f2e551f90abdfd",
+  "trace_sha256": "8f4e0ab798ed6d2d949365090a18df35d297b8daceb2bdf4e31d471ee3378677",
+  "procedure_sha256": "e7481cc933bd23086caeab513ea2e10fc7cd23f3a8ae165709d16a821bc5da4c"
+}

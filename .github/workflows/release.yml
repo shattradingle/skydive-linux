@@ -8,9 +8,10 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
-  build-linux-x86_64:
+  release:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -23,46 +24,101 @@ jobs:
             libwayland-dev wayland-protocols libwayland-bin \
             libxkbcommon-dev libturbojpeg0-dev libcairo2-dev
 
-      - name: Build native Wayland binaries
+      - name: Build native Wayland binaries (-Werror) and verify ASan/UBSan build
         run: |
-          make -C native clean && make -C native -j4 all
+          make -C native clean && make -C native -j4 all && make -C native asan
           test -x native/seatbox_wl
           test -x native/seatbox_overlay
+          mkdir -p dist-release
+          cp native/seatbox_wl dist-release/seatbox_wl-linux-x86_64
+          chmod +x dist-release/seatbox_wl-linux-x86_64
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Build wheel, sdist, native tarball, and checksums
+      - name: Build wheel, sdist, native bundle, and SHA256SUMS.txt
         run: |
           python -m pip install --upgrade pip build
-          mkdir -p dist/native-bundle
-          python -m build --outdir dist
-          WHEEL=$(ls dist/seatbox-*.whl | head -n 1)
-          python -c "import zipfile, sys; names=zipfile.ZipFile(sys.argv[1]).namelist(); assert 'seatbox/locales/commands.json' in names, names; assert not any(n.startswith(('tests/','native/')) for n in names), names" "$WHEEL"
+          python -m build --outdir dist-release
+          WHEEL=$(ls dist-release/seatbox-*.whl | head -n 1)
+          python -c "import zipfile, sys; names=zipfile.ZipFile(sys.argv[1]).namelist(); assert 'seatbox/locales/commands.json' in names, names; assert 'seatbox/prompt_profiles_arena.py' in names, names; assert not any(n.startswith(('tests/','native/','packaging/')) for n in names), names" "$WHEEL"
 
-          cp native/seatbox_wl native/seatbox_overlay LICENSE THIRD_PARTY_NOTICES.md dist/native-bundle/
-          tar -C dist/native-bundle -czf "dist/seatbox-native-linux-x86_64.tar.gz" \
+          mkdir -p dist-release/native-bundle
+          cp native/seatbox_wl native/seatbox_overlay LICENSE THIRD_PARTY_NOTICES.md dist-release/native-bundle/
+          tar -C dist-release/native-bundle -czf "dist-release/seatbox-native-linux-x86_64.tar.gz" \
             seatbox_wl seatbox_overlay LICENSE THIRD_PARTY_NOTICES.md
-          rm -rf dist/native-bundle
+          rm -rf dist-release/native-bundle
 
-          (cd dist && sha256sum seatbox-*.whl seatbox-*.tar.gz > SHA256SUMS.txt)
-          ls -lh dist/
-          cat dist/SHA256SUMS.txt
+          (cd dist-release && sha256sum seatbox_wl-linux-x86_64 seatbox-native-linux-x86_64.tar.gz seatbox-*.whl seatbox-*.tar.gz > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist-release
+
+      - name: Check release tag against package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python -c 'from seatbox import __version__; print(__version__)')
+          test "$GITHUB_REF_NAME" = "v${version}"
+          test -f "dist-release/seatbox-${version}-py3-none-any.whl"
+
+      - name: Build and smoke-test Docker image
+        run: |
+          docker build -t "seatbox:smoke-${GITHUB_SHA}" .
+          out=$(docker run --rm "seatbox:smoke-${GITHUB_SHA}")
+          echo "$out"
+          printf '%s\n' "$out" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["ok"] is True and d["gui_button_clicked"] is True and d["jpeg_bytes"] > 0 and d["diff_bytes"] == 0 and d["diff_after_click_changed"] is True, d
+          '
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push GHCR images
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/seatbox"
+          docker tag "seatbox:smoke-${GITHUB_SHA}" "${IMAGE}:${TAG}"
+          docker tag "seatbox:smoke-${GITHUB_SHA}" "${IMAGE}:latest"
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: seatbox-release-linux-x86_64
-          path: dist/*
+          path: dist-release/*
 
-      - name: Publish GitHub Release
+      - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/seatbox-*.whl
-            dist/seatbox-*.tar.gz
-            dist/SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OWNER_LC="${GITHUB_REPOSITORY_OWNER,,}"
+          NOTES="## seatbox ${TAG}
+
+          - **1-command container (macOS / GNOME / KDE / Linux servers):** \`docker run --rm --platform linux/amd64 ghcr.io/${OWNER_LC}/seatbox:${TAG}\`
+          - **Prebuilt native bundle:** \`seatbox-native-linux-x86_64.tar.gz\` (\`seatbox_wl\` + \`seatbox_overlay\`) and standalone \`seatbox_wl-linux-x86_64\`
+          - **Python wheel / sdist:** \`seatbox-*.whl\`, \`seatbox-*.tar.gz\`
+          - **Checksums:** \`SHA256SUMS.txt\` (verify with \`sha256sum -c SHA256SUMS.txt\`)
+
+          Highlights in ${TAG}:
+          - Quarantined Arena-specific prompt triggers behind opt-in \`seatbox/prompt_profiles_arena.py\` (\`SEATBOX_PROMPT_PROFILE=arena\`); default \`LIVE_SYSTEM_PROMPT\` is clean general-purpose.
+          - Added Nix flake (\`flake.nix\`), Arch/Hyprland AUR template (\`packaging/aur/PKGBUILD\`), \`CONTRIBUTING.md\`, and \`THIRD_PARTY_NOTICES.md\`.
+          - Added live dual-seat split-screen demo GIF (\`docs/media/seatbox-split-demo.gif\`) alongside the GTK→Chromium cross-app demo and raw Xvfb benchmark CSV.
+          - Hardened \`live_session.py\`, \`model_manager.py\`, \`policy.py\`, \`voice_engine.py\`, \`confirm_ui.py\`, \`mcp_server.py\`, \`doctor.py\`, and \`install-linux.sh\`.
+
+          See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md), [DESIGN.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/DESIGN.md), and [docs/benchmarks/seatbox_vs_xvfb_raw.csv](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/benchmarks/seatbox_vs_xvfb_raw.csv)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --title "seatbox ${TAG}" --notes "$NOTES"
+          fi

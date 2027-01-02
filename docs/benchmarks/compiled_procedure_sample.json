@@ -1,0 +1,33 @@
+{
+  "collect_parcel": {
+    "name": "collect_parcel",
+    "app_class": "chromium",
+    "app_version": "1",
+    "steps": [
+      {
+        "action_type": "set_value",
+        "target": "",
+        "param_key": "reference",
+        "predicate": "",
+        "extra": {
+          "selector": "#reference"
+        }
+      },
+      {
+        "action_type": "activate",
+        "target": "",
+        "param_key": "",
+        "predicate": "dom_url_matches",
+        "extra": {
+          "selector": "#confirm",
+          "timeout_ms": 3000,
+          "pattern": "/collected$"
+        }
+      }
+    ],
+    "prerequisites": [],
+    "schema_version": "1",
+    "success_count": 0,
+    "drift_invalidated": false
+  }
+}

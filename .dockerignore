@@ -1,0 +1,12 @@
+.git
+.github
+.pytest_cache
+.ruff_cache
+.venv
+__pycache__
+*.pyc
+*.egg-info
+docs/media
+native/seatbox_wl
+native/seatbox_wl_asan
+native/gen
