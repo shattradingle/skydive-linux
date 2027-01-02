@@ -1,0 +1,44 @@
+# External Grounding Benchmark: ScreenSpot-v2 (Desktop)
+
+Zero-shot desktop GUI grounding evaluated locally on pinned public data with `bench_screenspot.py` (no paid APIs, no Arena prompt hints).
+
+## Pinned Dataset
+
+- **Source:** [`HongxinLi/ScreenSpot_v2`](https://huggingface.co/datasets/HongxinLi/ScreenSpot_v2) (`data/test-00000-of-00002.parquet`, `183.7 MB`)
+- **Parquet SHA-256:** `f28b470234079fa0473e9c97bf6471eab548d517883b82b6eca926a25785e00c`
+- **Desktop pool (`desktop_all.jsonl`):** `306` samples (`macos`: 84 text, 63 icon; `windows`: 96 text, 63 icon), SHA-256 `2db21a3d15aee517227910282e7192d9010e0f4c312747b453f06f395b9a5036`
+- **Stratified subset (`desktop_strat100.jsonl`):** `100` samples (`25` each of `macos/text`, `macos/icon`, `windows/text`, `windows/icon`, deterministically evenly spaced after sorting by `(data_source, data_type, file_name, instruction)`), SHA-256 `0fd3858b1c14ec021451e2fcf89d5fb0b2b1bdb8b28fff6f5611caa60ec52953`
+- **Hardware:** AMD Ryzen 5 5600, RX 6600 (Vulkan RADV via `llama-server -ngl 99 -np 1 --flash-attn on`)
+
+## Results (`desktop_strat100.jsonl`, `n=100`, `0` errors)
+
+| Grounder (`Q4_K_M` GGUF) | Disk Size | Overall Hit | Text (`50`) | Icon (`50`) | macOS Text (`25`) | macOS Icon (`25`) | Win Text (`25`) | Win Icon (`25`) | Mean L2 | p50 | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3VL-4B-Instruct`** (`qwen3vl-4b`) | ~3.3 GB | **`87.0%`** (87/100) | **88.0%** (44/50) | **86.0%** (43/50) | 92.0% (23/25) | 96.0% (24/25) | 84.0% (21/25) | 76.0% (19/25) | **0.04993** | 2,822.1 ms | 6,267.1 ms |
+| **`dive-vision-0.8b` v2.5** (`dive-vision-0.8b`) | 621 MiB | **`66.0%`** (66/100) | 76.0% (38/50) | 56.0% (28/50) | 72.0% (18/25) | 56.0% (14/25) | 80.0% (20/25) | 56.0% (14/25) | 0.07453 | **450.6 ms** | **941.9 ms** |
+
+## Tradeoff & Repro Notes
+
+- **`dive-vision-0.8b` runs `6.3x` faster (`450.6 ms` vs `2,822.1 ms` p50)** at `~1/5` the footprint (`621 MiB`), while **`Qwen3VL-4B-Instruct` leads accuracy by `+21 pp` overall** (`+30 pp` on small desktop icons).
+- **Prompt/template fix caught during benchmarking:** `dive-vision-0.8b` v2.5 (`alisharjeell/dive-vision-0.8b-gguf`) is trained for zero-think RIL commands (`click!x,y`) rather than JSON. Without `chat_template_kwargs: {"enable_thinking": false}`, `llama-server` emits output into `reasoning_content` (leaving `content` empty) and causes `0/100` parses; with `-c 6144 --image-min-tokens 64 --image-max-tokens 768` and `bench_screenspot.py`'s native RIL chat request + `parse_dive_ril_point()`, all `100/100` samples parse cleanly with `0` errors.
+- Note that `dive-vision-0.8b` is measured on the desktop-only `ScreenSpot_v2` subset above (no web/mobile split), and `bench_screenspot.py` sends raw full-frame screenshots (no Stage-2 zoom crop).
+
+## Reproduce
+
+```bash
+# Qwen3VL-4B-Instruct (server on :11481, -c 4096 -ngl 99 --flash-attn on)
+python3 bench_screenspot.py \
+  --dataset /data/benchmarks/screenspot_v2/desktop_strat100.jsonl \
+  --endpoint http://127.0.0.1:11481 \
+  --profile qwen3vl-4b \
+  --timeout 30 \
+  --out results_strat100_qwen3vl4b.json
+
+# dive-vision-0.8b (server on :11482, -c 6144 --image-min-tokens 64 --image-max-tokens 768 -ngl 99 --flash-attn on)
+python3 bench_screenspot.py \
+  --dataset /data/benchmarks/screenspot_v2/desktop_strat100.jsonl \
+  --endpoint http://127.0.0.1:11482 \
+  --profile dive-vision-0.8b \
+  --timeout 30 \
+  --out results_strat100_dive08b.json
+```

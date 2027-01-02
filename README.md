@@ -127,6 +127,15 @@ python3 bench_screenspot.py --dataset /path/to/screenspot.jsonl --profile qwen3v
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
 | Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
 
+### External Grounding Benchmark (`ScreenSpot-v2` Desktop)
+
+Pinned stratified subset (`n=100`: `25` each of `macos`/`windows` × `text`/`icon`) from `HongxinLi/ScreenSpot_v2` (full methodology & SHA-256 hashes: [docs/BENCHMARKS_SCREENSPOT.md](docs/BENCHMARKS_SCREENSPOT.md)):
+
+| Local Grounder (`RX 6600` Vulkan) | Overall | Text (`50`) | Icon (`50`) | Mean L2 | p50 | p95 | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3VL-4B-Instruct` (`Q4_K_M`)** | **`87.0%`** (87/100) | 88.0% | 86.0% | **0.04993** | 2,822 ms | 6,267 ms | `0` |
+| **`dive-vision-0.8b` v2.5 (`Q4_K_M`, 621 MiB)** | **`66.0%`** (66/100) | 76.0% | 56.0% | 0.07453 | **450.6 ms** | **941.9 ms** | `0` |
+
 ### Real-Time Arena
 
 Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–1000 scale) per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
@@ -168,7 +177,7 @@ python3 -m pytest -q -rs -m integration
 - **Shared-desktop input guard.** Wayland blocks unprivileged global keystroke capture, so on a shared host `InputGuard` watches pointer drift and focus changes. Use isolated headless Sway seats for unattended runs (note: user-level desktop isolation, not kernel/container sandboxing).
 - **Compositor refresh pacing.** `zwlr_screencopy_v1` waits for frame presentation (~16.7 ms at 60 Hz, ~6.1 ms at 165 Hz).
 - **3:2 SWAR downscaler.** Uses an overlapping 2x2 kernel for speed rather than exact box filtering. Pass `crop` (`CAP_REGION`) for 1:1 text inspection.
-- **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.40` vs `e6e7c86`'s `789.40` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
+- **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.41` vs `e6e7c86`'s `789.41` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
 
 ## Contributing, Changelog & License
 

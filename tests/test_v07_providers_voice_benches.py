@@ -138,6 +138,12 @@ def test_grounder_profiles_and_benchmark_helpers(tmp_path: Path):
     assert parse_grounder_point('{"found": false}', profile="qwen3vl-2b") is None
     assert parse_grounder_point("(0.25, 0.75)", profile="showui-2b") == (0.25, 0.75)
 
+    from bench_screenspot import parse_dive_ril_point
+
+    assert parse_dive_ril_point("click!187,57") == (0.187, 0.057)
+    assert parse_dive_ril_point("«annotate!500,250»") == (0.5, 0.25)
+    assert parse_dive_ril_point("noop!") is None
+
     bbox = normalize_bbox([400, 200, 600, 300], 1000, 1000)
     hit, l2 = evaluate_point_in_bbox((0.5, 0.25), bbox)
     assert hit is True and l2 == 0.0

@@ -77,6 +77,28 @@ def summarize_results(results: list[GroundingSampleResult], *, profile: str, end
     }
 
 
+_DIVE_RIL_SYSTEM = (
+    "RIL visual reflex. Coordinates x,y are integers 0..1000 normalized to the image. "
+    "Never click when asked to highlight/show/annotate — use annotate!x,y. "
+    "Emit ONLY one «...» command. Never think or explain.\n"
+    'Verbs: click!x,y | dbl!x,y | rclick!x,y | annotate!x,y | type!"txt" | key!combo | '
+    'scroll!dir,n | open!"url" | app!"name" | switch!"target" | confirm!act | '
+    'wait_speech! | noop! | stop! | escalate!plan,"why" | done!"msg"'
+)
+
+
+def parse_dive_ril_point(raw_text: str) -> tuple[float, float] | None:
+    """Parse a Dive-Vision RIL coordinate response (`click!x,y` / `annotate!x,y`) into `[0, 1]` `(x, y)`."""
+    import re
+
+    m = re.search(r"(?:click|dbl|rclick|annotate)!\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", str(raw_text or ""))
+    if not m:
+        return None
+    x = max(0.0, min(1.0, float(m.group(1)) / 1000.0))
+    y = max(0.0, min(1.0, float(m.group(2)) / 1000.0))
+    return (x, y)
+
+
 def query_grounder_endpoint(
     client: httpx.Client,
     endpoint: str,
@@ -87,9 +109,44 @@ def query_grounder_endpoint(
     model: str = "",
 ) -> tuple[tuple[float, float] | None, float, str]:
     raw_bytes = image_path.read_bytes()
-    mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
     b64 = base64.b64encode(raw_bytes).decode("ascii")
-    payload: dict[str, Any] = {
+    mime = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+    if str(profile or "").strip().lower() == "dive-vision-0.8b":
+        # Dive-Vision 0.8B v2.5 uses zero-think RIL via chat completions (avoids randomized media_marker).
+        payload: dict[str, Any] = {
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "stop": ["»", "<|im_end|>"],
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {"role": "system", "content": _DIVE_RIL_SYSTEM},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                        {"type": "text", "text": f'SPEECH[final]: "click {instruction}"'},
+                    ],
+                },
+            ],
+        }
+        if model:
+            payload["model"] = model
+        from seatbox.live_session import normalize_openai_chat_url
+
+        url = normalize_openai_chat_url(endpoint)
+        t0 = time.monotonic()
+        resp = client.post(url, json=payload)
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        if resp.status_code != 200:
+            return None, round(dt_ms, 1), f"http_{resp.status_code}"
+        msg = (((resp.json().get("choices") or [{}])[0]).get("message") or {})
+        text = str(msg.get("content") or msg.get("reasoning_content") or "")
+        pt = parse_dive_ril_point(text)
+        if pt is None:
+            pt = parse_grounder_point(text, profile=profile)
+        return pt, round(dt_ms, 1), ""
+
+    payload = {
         "temperature": 0.0,
         "max_tokens": 96,
         "messages": [
@@ -120,7 +177,8 @@ def query_grounder_endpoint(
     if resp.status_code != 200:
         return None, round(dt_ms, 1), f"http_{resp.status_code}"
     data = resp.json()
-    text = str((((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+    msg = (((data.get("choices") or [{}])[0]).get("message") or {})
+    text = str(msg.get("content") or msg.get("reasoning_content") or "")
     pt = parse_grounder_point(text, profile=profile)
     return pt, round(dt_ms, 1), ""
 
