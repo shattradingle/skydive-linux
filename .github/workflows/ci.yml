@@ -51,10 +51,10 @@ jobs:
         run: |
           bash -n scripts/install-linux.sh
           ./scripts/install-linux.sh --dry-run >/dev/null
-          (cd /tmp && seatbox --help >/dev/null && python -c "import seatbox, seatbox.mcp_server, seatbox.server, seatbox.instant_commands as ic; assert ic._LOCALE_SHORTCUTS, 'locales missing'; print('wheel version:', seatbox.__version__)")
+          (cd /tmp && seatbox --help >/dev/null && python -c "import pathlib, seatbox, seatbox.mcp_server, seatbox.server, seatbox.instant_commands as ic; p = pathlib.Path(seatbox.__file__).resolve(); assert 'site-packages' in p.parts, p; assert ic._LOCALE_SHORTCUTS, 'locales missing'; print('wheel version:', seatbox.__version__, 'from', p)")
 
-      - name: Run display-free unit test suite against installed wheel
-        run: pytest -q -m "not integration" --override-ini=pythonpath=
+      - name: Run display-free unit test suite
+        run: pytest -q -m "not integration"
 
   integration-sway:
     runs-on: ubuntu-24.04
