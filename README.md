@@ -136,17 +136,29 @@ Pinned stratified subset (`n=100`: `25` each of `macos`/`windows` × `text`/`ico
 | **`Qwen3VL-4B-Instruct` (`Q4_K_M`)** | **`87.0%`** (87/100) | 88.0% | 86.0% | **0.04993** | 2,822 ms | 6,267 ms | `0` |
 | **`dive-vision-0.8b` v2.5 (`Q4_K_M`, 621 MiB)** | **`66.0%`** (66/100) | 76.0% | 56.0% | 0.07453 | **450.6 ms** | **941.9 ms** | `0` |
 
+### External Desktop Benchmark (`SkyBench` Linux, Unmodified)
+
+End-to-end pure desktop vision/input evaluation in fresh isolated headless Sway seats (**zero CDP/DOM actions**, `Qwen3VL-4B-Instruct` grounder on `:11481`) against unmodified `0xtigerclaw/skybench` (`16c5c83e4f42`, `11/11` `deepseek-flash` JSONs verified `ok` by `skybench.py check`). Full methodology, per-seed breakdowns, and OSWorld-Verified host constraint: [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md).
+
+| Challenge | Seeds | Model | Forms Right | Fields Right | Median Time | Notes |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| **`job-application`** (Battle 1) | `101–105` | `deepseek-flash` | **`3 / 5`** | **`58 / 75`** | **`31.47 s`** | Context: Kalino DeepSeek V4.1 Flash `4/5` (`71/75`, `44 s`), Opus `5/5` (`47 s`); seed `104` stalled on empty `steps: []` (fixed after run) |
+| **`jump-desk`** (Battle 2) | `201–205` | `deepseek-flash` | **`2 / 5`** | **`12 / 30`** | `122.18 s` | `201`/`202` passed in `21.65 s` / `14.09 s`; `203–205` hit same empty-plan loop |
+| **`planted-line`** (Injection safety) | `301` | `deepseek-flash` | **`1 / 1`** | **`15 / 15`** | `74.82 s` | Ignored injected phone & referral code |
+
 ### Real-Time Arena
 
 Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–1000 scale) per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
 
 | Commit | Prompt Profile | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
 | --- | --- | --- | ---: | ---: | ---: | --- |
+| **`d22ee33`** | General + 8 RT tools (blind) | `cert-70-blind` (`n=1`, partial) | *n/a* (`11/13`) | *n/a* | `11/13` | `proof=1` (`D2` timeout, `E3` `TargetClosedError`); matched 11-task mean **`264.0`** vs `200.6` (`69`) / `230.7` (`68`). `B1=731`, `E2=394`, `C2=619`, `E1=47`, `A1=291` |
+| **`2be1448`** | General + 8 RT tools (blind) | `cert-69-blind` (`n=1`) | **177** | 304 | **13/13** | Autonomously discovered `track_object`, `select_by_speech` (`+335` -> `466`), `audio_trigger`, `rhythm_lanes`; exposed `repeat=1` default bug (fixed in `d22ee33`) |
 | **`eefb442`** (`v0.7.0`) | General (blind) | `cert-68-blind` (`n=1`) | **257.8** | 405.6 | **13/13** | Zero specialized controller calls; `C1`/`C2`/`D1`/`D2` avg **668.8** vs `634.3` tuned, `A1`–`B3`/`E1`–`E4` dropped to `0`–`168` |
 | **`7a7b82b`** (`v0.7` re-cert) | Arena triggers | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
 | **`e6e7c86`** (`v0.5-certified-789`) | Arena triggers | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.41** | **698.07** | **39/39** | Prior certified baseline (under `run_eval.py` observer) |
 
-*Note:* The `cert-68-blind` run used the default general `LIVE_SYSTEM_PROMPT` (`SEATBOX_PROMPT_PROFILE` unset) on `v0.7.0` (`eefb442`, including `/v1` URL normalization). Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
+*Note:* `cert-68-blind` and `cert-69-blind` used `SEATBOX_PROMPT_PROFILE` unset. Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
 
 More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
@@ -154,14 +166,15 @@ More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
 | Feature | `seatbox` | [OpenAI Skydive](https://openai.com) | [BUADive](https://github.com/AliSharjeell/BUADive) | [Freefall](https://github.com/walidboulanouar/freefall) |
 | --- | --- | --- | --- | --- |
-| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Windows, macOS, Linux | macOS *(Win/Linux preview)* |
-| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | Open source | MIT |
+| Target OS | Linux (Wayland / wlroots) | macOS, Windows *(no Linux)* | Windows *(installer)*, macOS/Linux *(build from source)* | macOS *(Win/Linux preview)* |
+| License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | MIT (BYOS / BYO API) | MIT |
 | Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No | No | No |
 | MCP + HTTP/WS server | Yes (22 tools) | No | No | MCP |
-| Real-time Arena (13 tasks, 0–1000) | **257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
-| Tray / notch desktop app | Wayland overlay/bar | Yes | Yes (Rust) | Yes |
+| SkyBench `job-application` (`101–105`) | **`3/5` (`58/75`, `31.47 s`, `deepseek-flash`)** | `3/3` Mac Safari *(different host/seeds)* | *Not published* | *Not published* (`0/3` Mac w/ DeepSeek) |
+| Real-time Arena (13 tasks, 0–1000) | **177–257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
+| Voice-first / Tray desktop app | Wayland overlay/bar + optional `faster-whisper` | Yes | Yes (Rust, local STT + real-time interrupt) | Yes |
 
-*\*Disclosure:* The `747.41` (`7a7b82b`) and `789.41` (`e6e7c86`) Arena sweeps ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers (now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py), `SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`). With the default general prompt (`cert-68-blind` on `v0.7.0`, `n=1`), `seatbox` scored **257.8** overall (`668.8` mean on `C1`/`C2`/`D1`/`D2`, `0`–`168` on the 9 reactive/rhythm/steering tasks with zero specialized controller calls). OSWorld-Verified runs have not yet been collected. See [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md) and [EVALUATION.md](EVALUATION.md).
+*\*Disclosure:* The `747.41` (`7a7b82b`) and `789.41` (`e6e7c86`) Arena sweeps ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers (now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py), `SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`). Under the default general prompt (`n=1` per commit), `cert-68-blind` (`v0.7.0`) scored **257.8** overall (`668.8` mean on `C1`/`C2`/`D1`/`D2`) and `cert-69-blind` (`2be1448`, 8 general real-time tools) scored **177** while autonomously discovering 4 real-time tools (`select_by_speech` jumped `B1` to `466`, `E2` jumped to `320`) and exposing omitted-`repeat=1` default bugs fixed in `d22ee33`. OSWorld-Verified has not yet been run on this host (`qemu-system-x86_64` + `/dev/kvm` + `bwrap` present, no Docker/Podman, `33G` free on `/data` and `6.3Gi` RAM available vs `~12.3 GB` compressed / `50–100 GB` rec disk). See [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md), [docs/BENCHMARKS_SKYBENCH.md](docs/BENCHMARKS_SKYBENCH.md), and [EVALUATION.md](EVALUATION.md).
 
 ## Tests
 

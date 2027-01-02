@@ -22,7 +22,7 @@ def normalize_pointing_url(url: str | None) -> str:
     raw = (url or os.environ.get("SEATBOX_POINTING_URL", DEFAULT_POINTING_URL)).strip().rstrip("/")
     if raw.endswith("/chat/completions"):
         return raw
-    if raw.endswith("/v1"):
+    if raw.endswith("/v1") or raw.lower().endswith("/v1beta/openai"):
         return raw + "/chat/completions"
     if "://" in raw and raw.count("/") == 2:
         return raw + "/v1/chat/completions"

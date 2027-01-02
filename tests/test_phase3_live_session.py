@@ -2216,7 +2216,7 @@ def test_wave41_reorder_and_tip_unsilent_and_fullres_splash() -> None:
         actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
         session = LiveOmniSession(
             actor=actor,
-            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live", prompt_profile="realtime-bench"),
             motor=_MockMotor(),  # type: ignore[arg-type]
         )
         ws = _MockWS()
@@ -2355,7 +2355,7 @@ def test_wave59_hotkey_tip_and_match_color_row_fallback() -> None:
 
         session = LiveOmniSession(
             actor=actor,
-            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live", prompt_profile="realtime-bench"),
             motor=_MockMotor(),  # type: ignore[arg-type]
         )
         ev = _ToolCallEvent(call_id="hk", name="act", args={"steps": [{"kind": "hotkey", "keys": "enter"}]})
@@ -2450,7 +2450,7 @@ def test_wave61_goal_controller_mismatch_guard() -> None:
         actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
         session = LiveOmniSession(
             actor=actor,
-            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live", prompt_profile="realtime-bench"),
             motor=_MockMotor(),  # type: ignore[arg-type]
         )
         ws = _MockWS()
@@ -2521,7 +2521,7 @@ def test_wave62_full_controller_goal_mismatch_and_hotkey_guard() -> None:
         actor._apply_privacy_mask = lambda jpeg, region=None: jpeg  # type: ignore[method-assign]
         session = LiveOmniSession(
             actor=actor,
-            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live"),
+            config=LiveOmniConfig(protocol="gemini_live", model="gemini-4-live", prompt_profile="realtime-bench"),
             motor=_MockMotor(),  # type: ignore[arg-type]
         )
         ws = _MockWS()

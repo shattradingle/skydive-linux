@@ -190,8 +190,210 @@ _InboundEvent = (
 )
 
 
-def live_tool_declarations(profile: Literal["desktop", "realtime"] = "realtime") -> list[dict[str, Any]]:
-    """Return general-purpose Live tool JSON schemas shared by Gemini Live and OpenAI Realtime."""
+_GENERAL_REALTIME_TOOL_NAMES = frozenset({
+    "track_object",
+    "hold_and_track",
+    "servo_target",
+    "watch_trigger",
+    "audio_trigger",
+    "rhythm_lanes",
+    "speech_loop",
+    "select_by_speech",
+})
+
+
+def _general_realtime_tool_declarations() -> list[dict[str, Any]]:
+    """Typed, domain-agnostic real-time controller tools shared across Live transports."""
+    common_start = {
+        "start_target": {
+            "type": "string",
+            "description": "Optional visible button label or @xy:X,Y to click right before starting (e.g. 'Start', 'Play').",
+        },
+        "timeout_ms": {
+            "type": "number",
+            "description": "Maximum runtime budget in milliseconds (default 300000 for continuous loops).",
+        },
+        "replace": {
+            "type": "boolean",
+            "description": "If true (default), interrupt any currently running motor job first.",
+        },
+    }
+    return [
+        {
+            "name": "track_object",
+            "description": (
+                "Follow a moving target or identical object through motion at 60 FPS in the background. "
+                "Leave target empty (or 'auto') to auto-latch onto the revealed/highlighted moving object; "
+                "set follow_cursor=true to move the pointer along with it and click_after=true to click once motion settles."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Optional label or @xy:X,Y; omit or 'auto' for motion auto-latch."},
+                    "follow_cursor": {"type": "boolean", "description": "Continuously move the pointer over the tracked object."},
+                    "click_after": {"type": "boolean", "description": "Click the final tracked position after motion stops."},
+                    "repeat": {"type": "integer", "description": "Number of reveal/motion/settle cycles to run."},
+                    "watch_box": {"type": "array", "items": {"type": "number"}, "description": "Optional normalized [x1,y1,x2,y2] ROI."},
+                    "settle_ms": {"type": "number", "description": "Quiet duration in ms that ends a motion burst."},
+                    "idle_timeout_ms": {"type": "number", "description": "Max idle wait between cycles in ms."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "hold_and_track",
+            "description": (
+                "Press and hold the pointer over a moving target region and follow it continuously at 60 FPS. "
+                "Pass target for a single region, or voice_targets + optional release_on phrase to switch/release on live audio cues."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Visible label or @xy:X,Y for a single moving target."},
+                    "voice_targets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Candidate labeled targets switched by spoken audio instructions.",
+                    },
+                    "release_on": {"type": "string", "description": "Optional pipe-separated spoken release phrases."},
+                    "reacquire_label": {"type": "string", "description": "Optional OCR label used to reacquire the target."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "servo_target",
+            "description": "Continuously steer the pointer toward a moving visual target using closed-loop visual tracking.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Target label or @xy:X,Y seed."},
+                    "color": {"type": "array", "items": {"type": "integer"}, "description": "Optional RGB [r,g,b] color hint."},
+                    "tolerance": {"type": "integer", "description": "Optional color tolerance."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "watch_trigger",
+            "description": (
+                "Monitor a normalized [x1,y1,x2,y2] screen region at high frequency and fire a key press or click "
+                "as soon as the region changes or matches trigger_color."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "watch_box": {"type": "array", "items": {"type": "number"}, "description": "Normalized [x1,y1,x2,y2] region."},
+                    "keys": {"type": "string", "description": "Key or chord to press on trigger."},
+                    "target": {"type": "string", "description": "Optional click target label or @xy:X,Y on trigger."},
+                    "trigger_color": {"type": "array", "items": {"type": "integer"}, "description": "Optional RGB [r,g,b] match color."},
+                    "threshold": {"type": "number", "description": "Change/match sensitivity threshold."},
+                    "cooldown_ms": {"type": "number", "description": "Minimum ms between triggers."},
+                    "repeat": {"type": "integer", "description": "Maximum number of triggers."},
+                    **common_start,
+                },
+                "required": ["watch_box"],
+            },
+        },
+        {
+            "name": "audio_trigger",
+            "description": (
+                "Listen to live audio to capture a short reference melody or tonal motif, then press keys "
+                "on each matching phrase repeat (supports transposition and silence reset)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "string", "description": "Key to press on each match (e.g. 'space')."},
+                    "sample_notes": {"type": "integer", "description": "Number of sample notes to learn (-1 for auto-detect)."},
+                    "transpose": {"type": "boolean", "description": "Match melodies transposed up or down in pitch."},
+                    "reset_on_pause_ms": {"type": "integer", "description": "Pause duration in ms that starts a new sample motif."},
+                    "repeat": {"type": "integer", "description": "Max triggers to fire."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "rhythm_lanes",
+            "description": (
+                "Watch vertical lanes moving toward a horizontal key row and tap corresponding keys in real time "
+                "when each item reaches the target line."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "string", "description": "Comma-separated primary lane keys (e.g. 'a,s,d,f,g,h,j,k,l,;')."},
+                    "black_keys": {"type": "string", "description": "Optional secondary key mapping (e.g. '1:w,2:e,4:t,5:y,6:u')."},
+                    "lead_ms": {"type": "number", "description": "Optional timing lead offset in ms."},
+                    "repeat": {"type": "integer", "description": "Max notes/hits to execute."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "speech_loop",
+            "description": (
+                "Press keys repeatedly at interval_ms while monitoring live audio, and immediately press stop_keys "
+                "when hearing a stop command addressed to addressee."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "string", "description": "Key to press repeatedly (default 'enter')."},
+                    "interval_ms": {"type": "number", "description": "Interval between repeated key presses in ms (default 140)."},
+                    "addressee": {"type": "string", "description": "Name that must be addressed for a stop command to count."},
+                    "stop_keys": {"type": "string", "description": "Key to press when stopped (default 'space')."},
+                    "repeat": {"type": "integer", "description": "Number of loop rounds."},
+                    **common_start,
+                },
+            },
+        },
+        {
+            "name": "select_by_speech",
+            "description": (
+                "Monitor live audio for spoken references and select the matching visible item from a grid or sequence."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repeat": {"type": "integer", "description": "Number of spoken selection rounds."},
+                    **common_start,
+                },
+            },
+        },
+    ]
+
+
+def _translate_realtime_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Translate a top-level general real-time tool call into an equivalent `act` call."""
+    if name not in _GENERAL_REALTIME_TOOL_NAMES:
+        return name, args
+    step: dict[str, Any] = {"kind": name}
+    for k, v in args.items():
+        if k in ("start_target", "replace"):
+            continue
+        if k == "timeout_ms":
+            step["track_timeout_ms"] = v
+        else:
+            step[k] = v
+    if name == "track_object" and "target" not in step:
+        step["target"] = "auto"
+    if "track_timeout_ms" not in step:
+        step["track_timeout_ms"] = 300000
+    steps: list[dict[str, Any]] = []
+    start_target = str(args.get("start_target") or "").strip()
+    if start_target:
+        steps.append({"kind": "click", "target": start_target})
+    steps.append(step)
+    return "act", {"steps": steps, "replace": bool(args.get("replace", True))}
+
+
+def live_tool_declarations(
+    profile: Literal["desktop", "realtime"] = "realtime",
+    *,
+    include_arena: bool = True,
+) -> list[dict[str, Any]]:
+    """Return Live tool JSON schemas shared by Gemini Live and OpenAI Realtime."""
     if profile == "desktop":
         act_desc = (
             "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
@@ -199,7 +401,7 @@ def live_tool_declarations(profile: Literal["desktop", "realtime"] = "realtime")
             "any running action and releases held inputs in <50 ms. Prefer verified shortcuts, visible "
             "labels, and batched clicks/fills over single repeated calls."
         )
-    else:
+    elif include_arena:
         act_desc = (
             "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
             "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
@@ -208,7 +410,17 @@ def live_tool_declarations(profile: Literal["desktop", "realtime"] = "realtime")
             "bridge_gaps, sort_topview, select_by_speech, speech_loop, watch_cue_bars, rhythm_lanes, "
             "audio_trigger, hold_and_track) over repeated manual click/drag/hotkey calls."
         )
-    return [
+    else:
+        act_desc = (
+            "Execute a multi-step desktop action chunk locally via FastActor/LiveMotorController. "
+            "Runs non-blocking in the background so video/audio keep streaming; replace=true interrupts "
+            "any running action and releases held inputs in <50 ms. Use this for clicks, fills, drags, "
+            "hotkeys, scrolls, and typing; for continuous 60-FPS tracking, timing, or audio-driven loops, "
+            "call the dedicated real-time tools directly (track_object, hold_and_track, servo_target, "
+            "watch_trigger, audio_trigger, rhythm_lanes, speech_loop, select_by_speech) so their full "
+            "parameter schemas apply."
+        )
+    decls: list[dict[str, Any]] = [
         {
             "name": "act",
             "description": act_desc,
@@ -395,6 +607,10 @@ def live_tool_declarations(profile: Literal["desktop", "realtime"] = "realtime")
             },
         },
     ]
+    if profile == "realtime" and not include_arena:
+        # Expose typed, domain-agnostic real-time tools before `done`.
+        decls = decls[:-1] + _general_realtime_tool_declarations() + decls[-1:]
+    return decls
 
 
 def _classify_error_text(code: str, message: str) -> str | None:
@@ -604,6 +820,7 @@ def _gemini_requires_audio_modality(model: str) -> bool:
 _REACTIVE_STEP_KINDS = frozenset(
     {
         "watch_and_track",
+        "track_object",
         "hold_and_track",
         "watch_trigger",
         "watch_cue_bars",
@@ -747,7 +964,7 @@ def _controller_goal_mismatch(
     return ""
 
 
-def _motor_feedback(result: ActorRunResult | None) -> str:
+def _motor_feedback(result: ActorRunResult | None, *, include_arena: bool = False) -> str:
     """Summarize only status, never captured text, typed values or exception details."""
     if result is None:
         return "Motor execution failed. Check the current state before replanning."
@@ -760,7 +977,7 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
     if status == "blocked_safety":
         return "Blocked by safety policy. Stop this action."
     if status == "not_found":
-        if last_kind in ("watch_and_track", "watch_cue_bars", "audio_trigger"):
+        if include_arena and last_kind in ("watch_and_track", "watch_cue_bars", "audio_trigger"):
             return (
                 "Controller found no matching cues or melody on screen. Pick the matching controller for this screen instead "
                 "(select_by_speech for slideshow + thumbnail grid by spoken time, audio_trigger for heard melody/tune matching, "
@@ -768,6 +985,8 @@ def _motor_feedback(result: ActorRunResult | None) -> str:
                 "watch_cue_bars for countdown cue bars, rhythm_lanes for falling piano notes, bridge_gaps for drawing bridges, "
                 "sort_topview for top-view conveyor, or manual click/memory_set for labeled card/memory tasks)."
             )
+        if last_kind in ("track_object", "watch_and_track", "watch_cue_bars", "audio_trigger"):
+            return "Controller found no matching target or signal on screen. Inspect the current state and retry with explicit parameters or coordinates."
         if last_kind == "hold_and_track":
             return (
                 "hold_and_track found no target field! Include voice_targets: [\"<field1>\", \"<field2>\", ...] "
@@ -864,9 +1083,12 @@ class GeminiLiveAdapter(LiveProtocolAdapter):
         else:
             modalities = ["TEXT"]
         decls: list[dict[str, Any]] = []
-        for decl in live_tool_declarations(profile=config.resolved_profile):
+        for decl in live_tool_declarations(
+            profile=config.resolved_profile,
+            include_arena=config.is_arena_profile,
+        ):
             d = dict(decl)
-            if d.get("name") == "act":
+            if d.get("name") == "act" or d.get("name") in _GENERAL_REALTIME_TOOL_NAMES:
                 d["behavior"] = "NON_BLOCKING"
             decls.append(d)
         setup_payload: dict[str, Any] = {
@@ -1193,7 +1415,10 @@ class OpenAIRealtimeAdapter(LiveProtocolAdapter):
                 "description": decl["description"],
                 "parameters": decl["parameters"],
             }
-            for decl in live_tool_declarations(profile=config.resolved_profile)
+            for decl in live_tool_declarations(
+                profile=config.resolved_profile,
+                include_arena=config.is_arena_profile,
+            )
         ]
         msgs: list[dict[str, Any]] = [
             {

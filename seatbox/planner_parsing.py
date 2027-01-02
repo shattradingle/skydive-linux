@@ -663,10 +663,24 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
         raw_keys = item.get("keys")
         if raw_keys is None:
             raw_keys = item.get("key")
+        raw_target = str(item.get("target") or "")
+        default_repeat = {
+            "bridge_gaps": 200,
+            "sort_topview": 60,
+            "rhythm_lanes": 500,
+            "watch_cue_bars": 60,
+            "audio_trigger": 20,
+            "select_by_speech": 10,
+            "speech_loop": 10,
+            "watch_and_track": 10,
+        }.get(raw_kind, 1)
+        if raw_kind == "track_object" and raw_target.strip().lower() in ("@auto", "auto", ""):
+            default_repeat = 10
+        default_sample_notes = -1 if raw_kind == "audio_trigger" else 0
         out.append(
             ActorStep(
                 kind=raw_kind,
-                target=str(item.get("target") or ""),
+                target=raw_target,
                 targets=[str(t) for t in (item.get("targets") or [])],
                 fields=fields,
                 drags=drags,
@@ -694,10 +708,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 track_timeout_ms=_opt_float(item.get("track_timeout_ms"), 9000.0),
                 settle_ms=float(item["settle_ms"]) if item.get("settle_ms") is not None else None,
                 watch_box=watch_box,
-                repeat=_opt_int(
-                    item.get("repeat"),
-                    200 if raw_kind == "bridge_gaps" else (60 if raw_kind == "sort_topview" else 1),
-                ),
+                repeat=_opt_int(item.get("repeat"), default_repeat),
                 idle_timeout_ms=_opt_float(item.get("idle_timeout_ms"), 8000.0),
                 click_offset=tuple(int(v) for v in item["click_offset"])
                 if isinstance(item.get("click_offset"), (list, tuple))
@@ -716,7 +727,7 @@ def _parse_steps_list(raw_steps: list[Any], default_region: tuple[int, int, int,
                 voice_targets=[str(v).strip() for v in (item.get("voice_targets") or []) if str(v).strip()],
                 black_keys=str(item.get("black_keys") or ""),
                 stop_keys=str(item.get("stop_keys") or ""),
-                sample_notes=_opt_int(item.get("sample_notes"), 0),
+                sample_notes=_opt_int(item.get("sample_notes"), default_sample_notes),
                 transpose=bool(item.get("transpose", False)),
                 reset_on_pause_ms=_opt_int(item.get("reset_on_pause_ms"), 0),
                 on_beat=bool(item.get("on_beat", False)),
