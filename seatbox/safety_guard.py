@@ -49,21 +49,33 @@ class SafetyVerdict:
     target_label: str = ""
     approval_token: str = ""
 
-    def to_review_prompt(self) -> dict[str, Any]:
-        """Structured non-blocking Review Pause payload for MCP/CLI clients (DeskDive #374)."""
-        return {
+    def to_review_prompt(self, *, include_token: bool = True) -> dict[str, Any]:
+        """Structured non-blocking Review Pause payload for MCP/CLI clients (DeskDive #374).
+
+        Set ``include_token=False`` for untrusted/remote LLM tool callers so the model cannot
+        self-approve a destructive action without out-of-band human confirmation.
+        """
+        payload: dict[str, Any] = {
             "status": "review_required",
             "action_type": self.action_type,
             "target": self.target_label,
             "matched_term": self.matched_term,
             "source": self.source,
             "reason": self.reason,
-            "approval_token": self.approval_token,
-            "resume_hint": (
+        }
+        if include_token:
+            payload["approval_token"] = self.approval_token
+            payload["resume_hint"] = (
                 f"Ask the human to confirm '{self.action_type}' on '{self.target_label}', "
                 "then re-call with approval_token=<approval_token>."
-            ),
-        }
+            )
+        else:
+            payload["approval_required"] = True
+            payload["resume_hint"] = (
+                f"Blocked awaiting out-of-band human approval for '{self.action_type}' on "
+                f"'{self.target_label}' (confirm via local Seatbox Review UI / CLI)."
+            )
+        return payload
 
 
 class ApprovalTokenStore:

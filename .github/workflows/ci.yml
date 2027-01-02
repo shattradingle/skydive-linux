@@ -12,6 +12,7 @@ permissions:
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +30,7 @@ jobs:
           test -x native/seatbox_wl
           test -x native/seatbox_overlay
           test -x native/seatbox_wl_asan
-          ./native/seatbox_wl_asan --selftest 2>/dev/null || ! ./native/seatbox_wl_asan </dev/null >/dev/null 2>&1 || true
+          ./native/seatbox_wl_asan </dev/null >/dev/null
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -58,6 +59,7 @@ jobs:
 
   integration-sway:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -67,7 +69,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config \
             libwayland-dev wayland-protocols libwayland-bin \
-            libxkbcommon-dev libturbojpeg0-dev \
+            libxkbcommon-dev libturbojpeg0-dev libcairo2-dev \
             sway wl-clipboard dbus-x11 at-spi2-core zenity foot tesseract-ocr \
             python3-gi gir1.2-atspi-2.0 gir1.2-gtk-4.0 python3-venv \
             libreoffice-calc libreoffice-writer

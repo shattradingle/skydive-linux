@@ -26,4 +26,4 @@ Seat separation does not restrict network or filesystem access. Use a dedicated 
 
 ## Trade-offs
 
-Full-frame comparisons spend memory bandwidth to avoid stale JPEGs. On changing scenes the encoder runs every time. On a static scene the cache saves encoding work. The [published measurements](README.md#measured-latency) separate those cases and include an unpaced persistent X11 backend. [Evaluation](EVALUATION.md) describes the hardware, checks and reproduction steps.
+Full-frame comparisons spend memory bandwidth to avoid stale JPEGs. On changing scenes the encoder runs every time. On a static scene the cache saves encoding work. The [published measurements](README.md#benchmarks) separate those cases. Raw Xvfb comparison data lives in [docs/benchmarks/seatbox_vs_xvfb_raw.csv](docs/benchmarks/seatbox_vs_xvfb_raw.csv). [Evaluation](EVALUATION.md) describes the hardware, checks and reproduction steps.

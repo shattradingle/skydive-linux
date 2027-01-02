@@ -18,8 +18,9 @@
  *   CARD <x> <y> <w> <h> <text...>
  *   CLEAR_CARDS
  *   STATUS <working|review|paused|done> [text...]
- *   HIDE          -> replies "OK HIDE\n" after compositor roundtrip
- *   SHOW          -> replies "OK SHOW\n" after compositor roundtrip
+ *   ARROW / PATH / RING commands also supported
+ *   HIDE          -> replies "OK HIDE\n" after bounded compositor sync
+ *   SHOW          -> replies "OK SHOW\n" after bounded compositor sync
  *   CLEAR
  *   QUIT
  */
@@ -162,9 +163,57 @@ static void destroy_shm_buf(ShmBuf *b) {
     b->busy = false;
 }
 
+static void on_sync_done(void *data, struct wl_callback *cb, uint32_t serial) {
+    (void)serial;
+    bool *done = (bool *)data;
+    *done = true;
+    wl_callback_destroy(cb);
+}
+
+static const struct wl_callback_listener sync_listener = {
+    .done = on_sync_done,
+};
+
+static bool bounded_roundtrip(struct wl_display *dpy, int timeout_ms) {
+    if (!dpy) return false;
+    bool done = false;
+    struct wl_callback *cb = wl_display_sync(dpy);
+    if (!cb) return false;
+    wl_callback_add_listener(cb, &sync_listener, &done);
+    if (wl_display_flush(dpy) < 0 && errno != EAGAIN) {
+        wl_callback_destroy(cb);
+        return false;
+    }
+    int fd = wl_display_get_fd(dpy);
+    int remaining = timeout_ms;
+    while (!done && remaining > 0) {
+        int step = remaining > 50 ? 50 : remaining;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int rc = poll(&pfd, 1, step);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc > 0) {
+            if (wl_display_dispatch(dpy) < 0) break;
+        } else {
+            wl_display_flush(dpy);
+            remaining -= step;
+        }
+    }
+    if (!done) {
+        wl_callback_destroy(cb);
+        return false;
+    }
+    return true;
+}
+
 static bool create_shm_buf(App *app, ShmBuf *b, int w, int h) {
     destroy_shm_buf(b);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    if ((size_t)w > (size_t)INT32_MAX / 4u) return false;
     int stride = w * 4;
+    if ((size_t)h > (size_t)INT32_MAX / (size_t)stride) return false;
     size_t size = (size_t)stride * (size_t)h;
     int fd = memfd_create("seatbox-overlay", MFD_CLOEXEC);
     if (fd < 0) return false;
@@ -586,7 +635,7 @@ static void handle_command(App *app, char *line) {
     if (strcmp(line, "HIDE") == 0) {
         app->hidden = true;
         render_frame(app);
-        wl_display_roundtrip(app->display);
+        bounded_roundtrip(app->display, 1000);
         printf("OK HIDE\n");
         fflush(stdout);
         return;
@@ -594,7 +643,7 @@ static void handle_command(App *app, char *line) {
     if (strcmp(line, "SHOW") == 0) {
         app->hidden = false;
         render_frame(app);
-        wl_display_roundtrip(app->display);
+        bounded_roundtrip(app->display, 1000);
         printf("OK SHOW\n");
         fflush(stdout);
         return;
@@ -787,8 +836,14 @@ static void handle_command(App *app, char *line) {
 
 int main(void) {
     signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
-    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
 
     App app;
     memset(&app, 0, sizeof(app));
@@ -801,10 +856,12 @@ int main(void) {
     }
     app.registry = wl_display_get_registry(app.display);
     wl_registry_add_listener(app.registry, &reg_listener, &app);
-    wl_display_roundtrip(app.display);
+    bounded_roundtrip(app.display, 2000);
 
     if (!app.compositor || !app.shm || !app.layer_shell) {
         fprintf(stderr, "seatbox_overlay: compositor lacks zwlr_layer_shell_v1\n");
+        wl_registry_destroy(app.registry);
+        wl_display_disconnect(app.display);
         return 1;
     }
 
@@ -827,10 +884,10 @@ int main(void) {
     zwlr_layer_surface_v1_add_listener(app.layer_surface, &layer_listener, &app);
 
     wl_surface_commit(app.surface);
-    wl_display_roundtrip(app.display);
+    bounded_roundtrip(app.display, 2000);
 
     if (!app.configured) {
-        wl_display_roundtrip(app.display);
+        bounded_roundtrip(app.display, 2000);
     }
     printf("READY %d %d\n", app.width, app.height);
     fflush(stdout);

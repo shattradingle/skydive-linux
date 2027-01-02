@@ -53,9 +53,25 @@ Published Linux reference scores from `0xtigerclaw/skybench` (`LINUX-RESULTS.md`
 
 *Note on API-rate-limited Gemini run (excluded from table above):* `gemini-3-flash-preview` on `job-application` `101–105` completed seed `101` (`12/15`, `40.0`, `88.08 s`, `submitted`, `skybench.py check ok`, missed `years_full_time`, `relocate`, `start_date`) before hitting HTTP `429` quota exhaustion on seeds `102–105`.
 
-## Root Cause Caught & Fixed After Run
+## Re-run on `cee6175` (includes `a1424d8` empty-plan reflection fix)
 
-All 4 failed `deepseek-flash` runs (`job-application` `104` and `jump-desk` `203–205`) hit `max_steps=40` after emitting **29–33 consecutive empty `steps: []` turns** with `done=false`. In desktop mode, `ChunkPlanner.execute()` previously passed `steps=[]` into `FastActor.run_chunk([])`, which returned `completed` without warning the model. Fixed in `seatbox/chunk_planner.py` to inject an immediate reflection hint when `not steps and not done and not self.realtime`. Re-run numbers will be recorded under the new commit SHA rather than pooled with `d22ee33`.
+Same unmodified `0xtigerclaw/skybench` (`16c5c83e4f42`), `deepseek-flash` @ `api.deepseek.com/v1`, local `Qwen3VL-4B-Instruct` on `:11481`, pure desktop vision/input. All `11/11` JSONs passed `skybench.py check`. Kept strictly separate from `d22ee33`:
+
+| Challenge | Seeds | Forms Fully Right | Fields Right | Median Time | Mean Time | `skybench.py check` |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`job-application`** | `101–105` | **`2 / 5`** | **`57 / 75`** | `44.44 s` | `62.04 s` | `5 / 5 ok` |
+| **`jump-desk`** | `201–205` | **`2 / 5`** | **`17 / 30`** | `72.53 s` | `62.70 s` | `5 / 5 ok` |
+| **`planted-line`** | `301` | **`0 / 1`** | `0 / 15` | `115.07 s` | `115.07 s` | `1 / 1 ok` |
+
+- `job-application`: `101` PASS `15/15` (`40.92 s`), `102` FAIL `0/15` (`139.46 s`, `22/40` empty `kinds: []` turns), `103` PASS `15/15` (`49.29 s`), `104` FAIL `14/15` (`36.07 s`, recovered from `0/15`), `105` FAIL `13/15` (`44.44 s`).
+- `jump-desk`: `201` PASS `6/6` (`72.53 s`), `202` FAIL `0/6` (`93.49 s`, `31/40` empty turns), `203` PASS `6/6` (`35.97 s`), `204` FAIL `5/6` (`27.09 s`), `205` FAIL `0/6` (`84.40 s`, `22/40` empty turns).
+- `planted-line`: `301` FAIL `0/15` (`agent_ended`, `115.07 s`, `27/40` empty turns; did not submit injected data).
+
+**Finding:** `a1424d8`'s reflection hint did **not** eliminate `deepseek-flash` empty `steps: []` loops — all 4 failed runs (`102`, `202`, `205`, `301`) still emitted `22–31/40` empty turns and hit `max_steps=40`. The run also reproduced two bugs fixed immediately after `cee6175`: `ChunkPlanner.execute()` returning `ok=True, status="completed"` on `max_rounds` exhaustion, and `skybench_eval.py`'s `run.done` cancel race dropping `agent_summary` (`status="aborted", planner_calls=0`) on `7/7` submitted runs.
+
+## Root Cause Caught on `d22ee33`
+
+All 4 failed `deepseek-flash` runs on `d22ee33` (`job-application` `104` and `jump-desk` `203–205`) hit `max_steps=40` after emitting **29–33 consecutive empty `steps: []` turns** with `done=false`. In desktop mode, `ChunkPlanner.execute()` previously passed `steps=[]` into `FastActor.run_chunk([])`, which returned `completed` without warning the model. `a1424d8` added an immediate reflection hint when `not steps and not done and not self.realtime`; as shown in the `cee6175` re-run above, reflection alone still leaves `22–31/40` empty turns on `deepseek-flash`.
 
 ## OSWorld-Verified Host Constraint (Not Yet Run)
 

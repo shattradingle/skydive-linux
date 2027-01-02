@@ -196,19 +196,58 @@ class SeatHandle:
         }
 
 
+_SEAT_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "GTK_THEME",
+    "NO_COLOR",
+    "WLR_RENDERER",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE",
+    "PYTHONUNBUFFERED",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "SEATBOX_CHROMIUM_BIN",
+    "SEATBOX_CHROMIUM_NO_SANDBOX",
+    "SEATBOX_WL_BIN",
+})
+_SEAT_ENV_PREFIXES = ("LC_", "FONTCONFIG_", "MESA_", "EGL_", "GLX_", "QT_", "GDK_", "GI_")
+_SEAT_ENV_SECRET_MARKERS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH_SOCK", "PRIVATE_KEY")
+
+
 def _build_seat_env(runtime_dir: Path, *, render_node: str | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    for key in (
-        "WAYLAND_DISPLAY",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        "SWAYSOCK",
-        "I3SOCK",
-        "DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "AT_SPI_BUS_ADDRESS",
-        "WLR_RENDER_DRM_DEVICE",
-    ):
-        env.pop(key, None)
+    """Build a minimal isolated seat environment without leaking host secrets or session buses."""
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if any(marker in upper for marker in _SEAT_ENV_SECRET_MARKERS):
+            continue
+        if key in _SEAT_ENV_EXACT or key.startswith(_SEAT_ENV_PREFIXES):
+            env[key] = val
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["WLR_BACKENDS"] = "headless"
     env["WLR_LIBINPUT_NO_DEVICES"] = "1"

@@ -340,3 +340,75 @@ def test_chunk_planner_reflects_on_empty_desktop_plan() -> None:
     assert res.reflection_triggers == 1
     assert seen_hints[0] == ""
     assert "empty 'steps'" in seen_hints[1]
+
+
+def test_p0_mcp_review_prompt_strips_approval_token():
+    from seatbox.mcp_server import _sanitize_mcp_review_prompt
+    from seatbox.safety_guard import SafetyVerdict
+
+    v = SafetyVerdict(
+        safe=False,
+        risk_level="review",
+        matched_term="submit",
+        source="target",
+        reason="destructive",
+        action_type="click",
+        target_label="Submit",
+        approval_token="skv_apv_secret123",
+    )
+    local = v.to_review_prompt()
+    assert local["approval_token"] == "skv_apv_secret123"
+    remote = v.to_review_prompt(include_token=False)
+    assert "approval_token" not in remote and remote["approval_required"] is True
+    sanitized = _sanitize_mcp_review_prompt(local)
+    assert "approval_token" not in sanitized and sanitized["approval_required"] is True
+
+
+def test_p0_seat_env_strips_host_secrets(monkeypatch, tmp_path):
+    from seatbox.seat import _build_seat_env
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-secret")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
+    monkeypatch.setenv("MY_CUSTOM_PASSWORD", "hunter2")
+    env = _build_seat_env(tmp_path)
+    for leaked in ("OPENAI_API_KEY", "DEEPSEEK_API_KEY", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "MY_CUSTOM_PASSWORD"):
+        assert leaked not in env
+    assert env["XDG_RUNTIME_DIR"] == str(tmp_path)
+    assert env["WLR_BACKENDS"] == "headless"
+
+
+def test_p1_prompt_registry_auto_does_not_leak_realtime_bench():
+    from seatbox.prompt_registry import select_domain_addenda
+
+    auto_names = [n for n, _ in select_domain_addenda(goal="Play piano keyboard shuffle falling notes", profile="auto", realtime=True)]
+    assert "realtime_bench" not in auto_names
+    explicit_names = [n for n, _ in select_domain_addenda(goal="Play round", profile="realtime-bench")]
+    assert "realtime_bench" in explicit_names
+
+
+def test_p1_chunk_planner_max_rounds_returns_not_ok():
+    from types import SimpleNamespace
+
+    from seatbox.chunk_planner import ChunkPlanner
+
+    class FakeClient:
+        width = 1280
+        height = 800
+
+    planner = ChunkPlanner(FakeClient(), planner_url="http://127.0.0.1:9999", planner_model="m", profile="desktop")
+
+    async def fake_plan_chunk(*_args, **_kwargs):
+        return {"steps": [], "done": False}, "", "chunk_planner", 0, 0, False
+
+    planner._plan_chunk_with_llm = fake_plan_chunk  # type: ignore[method-assign]
+    planner.actor = SimpleNamespace(
+        _active_goal="",
+        run_chunk=lambda _steps: asyncio.sleep(0),
+        takeover=SimpleNamespace(reset=lambda: None),
+    )
+    res = asyncio.run(planner.execute("Never finishes", mode="live", max_rounds=2))
+    assert res.ok is False
+    assert res.status == "max_rounds"
+    assert "max_rounds=2" in res.error

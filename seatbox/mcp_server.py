@@ -314,7 +314,7 @@ TOOLS = [
                 },
                 "overlay": {"type": "boolean", "default": True},
                 "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
-                "approval_token": {"type": "string", "description": "One-time approval token returned by a prior Review Pause."},
+                "approval_token": {"type": "string", "description": "One-time approval token issued out-of-band by a human (never returned to MCP callers)."},
                 "takeover_policy": {
                     "type": "string",
                     "enum": ["mouse_and_keyboard", "keyboard_only", "off"],
@@ -410,7 +410,7 @@ TOOLS = [
                 },
                 "overlay": {"type": "boolean", "default": True},
                 "safety_mode": {"type": "string", "enum": ["block", "countdown_cancel"], "default": "block"},
-                "approval_token": {"type": "string", "description": "One-time approval token returned by a prior Review Pause."},
+                "approval_token": {"type": "string", "description": "One-time approval token issued out-of-band by a human (never returned to MCP callers)."},
                 "takeover_policy": {
                     "type": "string",
                     "enum": ["mouse_and_keyboard", "keyboard_only", "off"],
@@ -511,6 +511,20 @@ def validate_tool_args(name: str, args: Any) -> tuple[bool, str]:
             if item_type and any(not _json_type_matches(it, item_type) for it in val):
                 return False, f"argument '{key}' items must be of type {item_type}"
     return True, ""
+
+
+def _sanitize_mcp_review_prompt(rp: Any) -> Any:
+    """Strip live approval tokens before returning Review Pause payloads to MCP LLM callers."""
+    if not isinstance(rp, dict):
+        return rp
+    cleaned = {k: v for k, v in rp.items() if k != "approval_token"}
+    cleaned["approval_required"] = True
+    cleaned["resume_hint"] = (
+        f"Blocked awaiting out-of-band human approval for "
+        f"'{rp.get('action_type', 'action')}' on '{rp.get('target', '')}' "
+        "(confirm via local Seatbox Review UI / CLI)."
+    )
+    return cleaned
 
 
 class SeatboxMCPServer:
@@ -1191,7 +1205,7 @@ class SeatboxMCPServer:
                 "vlm_calls": run_res.vlm_calls,
                 "kv_cache_hits": run_res.kv_cache_hits,
                 "steering_message": run_res.steering_message,
-                "review_prompt": run_res.review_prompt,
+                "review_prompt": _sanitize_mcp_review_prompt(run_res.review_prompt),
                 "takeover": run_res.takeover,
                 "privacy_masked_rects": run_res.privacy_masked_rects,
                 "effect_warnings": run_res.effect_warnings,
@@ -1362,7 +1376,7 @@ class SeatboxMCPServer:
                 "vlm_calls": do_res.vlm_calls,
                 "kv_cache_hits": do_res.kv_cache_hits,
                 "planned_steps": do_res.planned_steps,
-                "review_prompt": do_res.review_prompt,
+                "review_prompt": _sanitize_mcp_review_prompt(do_res.review_prompt),
                 "takeover": do_res.takeover,
                 "effect_warnings": do_res.effect_warnings,
                 "guide_boxes": do_res.guide_boxes,
