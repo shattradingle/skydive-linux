@@ -313,24 +313,82 @@ static void bind_xdg_output(AppState *st, OutputEntry *e) {
     if (e->xdg) zxdg_output_v1_add_listener(e->xdg, &xdg_output_listener, e);
 }
 
-static void track_held_code(uint32_t *arr, int *count, int cap, uint32_t code, bool down) {
-    if (down) {
-        for (int i = 0; i < *count; i++) {
-            if (arr[i] == code) return;
+/* Reserve a slot before sending a press. Never emit input we cannot release. */
+static bool track_held_code(uint32_t *arr, int *count, int cap, uint32_t code, bool down) {
+    for (int i = 0; i < *count; i++) {
+        if (arr[i] != code) continue;
+        if (!down) arr[i] = arr[--(*count)];
+        return true;
+    }
+    if (!down) return true;
+    if (*count >= cap) return false;
+    arr[(*count)++] = code;
+    return true;
+}
+
+/* The default Wayland roundtrip has no timeout. Use one bounded dispatch
+ * loop for bootstrap, output changes, input release, and screencopy. */
+static bool wait_wayland(struct wl_display *display, const bool *done, const bool *failed) {
+    const uint64_t deadline = now_ms() + 4000;
+    for (;;) {
+        if (wl_display_dispatch_pending(display) < 0 || (failed && *failed)) return false;
+        if (*done) return true;
+        uint64_t now = now_ms();
+        if (g_stop_requested || now >= deadline) return false;
+        if (wl_display_prepare_read(display) != 0) {
+            if (errno != EAGAIN) return false;
+            continue;
         }
-        if (*count < cap) arr[(*count)++] = code;
-    } else {
-        for (int i = 0; i < *count; i++) {
-            if (arr[i] == code) {
-                arr[i] = arr[*count - 1];
-                (*count)--;
-                return;
+        struct pollfd pfd = { .fd = wl_display_get_fd(display), .events = POLLIN };
+        if (wl_display_flush(display) < 0) {
+            if (errno != EAGAIN) {
+                wl_display_cancel_read(display);
+                return false;
             }
+            pfd.events |= POLLOUT;
+        }
+        int rc = poll(&pfd, 1, (int)(deadline - now));
+        if (rc > 0 && (pfd.revents & POLLIN)) {
+            if (wl_display_read_events(display) < 0) return false;
+        } else {
+            bool retry = (rc < 0 && errno == EINTR) ||
+                         (rc > 0 && (pfd.revents & POLLOUT) && !(pfd.revents & (POLLHUP | POLLERR)));
+            wl_display_cancel_read(display);
+            if (!retry) return false;
         }
     }
 }
 
-static void release_all_inputs(AppState *st, int *btns_out, int *keys_out) {
+static void sync_done(void *data, struct wl_callback *callback, uint32_t serial) {
+    (void)callback;
+    (void)serial;
+    *(bool *)data = true;
+}
+
+static bool sync_display(struct wl_display *display) {
+    static const struct wl_callback_listener listener = { .done = sync_done };
+    bool done = false;
+    struct wl_callback *callback = wl_display_sync(display);
+    if (!callback) return false;
+    bool ok = wl_callback_add_listener(callback, &listener, &done) == 0 &&
+              wait_wayland(display, &done, NULL);
+    wl_callback_destroy(callback);
+    return ok;
+}
+
+static bool flush_display(struct wl_display *display) {
+    const uint64_t deadline = now_ms() + 1000;
+    while (wl_display_flush(display) < 0) {
+        if (errno != EAGAIN) return false;
+        uint64_t now = now_ms();
+        if (now >= deadline) return false;
+        struct pollfd pfd = { .fd = wl_display_get_fd(display), .events = POLLOUT };
+        if (poll(&pfd, 1, (int)(deadline - now)) <= 0 || !(pfd.revents & POLLOUT)) return false;
+    }
+    return true;
+}
+
+static bool release_all_inputs(AppState *st, int *btns_out, int *keys_out, bool sync) {
     int nb = st->n_held_btns;
     int nk = st->n_held_keys;
     uint32_t ts = (uint32_t)now_ms();
@@ -355,17 +413,21 @@ static void release_all_inputs(AppState *st, int *btns_out, int *keys_out) {
         flushed = true;
     }
     st->held_mods_dep = st->held_mods_lat = st->held_mods_loc = st->held_mods_grp = 0;
+    bool ok = true;
     if (flushed && st->display) {
-        wl_display_roundtrip(st->display);
+        /* Output replacement can run inside a registry callback. Never dispatch
+         * nested events there; requests remain ordered before pointer destroy. */
+        ok = sync && !g_stop_requested ? sync_display(st->display) : flush_display(st->display);
     }
     if (btns_out) *btns_out = nb;
     if (keys_out) *keys_out = nk;
+    return ok;
 }
 
 static void rebind_virtual_pointer(AppState *st) {
     if (!st->vptr_mgr) return;
     if (st->vptr) {
-        if (st->n_held_btns > 0) release_all_inputs(st, NULL, NULL);
+        if (st->n_held_btns > 0) (void)release_all_inputs(st, NULL, NULL, false);
         zwlr_virtual_pointer_v1_destroy(st->vptr);
         st->vptr = NULL;
     }
@@ -482,6 +544,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t id,
             if (st->active_output < 0) {
                 st->active_output = slot;
                 sync_active_output(st);
+                if (st->vptr) rebind_virtual_pointer(st);
             }
         }
     } else if (strcmp(iface, zxdg_output_manager_v1_interface.name) == 0 && !st->xdg_out_mgr) {
@@ -711,14 +774,20 @@ static void composite_cursor(uint8_t *buf, uint32_t w, uint32_t h, int cx, int c
     }
 }
 
-/* ---------- Fast 64-bit FNV-1a stride-sampled hash ---------- */
+/* ---------- Full-frame 64-bit FNV-1a hash ---------- */
 static uint64_t fast_frame_hash(const uint8_t *buf, size_t nbytes) {
     uint64_t h = 14695981039346656037ULL;
-    size_t step = 64; /* sample every 16 pixels (64 bytes) */
-    for (size_t i = 0; i + 8 <= nbytes; i += step) {
+    size_t i = 0;
+    for (; i + 8 <= nbytes; i += 8) {
         uint64_t v;
         memcpy(&v, buf + i, 8);
         h ^= v;
+        h *= 1099511628211ULL;
+    }
+    if (i < nbytes) {
+        uint64_t tail = 0;
+        memcpy(&tail, buf + i, nbytes - i);
+        h ^= tail;
         h *= 1099511628211ULL;
     }
     return h;
@@ -914,11 +983,8 @@ static bool capture_shm_frame(AppState *st, int overlay_cursor, uint64_t *cap_ep
     }
     zwlr_screencopy_frame_v1_add_listener(frame, &sc_listener, st);
 
-    while (!st->cap_done && !st->cap_failed && !g_stop_requested) {
-        if (wl_display_dispatch(st->display) < 0) {
-            st->cap_failed = true;
-            break;
-        }
+    if (!wait_wayland(st->display, &st->cap_done, &st->cap_failed)) {
+        st->cap_failed = true;
     }
     zwlr_screencopy_frame_v1_destroy(frame);
     *t1_out = now_us();
@@ -1509,16 +1575,6 @@ static void handle_capture_diff(AppState *st, int quality, int cur_x, int cur_y,
     uint64_t cur_hash = 0;
 
     if (!can_diff) {
-        for (uint32_t y = 0; y < sh; y++) {
-            uint32_t sy = y_inv ? (sh - 1 - y) : y;
-            memcpy(st->prev_diff_pixels + (size_t)y * row_bytes, src + (size_t)sy * stride, row_bytes);
-        }
-        cur_hash = fast_frame_hash(st->prev_diff_pixels, frame_bytes);
-        st->prev_diff_w = sw;
-        st->prev_diff_h = sh;
-        st->prev_diff_geom_seq = st->geom_seq;
-        st->prev_diff_hash = cur_hash;
-        st->prev_diff_valid = true;
         full_frame = true;
     } else {
         uint32_t min_x = sw, min_y = sh, max_x = 0, max_y = 0;
@@ -1527,7 +1583,7 @@ static void handle_capture_diff(AppState *st, int quality, int cur_x, int cur_y,
         for (uint32_t y = 0; y < sh; y++) {
             uint32_t sy = y_inv ? (sh - 1 - y) : y;
             const uint8_t *cur_row = src + (size_t)sy * stride;
-            uint8_t *prev_row = st->prev_diff_pixels + (size_t)y * row_bytes;
+            const uint8_t *prev_row = st->prev_diff_pixels + (size_t)y * row_bytes;
             if (memcmp(cur_row, prev_row, row_bytes) == 0) continue;
 
             if (!any_diff) {
@@ -1537,7 +1593,6 @@ static void handle_capture_diff(AppState *st, int quality, int cur_x, int cur_y,
             max_y = y;
 
             scan_diff_row_bounds(cur_row, prev_row, sw, &min_x, &max_x);
-            memcpy(prev_row, cur_row, row_bytes);
         }
 
         if (!any_diff) {
@@ -1600,19 +1655,13 @@ static void handle_capture_diff(AppState *st, int quality, int cur_x, int cur_y,
     }
 
     for (uint32_t y = 0; y < bh; y++) {
+        uint32_t sy = y_inv ? (sh - 1 - (by + y)) : (by + y);
         memcpy(st->work_buf + (size_t)y * bw * 4,
-               st->prev_diff_pixels + (size_t)(by + y) * row_bytes + (size_t)bx * 4,
+               src + (size_t)sy * stride + (size_t)bx * 4,
                (size_t)bw * 4);
     }
 
     uint64_t crop_hash = fast_frame_hash(st->work_buf, need);
-    if (can_diff) {
-        /* Chain dirty-crop hash into prev_diff_hash without re-hashing the full 8MB framebuffer. */
-        uint64_t mix = st->prev_diff_hash ^ (crop_hash * 0x100000001b3ULL)
-            ^ (((uint64_t)bx << 48) | ((uint64_t)by << 32) | ((uint64_t)bw << 16) | (uint64_t)bh);
-        cur_hash = mix ? mix : 1ULL;
-        st->prev_diff_hash = cur_hash;
-    }
     uint64_t diff_cache_hash = crop_hash;
     if (cur_x >= 0 && cur_y >= 0 && lw > 0 && lh > 0) {
         int bcx = (int)((double)cur_x * sw / (double)lw + 0.5);
@@ -1624,6 +1673,27 @@ static void handle_capture_diff(AppState *st, int quality, int cur_x, int cur_y,
     }
 
     if (!compress_with_cache(st, bw, bh, (int)bx, (int)by, !full_frame, tj_pf, quality, need, diff_cache_hash)) return;
+
+    /* Publish the new baseline only after encoding succeeds so errors never desync CAP_DIFF. */
+    if (full_frame) {
+        for (uint32_t y = 0; y < sh; y++) {
+            uint32_t sy = y_inv ? (sh - 1 - y) : y;
+            memcpy(st->prev_diff_pixels + (size_t)y * row_bytes, src + (size_t)sy * stride, row_bytes);
+        }
+    } else {
+        for (uint32_t y = 0; y < bh; y++) {
+            uint32_t sy = y_inv ? (sh - 1 - (by + y)) : (by + y);
+            memcpy(st->prev_diff_pixels + (size_t)(by + y) * row_bytes + (size_t)bx * 4,
+                   src + (size_t)sy * stride + (size_t)bx * 4,
+                   (size_t)bw * 4);
+        }
+    }
+    cur_hash = fast_frame_hash(st->prev_diff_pixels, frame_bytes);
+    st->prev_diff_w = sw;
+    st->prev_diff_h = sh;
+    st->prev_diff_geom_seq = st->geom_seq;
+    st->prev_diff_hash = cur_hash;
+    st->prev_diff_valid = true;
 
     int lbx = (lw == sw) ? (int)bx : (int)llround((double)bx * (double)lw / (double)sw);
     int lby = (lh == sh) ? (int)by : (int)llround((double)by * (double)lh / (double)sh);
@@ -1718,8 +1788,9 @@ static void logical_to_panel_pointer(int32_t tr, uint32_t x, uint32_t y,
 }
 
 static void cleanup_state(AppState *st) {
-    /* Watchdog: unconditionally release all held buttons, keys, and modifiers before teardown. */
-    release_all_inputs(st, NULL, NULL);
+    /* Watchdog: unconditionally release all held buttons, keys, and modifiers before teardown.
+     * Sync before destroying vptr/vkbd so the compositor forwards releases prior to disconnect. */
+    (void)release_all_inputs(st, NULL, NULL, true);
 
     if (st->tj) tjDestroy(st->tj);
     free(st->work_buf);
@@ -1781,13 +1852,21 @@ int main(void) {
     }
     st.registry = wl_display_get_registry(st.display);
     wl_registry_add_listener(st.registry, &reg_listener, &st);
-    wl_display_roundtrip(st.display);
-    wl_display_roundtrip(st.display); /* receive wl_output modes & bind xdg_output */
-    wl_display_roundtrip(st.display); /* receive xdg_output logical_size/position */
+    if (!sync_display(st.display) ||
+        !sync_display(st.display) || /* receive wl_output modes & bind xdg_output */
+        !sync_display(st.display)) { /* receive xdg_output logical_size/position */
+        fprintf(stderr, "seatbox_wl: wayland bootstrap sync timed out\n");
+        cleanup_state(&st);
+        return 1;
+    }
 
     rebind_virtual_pointer(&st);
     setup_virtual_keyboard(&st);
-    wl_display_roundtrip(st.display);
+    if (!sync_display(st.display)) {
+        fprintf(stderr, "seatbox_wl: wayland input sync timed out\n");
+        cleanup_state(&st);
+        return 1;
+    }
 
     st.tj = tjInitCompress();
     if (!st.tj) {
@@ -1824,7 +1903,7 @@ int main(void) {
             const char *want = line + 7;
             int found = -1;
             for (int attempt = 0; attempt < 3 && found < 0; attempt++) {
-                if (attempt > 0) wl_display_roundtrip(st.display);
+                if (attempt > 0 && !sync_display(st.display)) break;
                 for (int i = 0; i < MAX_OUTPUTS; i++) {
                     if (st.outputs[i].in_use && strcmp(st.outputs[i].name, want) == 0) {
                         found = i;
@@ -1836,12 +1915,12 @@ int main(void) {
                 reply_error("output_not_found");
             } else {
                 if (!st.outputs[found].has_logical_size || st.outputs[found].w == 0) {
-                    wl_display_roundtrip(st.display);
+                    (void)sync_display(st.display);
                 }
                 st.active_output = found;
                 sync_active_output(&st);
                 rebind_virtual_pointer(&st);
-                wl_display_roundtrip(st.display);
+                (void)sync_display(st.display);
                 uint32_t lw = st.logical_w > 0 ? st.logical_w : st.out_w;
                 uint32_t lh = st.logical_h > 0 ? st.logical_h : st.out_h;
                 char out_esc[256];
@@ -1936,14 +2015,22 @@ int main(void) {
             char name[32] = {0};
             if (st.vptr && sscanf(line + 4, "%31s %d", name, &down) == 2 &&
                 (down == 0 || down == 1) && parse_button_code(name, &code)) {
-                zwlr_virtual_pointer_v1_button(st.vptr, (uint32_t)now_ms(), code,
-                                               down ? WL_POINTER_BUTTON_STATE_PRESSED
-                                                    : WL_POINTER_BUTTON_STATE_RELEASED);
-                zwlr_virtual_pointer_v1_frame(st.vptr);
-                wl_display_flush(st.display);
-                track_held_code(st.held_btns, &st.n_held_btns, MAX_HELD_BTNS, code, down != 0);
-                printf("{\"ok\":true}\n");
-                fflush(stdout);
+                if (down && !track_held_code(st.held_btns, &st.n_held_btns, MAX_HELD_BTNS, code, true)) {
+                    reply_error("held_btn_limit");
+                } else {
+                    zwlr_virtual_pointer_v1_button(st.vptr, (uint32_t)now_ms(), code,
+                                                   down ? WL_POINTER_BUTTON_STATE_PRESSED
+                                                        : WL_POINTER_BUTTON_STATE_RELEASED);
+                    zwlr_virtual_pointer_v1_frame(st.vptr);
+                    if (!flush_display(st.display)) {
+                        if (down) (void)track_held_code(st.held_btns, &st.n_held_btns, MAX_HELD_BTNS, code, false);
+                        reply_error("wayland_flush_failed");
+                    } else {
+                        if (!down) (void)track_held_code(st.held_btns, &st.n_held_btns, MAX_HELD_BTNS, code, false);
+                        printf("{\"ok\":true}\n");
+                        fflush(stdout);
+                    }
+                }
             } else {
                 reply_error("btn_failed");
             }
@@ -1973,13 +2060,21 @@ int main(void) {
             uint32_t code = 0;
             int down = 0;
             if (st.vkbd && sscanf(line + 4, "%u %d", &code, &down) == 2 && (down == 0 || down == 1)) {
-                zwp_virtual_keyboard_v1_key(st.vkbd, (uint32_t)now_ms(), code,
-                                            down ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                                 : WL_KEYBOARD_KEY_STATE_RELEASED);
-                wl_display_flush(st.display);
-                track_held_code(st.held_keys, &st.n_held_keys, MAX_HELD_KEYS, code, down != 0);
-                printf("{\"ok\":true}\n");
-                fflush(stdout);
+                if (down && !track_held_code(st.held_keys, &st.n_held_keys, MAX_HELD_KEYS, code, true)) {
+                    reply_error("held_key_limit");
+                } else {
+                    zwp_virtual_keyboard_v1_key(st.vkbd, (uint32_t)now_ms(), code,
+                                                down ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                                     : WL_KEYBOARD_KEY_STATE_RELEASED);
+                    if (!flush_display(st.display)) {
+                        if (down) (void)track_held_code(st.held_keys, &st.n_held_keys, MAX_HELD_KEYS, code, false);
+                        reply_error("wayland_flush_failed");
+                    } else {
+                        if (!down) (void)track_held_code(st.held_keys, &st.n_held_keys, MAX_HELD_KEYS, code, false);
+                        printf("{\"ok\":true}\n");
+                        fflush(stdout);
+                    }
+                }
             } else {
                 reply_error("key_failed");
             }
@@ -2000,9 +2095,9 @@ int main(void) {
         } else if (strcmp(line, "RELEASE_ALL") == 0) {
             int nb = 0, nk = 0;
             bool had_mods = (st.held_mods_dep || st.held_mods_lat || st.held_mods_loc || st.held_mods_grp);
-            release_all_inputs(&st, &nb, &nk);
-            printf("{\"ok\":true,\"buttons_released\":%d,\"keys_released\":%d,\"mods_cleared\":%s}\n",
-                   nb, nk, had_mods ? "true" : "false");
+            bool ok = release_all_inputs(&st, &nb, &nk, true);
+            printf("{\"ok\":%s,\"buttons_released\":%d,\"keys_released\":%d,\"mods_cleared\":%s}\n",
+                   ok ? "true" : "false", nb, nk, had_mods ? "true" : "false");
             fflush(stdout);
         } else if (strcmp(line, "QUIT") == 0) {
             printf("{\"ok\":true}\n");

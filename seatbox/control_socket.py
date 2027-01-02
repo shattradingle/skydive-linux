@@ -6,6 +6,7 @@ pointer/keyboard state, cancel active turns, and clear overlays without spawning
 runtime or polling disk.
 """
 from __future__ import annotations
+import logging
 
 import asyncio
 import contextlib
@@ -19,6 +20,8 @@ from typing import Any
 
 from .fast_actor import default_abort_file
 from .timing import monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 HYPR_BINDS_SNIPPET = """# Seatbox floating overlay rules & instant control binds (put in ~/.config/hypr/hyprland.conf)
 bind = CTRL, Space, exec, seatbox control toggle-bar
@@ -153,7 +156,8 @@ class ControlSocketServer:
             resp = await self._dispatch(req if isinstance(req, dict) else {})
             writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
             await writer.drain()
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in control_socket:%d: %s", 156, exc)
             pass
         finally:
             writer.close()

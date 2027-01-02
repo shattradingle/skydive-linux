@@ -4,6 +4,7 @@ Visual identity: Midnight Teal & Sand (ui-craft compliant, 60-30-10, 4pt/8pt gri
 WCAG AA >=4.5:1 contrast, full hover/active/focus/disabled states).
 """
 from __future__ import annotations
+import logging
 
 import asyncio
 import contextlib
@@ -19,6 +20,8 @@ from .agenda import SteeringHub
 from .fast_actor import default_abort_file
 from .keymap import CHAR_TO_KEY, NAMED_KEYS
 from .native_client import NativeWaylandClient
+
+_log = logging.getLogger(__name__)
 
 # Midnight Teal & Sand tokens (60% #0A1317, 30% #111E24/#192A32, 10% #3EC6B8 accent)
 MIDNIGHT_TEAL_CSS = """
@@ -853,7 +856,8 @@ def run_pip_cockpit(
                 scaled = pb.scale_simple(tw, th, GdkPixbuf.InterpType.BILINEAR)
                 if scaled is not None:
                     img.set_from_pixbuf(scaled)
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in pip_cockpit:%d: %s", 856, exc)
             pass
         _refresh_header_ui()
         return False

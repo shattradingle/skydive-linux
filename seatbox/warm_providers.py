@@ -14,15 +14,18 @@ short 1–6 turn tasks.
 """
 from __future__ import annotations
 
-from . import __version__ as _SEATBOX_VERSION
-
 import asyncio
 import base64
 import contextlib
 import json
+import logging
 import os
 import shutil
 import tempfile
+from abc import ABC, abstractmethod
+
+from . import __version__ as _SEATBOX_VERSION
+
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -30,6 +33,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .timing import monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 WARM_PROVIDER_ORDER: tuple[str, ...] = ("codex", "agy", "opencode", "claude")
 
@@ -188,11 +193,12 @@ def _build_codex_server_rejection(req_id: Any, method: str) -> dict[str, Any]:
     }
 
 
-class BaseWarmClient:
+class BaseWarmClient(ABC):
     provider: str = ""
 
+    @abstractmethod
     def is_alive(self) -> bool:
-        raise NotImplementedError
+        """Return True while the underlying CLI process or session is healthy."""
 
     async def prewarm_standby(self, *, model: str = "", effort: str = "low", system_prompt: str = "") -> bool:
         return False
@@ -208,13 +214,14 @@ class BaseWarmClient:
     ) -> str:
         return ""
 
+    @abstractmethod
     async def send_turn(
         self,
         req: WarmTurnRequest,
         *,
         on_delta: DeltaCallback | None = None,
     ) -> WarmTurnResult:
-        raise NotImplementedError
+        """Send one turn request and return the completed assistant result."""
 
     async def cancel_active_turn(self) -> None:
         return None
@@ -1331,7 +1338,8 @@ class WarmProviderPool:
             env = dict(os.environ)
             env.update(profile.account_env())
             return env
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in warm_providers:%d: %s", 1340, exc)
             return None
 
     def set_profile(self, profile_name: str) -> None:
@@ -1408,7 +1416,8 @@ class WarmProviderPool:
                 if summary:
                     st.compacted_summary = summary
                     st.watermark = watermark
-            except Exception:
+            except Exception as exc:
+                _log.debug("ignored fallback error in warm_providers:%d: %s", 1417, exc)
                 pass
 
         if st.prewarm_task is None or st.prewarm_task.done():

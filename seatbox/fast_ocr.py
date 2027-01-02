@@ -1,5 +1,6 @@
 """In-process libtesseract.so.5 fast whole-screen OCR index (~18 ms/frame, zero subprocess spawn)."""
 from __future__ import annotations
+import logging
 
 import atexit
 import ctypes
@@ -13,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .pointing import PointingResult
+
+_log = logging.getLogger(__name__)
 
 _UI_ROLE_SUFFIXES = frozenset({
     "checkbox", "check", "box", "button", "btn", "link", "tab",
@@ -374,7 +377,8 @@ class FastOCR:
                         ):
                             continue
                         out[i] = hit
-            except Exception:
+            except Exception as exc:
+                _log.debug("ignored fallback error in fast_ocr:%d: %s", 377, exc)
                 pass
 
         # If any text targets were missed on 1x (common for 9-11px UI text like 3-letter acronyms on scaled captures),
@@ -445,7 +449,8 @@ def _tess_cleanup(lib: Any, api: Any) -> None:
     try:
         lib.TessBaseAPIEnd(api)
         lib.TessBaseAPIDelete(api)
-    except Exception:
+    except Exception as exc:
+        _log.debug("ignored fallback error in fast_ocr:%d: %s", 448, exc)
         pass
 
 

@@ -1,11 +1,14 @@
 """Interactive desktop confirmation dialog helper with fail-closed headless fallback."""
 from __future__ import annotations
+import logging
 
 import asyncio
 import os
 import shutil
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
+
+_log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .safety_guard import SafetyVerdict
@@ -64,7 +67,8 @@ async def request_user_approval(
     if handler is not None:
         try:
             return bool(await asyncio.wait_for(handler(verdict), timeout=max(1.0, float(timeout_s))))
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in confirm_ui:%d: %s", 67, exc)
             return False
 
     term = verdict.matched_term or "consequential action"

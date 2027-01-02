@@ -277,15 +277,22 @@ def test_held_key_and_button_array_clamping_and_dedup():
 
         assert _send("PING")["ok"] is True
 
-        # Send 40 distinct key-down events (exceeding MAX_HELD_KEYS=32) + duplicates
-        for code in range(2, 42):
+        # Send 40 distinct key-down events (exceeding MAX_HELD_KEYS=32) + duplicates.
+        # Reserve-before-press refuses keys past cap so untracked inputs can never leak.
+        for code in range(2, 34):
             assert _send(f"KEY {code} 1")["ok"] is True
+        for code in range(34, 42):
+            rejected = _send(f"KEY {code} 1")
+            assert rejected["ok"] is False and rejected["error"] == "held_key_limit"
         for dup in (2, 3, 10, 30, 30):
             assert _send(f"KEY {dup} 1")["ok"] is True
 
         # Send 20 distinct button-down codes (exceeding MAX_HELD_BTNS=16) + duplicates
-        for bcode in range(272, 292):
+        for bcode in range(272, 288):
             assert _send(f"BTN {bcode} 1")["ok"] is True
+        for bcode in range(288, 292):
+            rejected = _send(f"BTN {bcode} 1")
+            assert rejected["ok"] is False and rejected["error"] == "held_btn_limit"
         assert _send("BTN left 1")["ok"] is True  # duplicate of 272 (BTN_LEFT)
         assert _send("MODS 5 0 0 0")["ok"] is True
 

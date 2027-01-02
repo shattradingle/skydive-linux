@@ -407,9 +407,15 @@ class NativeWaylandClient:
                     await self._abort_proc()
                     raise RuntimeError(f"seatbox_wl closed stdout during {label}")
                 hdr = json.loads(raw_hdr.decode("utf-8"))
+                if not isinstance(hdr, dict):
+                    raise ValueError("capture header must be an object")
                 if not hdr.get("ok"):
                     raise RuntimeError(f"seatbox_wl {label} error: {hdr.get('error')}")
-                nbytes = int(hdr["bytes"])
+                nbytes = hdr["bytes"]
+                if type(nbytes) is not int or nbytes < 0:
+                    raise ValueError("invalid payload length")
+                if "changed" in hdr and (nbytes == 0) != (hdr.get("changed") is False):
+                    raise ValueError("payload length mismatches changed flag")
                 if nbytes > 0:
                     jpg = await asyncio.wait_for(
                         self.proc.stdout.readexactly(nbytes),
@@ -420,7 +426,7 @@ class NativeWaylandClient:
             except asyncio.CancelledError:
                 await self._abort_proc()
                 raise
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, RecursionError) as exc:
                 await self._abort_proc()
                 raise RuntimeError(f"seatbox_wl stdout framing desync during {label}") from exc
             except TimeoutError as exc:

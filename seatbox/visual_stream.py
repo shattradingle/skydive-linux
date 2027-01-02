@@ -6,6 +6,7 @@ timeline contact-strip JPEG ONLY when transient states occurred that are no long
 in the current screenshot (zero overhead on static screens).
 """
 from __future__ import annotations
+import logging
 
 import asyncio
 import contextlib
@@ -15,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .timing import monotonic_ms
+
+_log = logging.getLogger(__name__)
 
 try:
     import numpy as np
@@ -48,7 +51,8 @@ def decode_gray_thumb(jpeg: bytes, size: tuple[int, int] = (160, 90)) -> Any:
         with Image.open(io.BytesIO(jpeg)) as im:
             g = im.convert("L").resize(size, Image.Resampling.BILINEAR)
             return np.asarray(g, dtype=np.uint8)
-    except Exception:
+    except Exception as exc:
+        _log.debug("ignored fallback error in visual_stream:%d: %s", 51, exc)
         return None
 
 
@@ -215,7 +219,8 @@ class SeatCaptureHub:
                 elif dirty_bbox is not None:
                     area_frac = float(dirty_bbox[2] * dirty_bbox[3]) / float(max(1, src_w * src_h))
                 self._last_rgb = cur_rgb
-            except Exception:
+            except Exception as exc:
+                _log.debug("ignored fallback error in visual_stream:%d: %s", 218, exc)
                 pass
 
         dirty_crop = b""
@@ -287,7 +292,8 @@ def compose_keyframe_strip(
                     draw.rectangle([(0, 0), (tw - 1, banner_h - 1)], fill=bg)
                     draw.text((8, 5), label, fill=fg)
                 tiles.append(tile)
-        except Exception:
+        except Exception as exc:
+            _log.debug("ignored fallback error in visual_stream:%d: %s", 290, exc)
             continue
     if not tiles:
         return b""

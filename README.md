@@ -127,16 +127,26 @@ python3 bench_screenspot.py --dataset /path/to/screenspot.jsonl --profile qwen3v
 | `grim -t jpeg -q 75` baseline | Subprocess per capture on same `1920x1080@165Hz` Sway | 20 | **18.62 ms** | 25.33 ms | Reconnects Wayland + reallocates SHM per frame |
 | Local VLM pointing (Vulkan RADV) | RX 6600, `llama.cpp` Vulkan RADV + GBNF | 20 targets (500+ runs) | **316-464 ms** | - | `20/20` target hits |
 
+### External Grounding Benchmark (`ScreenSpot-v2` Desktop)
+
+Pinned stratified subset (`n=100`: `25` each of `macos`/`windows` × `text`/`icon`) from `HongxinLi/ScreenSpot_v2` (full methodology & SHA-256 hashes: [docs/BENCHMARKS_SCREENSPOT.md](docs/BENCHMARKS_SCREENSPOT.md)):
+
+| Local Grounder (`RX 6600` Vulkan) | Overall | Text (`50`) | Icon (`50`) | Mean L2 | p50 | p95 | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3VL-4B-Instruct` (`Q4_K_M`)** | **`87.0%`** (87/100) | 88.0% | 86.0% | **0.04993** | 2,822 ms | 6,267 ms | `0` |
+| **`dive-vision-0.8b` v2.5 (`Q4_K_M`, 621 MiB)** | **`66.0%`** (66/100) | 76.0% | 56.0% | 0.07453 | **450.6 ms** | **941.9 ms** | `0` |
+
 ### Real-Time Arena
 
 Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–1000 scale) per commit, `gemini-4-live` over `live-gemini`, frozen Arena `ea8252910bd0`, frozen `arena_proof.py --require-all` exit `0` on every sweep (kept strictly separated by commit):
 
-| Commit | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
-| --- | --- | ---: | ---: | ---: | --- |
-| **`e6e7c86`** (`v0.5-certified-789`) | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.41** | **698.07** | **39/39** | Prior certified baseline (under `run_eval.py` observer) |
-| **`7a7b82b`** (`v0.7` re-cert) | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
+| Commit | Prompt Profile | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| **`eefb442`** (`v0.7.0`) | General (blind) | `cert-68-blind` (`n=1`) | **257.8** | 405.6 | **13/13** | Zero specialized controller calls; `C1`/`C2`/`D1`/`D2` avg **668.8** vs `634.3` tuned, `A1`–`B3`/`E1`–`E4` dropped to `0`–`168` |
+| **`7a7b82b`** (`v0.7` re-cert) | Arena triggers | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
+| **`e6e7c86`** (`v0.5-certified-789`) | Arena triggers | `cert-61..63` (`774.2`, `799.4`, `794.6`) | **789.41** | **698.07** | **39/39** | Prior certified baseline (under `run_eval.py` observer) |
 
-*Note:* Post-`7a7b82b` commits fix `/v1` URL normalization (the `cert-64` config failure mode) and Batch 1 hardening/docs; they have not been re-swept on Arena yet. Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
+*Note:* The `cert-68-blind` run used the default general `LIVE_SYSTEM_PROMPT` (`SEATBOX_PROMPT_PROFILE` unset) on `v0.7.0` (`eefb442`, including `/v1` URL normalization). Per-task breakdown, `cert-64` note, `E3` A/B proof, and synthetic transfer results: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md). Model latency shootout: [docs/MODELS.md](docs/MODELS.md).
 
 More evaluation notes: [EVALUATION.md](EVALUATION.md).
 
@@ -148,10 +158,10 @@ More evaluation notes: [EVALUATION.md](EVALUATION.md).
 | License / pricing | MIT (BYO API or local) | Closed (ChatGPT Pro / Business Premium) | Open source | MIT |
 | Isolated headless multi-seat | Yes (`SwarmSeatHub` / Sway) | No | No | No |
 | MCP + HTTP/WS server | Yes (22 tools) | No | No | MCP |
-| Real-time Arena (13 tasks, 0–1000) | **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
+| Real-time Arena (13 tasks, 0–1000) | **257.8** (blind, `n=1`) · **747.41** (`7a7b82b`) / **789.41** (`e6e7c86`, Arena profile)* | **814.7** (published reference) | *Not published* | **200.4** (published) |
 | Tray / notch desktop app | Wayland overlay/bar | Yes | Yes (Rust) | Yes |
 
-*\*Disclosure:* The Arena sweeps above (`e6e7c86` and `7a7b82b`) ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers. Those hints are now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py) module (`SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`), while the default `LIVE_SYSTEM_PROMPT` is general-purpose. Blind general-prompt Arena numbers and OSWorld-Verified runs have not yet been collected. See [EVALUATION.md](EVALUATION.md) for general-desktop tests.
+*\*Disclosure:* The `747.41` (`7a7b82b`) and `789.41` (`e6e7c86`) Arena sweeps ran when `LIVE_SYSTEM_PROMPT` still contained 12 Arena-shaped local controller triggers (now quarantined behind the opt-in [`seatbox/prompt_profiles_arena.py`](seatbox/prompt_profiles_arena.py), `SEATBOX_PROMPT_PROFILE=arena` or `prompt_profile="realtime-bench"`). With the default general prompt (`cert-68-blind` on `v0.7.0`, `n=1`), `seatbox` scored **257.8** overall (`668.8` mean on `C1`/`C2`/`D1`/`D2`, `0`–`168` on the 9 reactive/rhythm/steering tasks with zero specialized controller calls). OSWorld-Verified runs have not yet been collected. See [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md) and [EVALUATION.md](EVALUATION.md).
 
 ## Tests
 
@@ -168,7 +178,7 @@ python3 -m pytest -q -rs -m integration
 - **Shared-desktop input guard.** Wayland blocks unprivileged global keystroke capture, so on a shared host `InputGuard` watches pointer drift and focus changes. Use isolated headless Sway seats for unattended runs (note: user-level desktop isolation, not kernel/container sandboxing).
 - **Compositor refresh pacing.** `zwlr_screencopy_v1` waits for frame presentation (~16.7 ms at 60 Hz, ~6.1 ms at 165 Hz).
 - **3:2 SWAR downscaler.** Uses an overlapping 2x2 kernel for speed rather than exact box filtering. Pass `crop` (`CAP_REGION`) for 1:1 text inspection.
-- **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.40` vs `e6e7c86`'s `789.40` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
+- **v0.7 Arena delta vs `e6e7c86`.** `7a7b82b` (`cert-65..67`) averaged `747.41` vs `e6e7c86`'s `789.41` (`-42.00`). Investigation found no `v0.7` regression: `E3` (`-58.3`) stemmed from `run_eval.py`'s 10 Hz `overlay_cursor=True` observer leaking the cursor into headless Sway frames during `cert-45..63` (A/B `ab-e3-obs-7a7b82b` restored `L4` from `680.8` to `808`), `C2` (`-168.0`) matched historical live-model variance with identical `~2.9 ms` tool latency (`cert-64` hit `468`), and `B3` dipped in `cert-66` (`140`) on a live-model interruption. Details: [docs/BENCHMARKS_ARENA.md](docs/BENCHMARKS_ARENA.md).
 
 ## Contributing, Changelog & License
 
