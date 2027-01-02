@@ -152,6 +152,7 @@ Three consecutive clean-checkout runs of the 13-task Real-Time Arena suite (0–
 
 | Commit | Prompt Profile | Sweeps | All-13 Mean | Core-5 Mean | Valid | Notes |
 | --- | --- | --- | ---: | ---: | ---: | --- |
+| **`d22ee33`** | General + 8 RT tools (blind) | `cert-70-blind` (`n=1`, partial) | *n/a* (`11/13`) | *n/a* | `11/13` | `proof=1` (`D2` timeout, `E3` `TargetClosedError`); matched 11-task mean **`264.0`** vs `200.6` (`69`) / `230.7` (`68`). `B1=731`, `E2=394`, `C2=619`, `E1=47`, `A1=291` |
 | **`2be1448`** | General + 8 RT tools (blind) | `cert-69-blind` (`n=1`) | **177** | 304 | **13/13** | Autonomously discovered `track_object`, `select_by_speech` (`+335` -> `466`), `audio_trigger`, `rhythm_lanes`; exposed `repeat=1` default bug (fixed in `d22ee33`) |
 | **`eefb442`** (`v0.7.0`) | General (blind) | `cert-68-blind` (`n=1`) | **257.8** | 405.6 | **13/13** | Zero specialized controller calls; `C1`/`C2`/`D1`/`D2` avg **668.8** vs `634.3` tuned, `A1`–`B3`/`E1`–`E4` dropped to `0`–`168` |
 | **`7a7b82b`** (`v0.7` re-cert) | Arena triggers | `cert-65..67` (`763.1`, `745.2`, `733.9`) | **747.41** | 640.87 | **39/39** | `-42.00` vs `e6e7c86` (no `v0.7` regression: `E3` = observer cursor-leak, `C2`/`B3` = live-model variance; `cert-64` excluded) |
